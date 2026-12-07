@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"net"
 	"net/http"
+	"runtime/debug"
 	"strings"
 	"sync"
 	"time"
@@ -18,10 +19,7 @@ const sessionCookie = "fnv_session"
 
 type ctxKey string
 
-const (
-	ctxSession ctxKey = "session"
-	ctxTraceID ctxKey = "trace"
-)
+const ctxSession ctxKey = "session"
 
 func traceID(w http.ResponseWriter) string {
 	if v, ok := w.Header()["X-Trace-Id"]; ok && len(v) > 0 {
@@ -40,16 +38,49 @@ func requestID(next http.Handler) http.Handler {
 	})
 }
 
+// responseRecorder 只做一件事：记住"响应头是否已经发出"。
+//
+// 为什么要这个接缝：一旦 handler 写了 200 + 部分正文再 panic，HTTP 状态码已经无法更改，
+// 强行再写 500 信封只会把 JSON 拼进残 body，变成更难排查的乱码。此时只能记日志。
+type responseRecorder struct {
+	http.ResponseWriter
+	wroteHeader bool
+}
+
+func (r *responseRecorder) WriteHeader(code int) {
+	if !r.wroteHeader {
+		r.wroteHeader = true
+	}
+	r.ResponseWriter.WriteHeader(code)
+}
+
+func (r *responseRecorder) Write(b []byte) (int, error) {
+	r.wroteHeader = true
+	return r.ResponseWriter.Write(b)
+}
+
+// Flush 转发到底层 writer：包装一层会让 http.Flusher 断言失败，而 SSE 依赖它。
+func (r *responseRecorder) Flush() {
+	if fl, ok := r.ResponseWriter.(http.Flusher); ok {
+		fl.Flush()
+	}
+}
+
+// recoverPanic 把 panic 转成 500 信封，但**堆栈只进日志、绝不进响应**。
+// 如果响应头已经发出，就不再写任何东西（否则会污染残 body）。
 func recoverPanic(logf func(string, ...any)) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			rec := &responseRecorder{ResponseWriter: w}
 			defer func() {
-				if rec := recover(); rec != nil {
-					logf("panic: %v", rec)
-					WriteErr(w, http.StatusInternalServerError, "INTERNAL", "服务器内部错误", "")
+				if v := recover(); v != nil {
+					logf("panic: %v\n%s", v, debug.Stack())
+					if !rec.wroteHeader {
+						WriteErr(rec, http.StatusInternalServerError, "INTERNAL", "服务器内部错误", "")
+					}
 				}
 			}()
-			next.ServeHTTP(w, r)
+			next.ServeHTTP(rec, r)
 		})
 	}
 }
@@ -65,8 +96,7 @@ func (r *statusRecorder) WriteHeader(code int) {
 	r.ResponseWriter.WriteHeader(code)
 }
 
-// Flush 转发到底层 writer。必须显式转发：包一层会让 http.Flusher 类型断言失败，
-// 而后续的 SSE 状态推送（`w.(http.Flusher)`）依赖它——包装器不能悄悄阉掉底层能力。
+// Flush 同样要显式转发：这一层包装不能把底层的流式能力阉掉（SSE 依赖它）。
 func (r *statusRecorder) Flush() {
 	if fl, ok := r.ResponseWriter.(http.Flusher); ok {
 		fl.Flush()
@@ -90,6 +120,9 @@ func (s *Server) logRequests(next http.Handler) http.Handler {
 	})
 }
 
+// rateLimiterMaxKeys 是限流表的容量上限：键是客户端 IP，不可信输入会让表无界增长。
+const rateLimiterMaxKeys = 1024
+
 type rateLimiter struct {
 	mu    sync.Mutex
 	hits  map[string][]time.Time
@@ -106,12 +139,28 @@ func (rl *rateLimiter) allow(key string) bool {
 	defer rl.mu.Unlock()
 	now := time.Now()
 	cut := now.Add(-rl.win)
-	kept := rl.hits[key][:0]
-	for _, t := range rl.hits[key] {
-		if t.After(cut) {
-			kept = append(kept, t)
+
+	// 每次访问顺带清掉所有过期时间戳（连空条目一起删）。
+	// 登录是低频路径，O(keys) 相对 argon2 可忽略；不做这一步表就只增不删。
+	for k, ts := range rl.hits {
+		kept := ts[:0]
+		for _, t := range ts {
+			if t.After(cut) {
+				kept = append(kept, t)
+			}
 		}
+		if len(kept) == 0 {
+			delete(rl.hits, k)
+			continue
+		}
+		rl.hits[k] = kept
 	}
+
+	if _, tracked := rl.hits[key]; !tracked && len(rl.hits) >= rateLimiterMaxKeys {
+		rl.evictOldestLocked()
+	}
+
+	kept := rl.hits[key]
 	if len(kept) >= rl.limit {
 		rl.hits[key] = kept
 		return false
@@ -120,9 +169,38 @@ func (rl *rateLimiter) allow(key string) bool {
 	return true
 }
 
-func clientIP(r *http.Request) string {
-	if h := r.Header.Get("X-Forwarded-For"); h != "" {
-		return strings.TrimSpace(strings.Split(h, ",")[0])
+// evictOldestLocked 淘汰"最早一次命中"的键（容量兜底，精度损失可接受）。
+func (rl *rateLimiter) evictOldestLocked() {
+	oldestKey := ""
+	var oldest time.Time
+	for k, ts := range rl.hits {
+		if len(ts) == 0 {
+			delete(rl.hits, k)
+			continue
+		}
+		if oldest.IsZero() || ts[0].Before(oldest) {
+			oldestKey, oldest = k, ts[0]
+		}
+	}
+	if oldestKey != "" {
+		delete(rl.hits, oldestKey)
+	}
+}
+
+// clientIP 解析客户端地址。
+//
+// 默认只认 TCP 对端地址（RemoteAddr）：X-Forwarded-For 是**客户端完全可控**的 header，
+// 无条件采信等于让攻击者每次请求换一个"IP"，5 次失败锁定与 20 次/分钟限流全部失效。
+// 只有显式配置了 TrustProxy（部署在自己信任的反向代理之后）才解析 XFF，
+// 且只取最左一跳；任何不合法的值一律退回 RemoteAddr。
+func (s *Server) clientIP(r *http.Request) string {
+	if s.d.TrustProxy {
+		if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
+			left := strings.TrimSpace(strings.Split(xff, ",")[0])
+			if net.ParseIP(left) != nil {
+				return left
+			}
+		}
 	}
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
 	if err != nil {

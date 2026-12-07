@@ -9,8 +9,10 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/fnosvpn/fnosvpn/internal/auth"
 	"github.com/fnosvpn/fnosvpn/internal/exec"
@@ -354,5 +356,256 @@ func TestDoctorReturnsReportForSession(t *testing.T) {
 	}
 	if rep.GeneratedAt == "" {
 		t.Fatal("generated_at missing")
+	}
+}
+
+// newCaptureServer 返回一个把日志写进 buffer 的 server（用于断言 panic 日志包含堆栈）。
+// 必须在调用 Handler() 之前替换 logr：recoverPanic 在 Handler() 里捕获日志方法值。
+func newCaptureServer(t *testing.T, password string) (*Server, *store.Store, *bytes.Buffer) {
+	t.Helper()
+	srv, st := newTestServer(t, password)
+	buf := &bytes.Buffer{}
+	srv.logr = slog.New(slog.NewTextHandler(buf, &slog.HandlerOptions{Level: slog.LevelDebug}))
+	return srv, st, buf
+}
+
+func requestWith(t *testing.T, method, path, remoteAddr string, hdr map[string]string) *http.Request {
+	t.Helper()
+	req := httptest.NewRequest(method, path, nil)
+	req.RemoteAddr = remoteAddr
+	for k, v := range hdr {
+		req.Header.Set(k, v)
+	}
+	return req
+}
+
+// C2①：默认不信任 X-Forwarded-For —— 直连客户端改 header 不能换身份。
+func TestClientIPIgnoresXFFByDefault(t *testing.T) {
+	srv, _ := newTestServer(t, "pw-123456")
+	req := requestWith(t, "POST", "/api/v1/auth/login", "10.1.2.3:5555", map[string]string{
+		"X-Forwarded-For": "9.9.9.9",
+	})
+	if got := srv.clientIP(req); got != "10.1.2.3" {
+		t.Fatalf("with TrustProxy=false want remote addr, got %q", got)
+	}
+	// RemoteAddr 没有端口时原样返回。
+	req = requestWith(t, "POST", "/", "10.1.2.3", nil)
+	if got := srv.clientIP(req); got != "10.1.2.3" {
+		t.Fatalf("bare remote addr: got %q", got)
+	}
+}
+
+// C2②③：开启 TrustProxy 才解析 XFF（只取最左一跳），非法值回退 RemoteAddr。
+func TestClientIPParsesXFFOnlyWhenTrusted(t *testing.T) {
+	srv, _ := newTestServer(t, "pw-123456")
+	srv.d.TrustProxy = true
+
+	cases := []struct{ name, xff, want string }{
+		{"single hop", "9.9.9.9", "9.9.9.9"},
+		{"leftmost only", "9.9.9.9, 10.1.1.1, 10.2.2.2", "9.9.9.9"},
+		{"spaces", "  9.9.9.9  ", "9.9.9.9"},
+		{"empty header", "", "10.1.2.3"},
+		{"blank header", "   ", "10.1.2.3"},
+		{"not an ip", "not-an-ip", "10.1.2.3"},
+		{"host:port", "1.2.3.4:8080", "10.1.2.3"},
+		{"garbage parens", "(((", "10.1.2.3"},
+		{"leading comma", ",9.9.9.9", "10.1.2.3"},
+		{"ipv6", "2001:db8::1", "2001:db8::1"},
+	}
+	for _, tc := range cases {
+		req := requestWith(t, "POST", "/api/v1/auth/login", "10.1.2.3:5555", nil)
+		if tc.xff != "" {
+			req.Header.Set("X-Forwarded-For", tc.xff)
+		}
+		if got := srv.clientIP(req); got != tc.want {
+			t.Fatalf("%s: got %q, want %q", tc.name, got, tc.want)
+		}
+	}
+}
+
+// C2 端到端：伪造 XFF 不能绕过"5 次失败锁定"（TrustProxy=false）。
+// 顺带断言 AUTH_LOCKED 的 hint 用的是实际锁定窗口（M2）。
+func TestLockoutNotBypassedByForgedXFF(t *testing.T) {
+	srv, _ := newTestServer(t, "pw-123456")
+	h := srv.Handler()
+
+	for i := 0; i < 5; i++ {
+		rec := doJSON(t, h, "POST", "/api/v1/auth/login", map[string]string{"password": "bad"},
+			map[string]string{"X-Forwarded-For": "203.0.113." + strconv.Itoa(i+1)})
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("attempt %d: want 401, got %d %s", i, rec.Code, rec.Body)
+		}
+	}
+	rec := doJSON(t, h, "POST", "/api/v1/auth/login", map[string]string{"password": "pw-123456"},
+		map[string]string{"X-Forwarded-For": "203.0.113.200"})
+	if rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("forged XFF must not bypass lockout: got %d %s", rec.Code, rec.Body)
+	}
+	if code := errCode(t, rec); code != "AUTH_LOCKED" {
+		t.Fatalf("want AUTH_LOCKED, got %q", code)
+	}
+	var body struct {
+		Error struct {
+			Hint string `json:"hint"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		t.Fatalf("bad body: %s", rec.Body)
+	}
+	if !strings.Contains(body.Error.Hint, "分钟") || !strings.Contains(body.Error.Hint, "解锁") {
+		t.Fatalf("hint 必须由实际 lockFor 渲染，got %q", body.Error.Hint)
+	}
+}
+
+// C2 端到端：TrustProxy=true 时锁定键就是 XFF 里的客户端地址（另一个 XFF 不受影响）。
+func TestTrustProxyUsesXFFAsLockKey(t *testing.T) {
+	srv, _ := newTestServer(t, "pw-123456")
+	srv.d.TrustProxy = true
+	h := srv.Handler()
+	attempt := func(xff, pw string) *httptest.ResponseRecorder {
+		return doJSON(t, h, "POST", "/api/v1/auth/login", map[string]string{"password": pw},
+			map[string]string{"X-Forwarded-For": xff})
+	}
+	for i := 0; i < 5; i++ {
+		if rec := attempt("1.1.1.1", "bad"); rec.Code != http.StatusUnauthorized {
+			t.Fatalf("attempt %d: want 401, got %d %s", i, rec.Code, rec.Body)
+		}
+	}
+	if rec := attempt("1.1.1.1", "pw-123456"); rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("want locked for 1.1.1.1, got %d %s", rec.Code, rec.Body)
+	}
+	if rec := attempt("2.2.2.2", "bad"); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("other client must not be locked, got %d %s", rec.Code, rec.Body)
+	}
+}
+
+func TestLockHintRendersActualDuration(t *testing.T) {
+	if got := lockHint(15 * time.Minute); got != "15 分钟后自动解锁" {
+		t.Fatalf("got %q", got)
+	}
+	if got := lockHint(20 * time.Millisecond); got != "20ms 后自动解锁" {
+		t.Fatalf("got %q", got)
+	}
+}
+
+// I1：限流表必须有上界，且过期键要被清掉。
+func TestRateLimiterIsBoundedAndDropsExpired(t *testing.T) {
+	rl := newRateLimiter(20, time.Minute)
+	for i := 0; i < 5000; i++ {
+		rl.allow("10.0." + strconv.Itoa(i/256%256) + "." + strconv.Itoa(i%256))
+	}
+	rl.mu.Lock()
+	n := len(rl.hits)
+	rl.mu.Unlock()
+	if n > rateLimiterMaxKeys {
+		t.Fatalf("rate limiter unbounded: %d keys", n)
+	}
+
+	short := newRateLimiter(2, 5*time.Millisecond)
+	short.allow("a")
+	time.Sleep(10 * time.Millisecond)
+	short.allow("b") // 任一次访问都应顺带清掉过期键
+	short.mu.Lock()
+	_, exists := short.hits["a"]
+	short.mu.Unlock()
+	if exists {
+		t.Fatal("expired rate-limit key must be dropped")
+	}
+}
+
+// I2①：panic 在未写响应头时 → 500 信封、响应体干净，日志含堆栈。
+func TestRecoverPanicLogsStackAndKeepsBodyClean(t *testing.T) {
+	srv, _, logBuf := newCaptureServer(t, "pw-123456")
+	const marker = "PANIC_BEFORE_WRITE_77"
+	srv.mux.HandleFunc("GET /api/v1/_panic", func(w http.ResponseWriter, r *http.Request) { panic(marker) })
+	h := srv.Handler()
+
+	rec := doJSON(t, h, "GET", "/api/v1/_panic", nil, nil)
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("want 500, got %d", rec.Code)
+	}
+	if code := errCode(t, rec); code != "INTERNAL" {
+		t.Fatalf("want INTERNAL, got %q", code)
+	}
+	assertNoLeak(t, rec.Body.String(), marker)
+	logs := logBuf.String()
+	if !strings.Contains(logs, marker) {
+		t.Fatalf("panic value must be logged, logs=%q", logs)
+	}
+	if !strings.Contains(logs, "goroutine") || !strings.Contains(logs, "debug.Stack") && !strings.Contains(logs, ".go:") {
+		t.Fatalf("stack must be logged, logs=%q", logs)
+	}
+}
+
+// I2②：panic 在已写响应头之后 → 状态码与正文保持原样（HTTP 协议所限），
+// 不得把 JSON 信封拼进残 body；日志同样要含堆栈。
+func TestRecoverAfterHeaderWrittenKeepsBodyIntact(t *testing.T) {
+	srv, _, logBuf := newCaptureServer(t, "pw-123456")
+	const marker = "PANIC_AFTER_WRITE_88"
+	srv.mux.HandleFunc("GET /api/v1/_panic_after", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("partial-body"))
+		panic(marker)
+	})
+	h := srv.Handler()
+
+	rec := doJSON(t, h, "GET", "/api/v1/_panic_after", nil, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status must stay 200 once written, got %d", rec.Code)
+	}
+	if got := rec.Body.String(); got != "partial-body" {
+		t.Fatalf("body must stay untouched, got %q", got)
+	}
+	assertNoLeak(t, rec.Body.String(), marker)
+	logs := logBuf.String()
+	if !strings.Contains(logs, marker) {
+		t.Fatalf("panic value must be logged, logs=%q", logs)
+	}
+	if !strings.Contains(logs, ".go:") {
+		t.Fatalf("stack must be logged, logs=%q", logs)
+	}
+}
+
+func assertNoLeak(t *testing.T, body, marker string) {
+	t.Helper()
+	if strings.Contains(body, marker) {
+		t.Fatalf("body leaks panic value: %q", body)
+	}
+	low := strings.ToLower(body)
+	for _, bad := range []string{"goroutine", "stack", ".go:"} {
+		if strings.Contains(low, bad) {
+			t.Fatalf("body leaks stack trace (%q): %q", bad, body)
+		}
+	}
+}
+
+// M1：Cookie 属性回归断言。
+func TestLoginCookieAttributes(t *testing.T) {
+	srv, _ := newTestServer(t, "pw-123456")
+	h := srv.Handler()
+	rec := doJSON(t, h, "POST", "/api/v1/auth/login", map[string]string{"password": "pw-123456"}, nil)
+	var cookie *http.Cookie
+	for _, c := range rec.Result().Cookies() {
+		if c.Name == sessionCookie {
+			cookie = c
+		}
+	}
+	if cookie == nil {
+		t.Fatal("missing session cookie")
+	}
+	if !cookie.HttpOnly {
+		t.Error("cookie must be HttpOnly")
+	}
+	if cookie.SameSite != http.SameSiteStrictMode {
+		t.Errorf("cookie must be SameSite=Strict, got %v", cookie.SameSite)
+	}
+	if cookie.Path != "/" {
+		t.Errorf("cookie Path must be /, got %q", cookie.Path)
+	}
+	if cookie.Value == "" {
+		t.Error("cookie value must carry the session token")
+	}
+	if cookie.Secure {
+		t.Error("cookie must not claim Secure on plain HTTP management plane (would never be sent)")
 	}
 }

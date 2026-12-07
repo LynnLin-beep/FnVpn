@@ -22,6 +22,9 @@ type Deps struct {
 	Logger  *slog.Logger
 	Version string
 	DryRun  bool
+	// TrustProxy 表示是否信任 X-Forwarded-For（仅在部署于可信反向代理之后时开启）。
+	// 默认 false：直连场景下采信 XFF 等于让客户端随意伪造源 IP，绕过锁定与限流。
+	TrustProxy bool
 	// Now 是时间源（测试可注入固定时钟）。
 	Now func() time.Time
 }

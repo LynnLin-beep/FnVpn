@@ -3,11 +3,20 @@ package api
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"time"
 
 	"github.com/fnosvpn/fnosvpn/internal/auth"
 )
+
+// lockHint 用实际锁定窗口渲染提示：文案写死"15 分钟"会在调窗口（或测试注入短窗口）后误导用户。
+func lockHint(d time.Duration) string {
+	if d >= time.Minute && d%time.Minute == 0 {
+		return fmt.Sprintf("%d 分钟后自动解锁", int(d/time.Minute))
+	}
+	return fmt.Sprintf("%s 后自动解锁", d)
+}
 
 type loginReq struct {
 	Password string `json:"password"`
@@ -21,7 +30,7 @@ type loginResp struct {
 }
 
 func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
-	ip := clientIP(r)
+	ip := s.clientIP(r)
 	if !s.rl.allow(ip) {
 		WriteErr(w, http.StatusTooManyRequests, "RATE_LIMITED", "请求过于频繁，请稍后再试", "")
 		return
@@ -35,7 +44,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		switch {
 		case errors.Is(err, auth.ErrLocked):
-			WriteErr(w, http.StatusTooManyRequests, "AUTH_LOCKED", "尝试次数过多，已临时锁定", "15 分钟后自动解锁")
+			WriteErr(w, http.StatusTooManyRequests, "AUTH_LOCKED", "尝试次数过多，已临时锁定", lockHint(s.d.Auth.LockFor()))
 		default:
 			WriteErr(w, http.StatusUnauthorized, "AUTH_BAD_CREDENTIALS", "口令不正确", "")
 		}
