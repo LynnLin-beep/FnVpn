@@ -1,0 +1,92 @@
+package config
+
+import (
+	"errors"
+	"flag"
+	"io"
+	"os"
+
+	"github.com/BurntSushi/toml"
+)
+
+type Config struct {
+	Listen           string `toml:"listen"`
+	DataDir          string `toml:"data_dir"`
+	ExecMode         string `toml:"exec_mode"` // live | dry-run
+	ExecRoot         string `toml:"exec_root"`
+	LogLevel         string `toml:"log_level"`
+	MasterKeyPath    string `toml:"master_key_path"`
+	DevAdminPassword string `toml:"dev_admin_password"`
+}
+
+func Default() Config {
+	return Config{
+		Listen:        "127.0.0.1:8099",
+		DataDir:       "/var/lib/fnosvpn",
+		ExecMode:      "live",
+		LogLevel:      "info",
+		MasterKeyPath: "/etc/fnosvpn/master.key",
+	}
+}
+
+// Load 合并 flag > config.toml > 默认值。args 为 os.Args[1:]。
+func Load(args []string) (Config, error) {
+	cfg := Default()
+	fs := flag.NewFlagSet("fnosvpn", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	tomlPath := fs.String("config", "", "path to config.toml")
+	fs.StringVar(&cfg.Listen, "listen", cfg.Listen, "listen address")
+	fs.StringVar(&cfg.DataDir, "data-dir", cfg.DataDir, "data directory")
+	fs.StringVar(&cfg.ExecMode, "exec-mode", cfg.ExecMode, "live|dry-run")
+	fs.StringVar(&cfg.ExecRoot, "exec-root", cfg.ExecRoot, "dry-run shadow root")
+	fs.StringVar(&cfg.LogLevel, "log-level", cfg.LogLevel, "debug|info|warn|error")
+	fs.StringVar(&cfg.MasterKeyPath, "master-key", cfg.MasterKeyPath, "master key path")
+	if err := fs.Parse(args); err != nil {
+		return Config{}, err
+	}
+	if *tomlPath != "" {
+		raw, err := os.ReadFile(*tomlPath)
+		if err != nil {
+			return Config{}, err
+		}
+		var file Config
+		if err := toml.Unmarshal(raw, &file); err != nil {
+			return Config{}, err
+		}
+		merge(&cfg, file, fs)
+	}
+	if cfg.ExecMode != "live" && cfg.ExecMode != "dry-run" {
+		return Config{}, errors.New("exec-mode must be live or dry-run")
+	}
+	if cfg.ExecMode == "dry-run" && cfg.ExecRoot == "" {
+		cfg.ExecRoot = cfg.DataDir + "/dryroot"
+	}
+	return cfg, nil
+}
+
+// merge 只覆盖"用户没在命令行显式指定"的字段。
+func merge(dst *Config, file Config, fs *flag.FlagSet) {
+	set := map[string]bool{}
+	fs.Visit(func(f *flag.Flag) { set[f.Name] = true })
+	if !set["listen"] && file.Listen != "" {
+		dst.Listen = file.Listen
+	}
+	if !set["data-dir"] && file.DataDir != "" {
+		dst.DataDir = file.DataDir
+	}
+	if !set["exec-mode"] && file.ExecMode != "" {
+		dst.ExecMode = file.ExecMode
+	}
+	if !set["exec-root"] && file.ExecRoot != "" {
+		dst.ExecRoot = file.ExecRoot
+	}
+	if !set["log-level"] && file.LogLevel != "" {
+		dst.LogLevel = file.LogLevel
+	}
+	if !set["master-key"] && file.MasterKeyPath != "" {
+		dst.MasterKeyPath = file.MasterKeyPath
+	}
+	if file.DevAdminPassword != "" && dst.DevAdminPassword == "" {
+		dst.DevAdminPassword = file.DevAdminPassword
+	}
+}

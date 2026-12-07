@@ -1,0 +1,8 @@
+/fnosvpn
+/web/node_modules/
+/web/dist/
+# internal/web/dist 必须入库：go:embed 在构建期读取它
+*.db
+*.db-wal
+*.db-shm
+/.tmp/
