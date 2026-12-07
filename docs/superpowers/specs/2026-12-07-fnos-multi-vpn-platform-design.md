@@ -476,11 +476,14 @@ type Policy struct {
     Egress   []EgressHop   // 有序候选
     Health   HealthPolicy
     Switchback SwitchbackMode // auto | manual | never
+    // OnAllDown：全候选不可用时的行为（全局裁定 R1）。
+    // "block"（默认）= 该策略不产生可用 mark，流量被内核拒绝（写保留 mark 0x5f00）；
+    // "direct"     = 该策略的流量不标记、走系统默认路由，并记一条 warning 事件。
+    OnAllDown string
 }
 type EgressHop struct {
-    ProfileID string   // 走哪条隧道
-    Priority  int      // 1 = 首选
-    // 或 Direct=true 表示直连（不标记）
+    ProfileID string   // 走哪条隧道；空字符串 = 直连（不标记，走 main 表）
+    Priority  int      // 1 = 首选，唯一且从 1 连续
 }
 ```
 

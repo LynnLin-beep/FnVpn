@@ -139,7 +139,7 @@ func (c Classifier) Validate(field string) []domain.Issue {
 			iss = append(iss, issue(field+".ports", "PORT_PROTO_INVALID", "端口协议必须是 tcp 或 udp", ""))
 		}
 		if pr.From == 0 || pr.From > pr.To {
-			iss = append(iss, issue(field+".ports", "PORT_RANGE_INVALID", "端口段非法（起始 ≥1 且 ≤结束）", "例如 51413-51413"))
+			iss = append(iss, issue(field+".ports", "PORT_RANGE", "端口段非法（起始 ≥1 且 ≤结束）", "例如 51413-51413"))
 		}
 	}
 	for _, cg := range c.Cgroups {
@@ -189,11 +189,25 @@ type Policy struct {
 	OnAllDown string `json:"on_all_down,omitempty"`
 }
 
-// DownMode 返回生效的 OnAllDown：空值与未知值都收敛到 block（安全默认）。
-// Validate 拒绝未知值，所以未知值不会走到编译器 —— 这里的收敛只为读取路径不留空串。
+// OnAllDownValue 归一 OnAllDown 取值："" → block（默认），其余合法值原样返回。
+//
+// 这个取值集合**只在这里定义一次**：模型的 Validate 与 store 的写入归一都调它，
+// 免得"校验接受 block|direct 之外的写法、写入又悄悄归一"这类两处漂移。
+func OnAllDownValue(v string) (string, bool) {
+	switch v {
+	case "", OnAllDownBlock:
+		return OnAllDownBlock, true
+	case OnAllDownDirect:
+		return OnAllDownDirect, true
+	}
+	return "", false
+}
+
+// DownMode 返回生效的 OnAllDown：空值 = 默认 block。
+// 未知值（Validate 已拒绝，正常路径不会到这里）也收敛到 block —— 安全默认优先。
 func (p Policy) DownMode() string {
-	if p.OnAllDown == OnAllDownDirect {
-		return OnAllDownDirect
+	if v, ok := OnAllDownValue(p.OnAllDown); ok {
+		return v
 	}
 	return OnAllDownBlock
 }
@@ -218,9 +232,7 @@ func (p Policy) Validate() []domain.Issue {
 	default:
 		iss = append(iss, issue("switchback", "SWITCHBACK_INVALID", "回切策略只能是 auto|manual|never", ""))
 	}
-	switch p.OnAllDown {
-	case "", OnAllDownBlock, OnAllDownDirect:
-	default:
+	if _, ok := OnAllDownValue(p.OnAllDown); !ok {
 		iss = append(iss, issue("on_all_down", "ON_ALL_DOWN_INVALID", "全断时行为只能是 block|direct",
 			"默认 block（不回落明文出口）；确认要走系统默认路由时才选 direct"))
 	}

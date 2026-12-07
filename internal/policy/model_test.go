@@ -55,7 +55,7 @@ func TestClassifierValidates(t *testing.T) {
 	if iss := (Classifier{Ports: []PortRange{{Proto: "sctp", From: 1, To: 2}}}).Validate("match"); !hasErr(iss, "PORT_PROTO_INVALID") {
 		t.Fatalf("%v", iss)
 	}
-	if iss := (Classifier{Ports: []PortRange{{Proto: "tcp", From: 100, To: 99}}}).Validate("match"); !hasErr(iss, "PORT_RANGE_INVALID") {
+	if iss := (Classifier{Ports: []PortRange{{Proto: "tcp", From: 100, To: 99}}}).Validate("match"); !hasErr(iss, "PORT_RANGE") {
 		t.Fatalf("%v", iss)
 	}
 	for _, bad := range []string{"/a/b", "a/../b", "a//b", "a\nb", "", "a b", `a"b`} {
@@ -147,5 +147,29 @@ func TestClassifierJSONRoundTripNeverNil(t *testing.T) {
 	h, err := UnmarshalHealth("")
 	if err != nil || h.Method != "icmp" || len(h.Targets) != 2 {
 		t.Fatalf("empty health must normalize: %+v %v", h, err)
+	}
+}
+
+// 取值集合只有一个 owner：OnAllDownValue。Validate 与 store 的写入归一都走它。
+func TestOnAllDownValueNormalizes(t *testing.T) {
+	cases := []struct {
+		in, want string
+		ok       bool
+	}{
+		{"", OnAllDownBlock, true},
+		{OnAllDownBlock, OnAllDownBlock, true},
+		{OnAllDownDirect, OnAllDownDirect, true},
+		{"drop", "", false},
+		{"BLOCK", "", false}, // 大小写敏感：契约值是逐字比对
+	}
+	for _, c := range cases {
+		got, ok := OnAllDownValue(c.in)
+		if ok != c.ok || got != c.want {
+			t.Fatalf("OnAllDownValue(%q) = %q,%v want %q,%v", c.in, got, ok, c.want, c.ok)
+		}
+	}
+	// 未知值不 panic 也不静默成 direct。
+	if got := (Policy{OnAllDown: "drop"}).DownMode(); got != OnAllDownBlock {
+		t.Fatalf("unknown mode must fall back to block, got %q", got)
 	}
 }

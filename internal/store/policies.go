@@ -3,11 +3,98 @@ package store
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
+	"strings"
 	"time"
 
+	"github.com/fnosvpn/fnosvpn/internal/domain"
 	"github.com/fnosvpn/fnosvpn/internal/policy"
 )
+
+// 策略写路径的哨兵错误。上层用 errors.Is 分支，用 PolicyError.Code 拿稳定错误码：
+//
+//	POLICY_INVALID          模型校验失败（Issues 里逐条给出）
+//	HOPS_PRIORITY_CONFLICT  候选优先级不是 1..N 连续唯一（**不能**复用 ErrDuplicate：
+//	                        "名称已存在"会让用户去改名字，而真正的问题是优先级序列）
+//	HOPS_PROFILE_MISSING    候选出口引用了不存在的实例（errors.Is(err, ErrNotFound) 为真）
+//	ON_ALL_DOWN_INVALID     on_all_down 不是 block|direct
+var (
+	ErrPolicyInvalid        = errors.New("策略校验未通过")
+	ErrHopsPriorityConflict = errors.New("候选优先级必须从 1 连续且唯一")
+)
+
+// PolicyError 是策略写路径的结构化错误：Code 是稳定标识（API 直接映射成 400 错误码），
+// Issues 只在模型校验失败时填充，err 供 errors.Is 判定底层语义。
+type PolicyError struct {
+	Code   string
+	Msg    string
+	Issues []domain.Issue
+	err    error
+}
+
+func (e *PolicyError) Error() string {
+	if e.Msg != "" {
+		return e.Msg
+	}
+	return e.Code
+}
+
+func (e *PolicyError) Unwrap() error { return e.err }
+
+// hasIssueCode 报告 issues 里是否有该 Code 的 error 级条目。
+func hasIssueCode(iss []domain.Issue, code string) bool {
+	for _, i := range iss {
+		if i.Code == code && i.Severity == domain.SeverityError {
+			return true
+		}
+	}
+	return false
+}
+
+// validatePolicy 是写路径的唯一校验入口：**规则本身仍由 policy.Validate 拥有**，
+// 这里只做"错误码归类" —— 优先级问题单列成 HOPS_PRIORITY_CONFLICT，其余归 POLICY_INVALID。
+func validatePolicy(p *policy.Policy) *PolicyError {
+	iss := p.Validate()
+	if hasIssueCode(iss, "HOP_PRIORITY_INVALID") {
+		return &PolicyError{
+			Code:   "HOPS_PRIORITY_CONFLICT",
+			Msg:    "候选优先级必须从 1 连续且唯一（不能有重复、空档或 <1 的值）",
+			Issues: iss,
+			err:    ErrHopsPriorityConflict,
+		}
+	}
+	if domain.HasErrors(iss) {
+		return &PolicyError{Code: "POLICY_INVALID", Msg: "策略校验未通过", Issues: iss, err: ErrPolicyInvalid}
+	}
+	return nil
+}
+
+// checkHopProfiles 校验候选出口引用的实例存在。
+//
+// 为什么在代码里查而不是加外键：policy_hops.profile_id 是既有表（0001）的列，
+// SQLite 不支持给已有表 ALTER 出外键。悬空 profile 会让编译期生不出路由，
+// 所以写入时当场拒绝（ErrNotFound 语义 + HOPS_PROFILE_MISSING 码）。
+// ProfileID=="" 表示直连，永远合法。
+func checkHopProfiles(ctx context.Context, tx *sql.Tx, p *policy.Policy) error {
+	for _, h := range p.Egress {
+		if h.ProfileID == "" {
+			continue
+		}
+		var n int
+		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM profiles WHERE id=?`, h.ProfileID).Scan(&n); err != nil {
+			return classifyErr(err)
+		}
+		if n == 0 {
+			return &PolicyError{
+				Code: "HOPS_PROFILE_MISSING",
+				Msg:  fmt.Sprintf("候选出口引用了不存在的实例 %s（策略 %s）", h.ProfileID, p.ID),
+				err:  ErrNotFound,
+			}
+		}
+	}
+	return nil
+}
 
 // policyColumns 是 policies 表的读取列。created_at 不在 Policy 里（排序用），
 // on_all_down 是 R1 新增列（0003 迁移）。
@@ -58,13 +145,24 @@ func switchbackValue(m policy.SwitchbackMode) string {
 	return string(m)
 }
 
-// onAllDownValue 把空值归一成 'block'（R1 的安全默认）。
-// 显式写 'block' 而不是依赖列默认值：UPDATE 时列默认值不生效，留空会变成空串。
-func onAllDownValue(v string) string {
-	if v == "" {
-		return policy.OnAllDownBlock
+// onAllDownValue 归一 on_all_down（"" → 'block'），非法值返回 ON_ALL_DOWN_INVALID。
+//
+// 为什么写入端再查一次：Validate 已经查过，但库是最后一道闸 —— 直接调 store 的
+// 内部工具/脚本也不该能写进第三种取值。取值集合由 policy.OnAllDownValue 拥有。
+func onAllDownValue(v string) (string, error) {
+	norm, ok := policy.OnAllDownValue(v)
+	if !ok {
+		return "", &PolicyError{
+			Code: "ON_ALL_DOWN_INVALID",
+			Msg:  fmt.Sprintf("on_all_down 只能是 block|direct，得 %q", v),
+			Issues: []domain.Issue{{
+				Field: "on_all_down", Code: "ON_ALL_DOWN_INVALID", Severity: domain.SeverityError,
+				Message: "全断时行为只能是 block|direct", Hint: "默认 block",
+			}},
+			err: ErrPolicyInvalid,
+		}
 	}
-	return v
+	return norm, nil
 }
 
 // CreatePolicy 插入策略与它的有序候选（单事务）。
@@ -72,6 +170,13 @@ func onAllDownValue(v string) string {
 // 候选是**整体有序语义**（priority 从 1 连续），所以先 DELETE 再按序 INSERT，
 // 而不是逐条 upsert —— 后者会让删掉的旧候选残留在库里。
 func (s *Store) CreatePolicy(ctx context.Context, p *policy.Policy) error {
+	if err := validatePolicy(p); err != nil {
+		return err
+	}
+	onAllDown, err := onAllDownValue(p.OnAllDown)
+	if err != nil {
+		return err
+	}
 	cls, err := policy.MarshalClassifier(p.Match)
 	if err != nil {
 		return err
@@ -86,11 +191,14 @@ func (s *Store) CreatePolicy(ctx context.Context, p *policy.Policy) error {
 	}
 	defer func() { _ = tx.Rollback() }()
 
+	if err := checkHopProfiles(ctx, tx, p); err != nil {
+		return err
+	}
 	if _, err := tx.ExecContext(ctx, `INSERT INTO policies
  (id,name,enabled,classifier,health,switchback,sort_order,on_all_down,created_at)
  VALUES (?,?,?,?,?,?,?,?,?)`,
 		p.ID, p.Name, boolInt(p.Enabled), cls, hp, switchbackValue(p.Switchback), p.SortOrder,
-		onAllDownValue(p.OnAllDown), time.Now().Unix()); err != nil {
+		onAllDown, time.Now().Unix()); err != nil {
 		return classifyErr(err)
 	}
 	if err := replaceHops(ctx, tx, p); err != nil {
@@ -101,6 +209,13 @@ func (s *Store) CreatePolicy(ctx context.Context, p *policy.Policy) error {
 
 // UpdatePolicy 更新策略与候选（单事务，候选整体替换）。
 func (s *Store) UpdatePolicy(ctx context.Context, p *policy.Policy) error {
+	if err := validatePolicy(p); err != nil {
+		return err
+	}
+	onAllDown, err := onAllDownValue(p.OnAllDown)
+	if err != nil {
+		return err
+	}
 	cls, err := policy.MarshalClassifier(p.Match)
 	if err != nil {
 		return err
@@ -115,11 +230,14 @@ func (s *Store) UpdatePolicy(ctx context.Context, p *policy.Policy) error {
 	}
 	defer func() { _ = tx.Rollback() }()
 
+	if err := checkHopProfiles(ctx, tx, p); err != nil {
+		return err
+	}
 	res, err := tx.ExecContext(ctx, `UPDATE policies SET
   name=?, enabled=?, classifier=?, health=?, switchback=?, sort_order=?, on_all_down=?
  WHERE id=?`,
 		p.Name, boolInt(p.Enabled), cls, hp, switchbackValue(p.Switchback), p.SortOrder,
-		onAllDownValue(p.OnAllDown), p.ID)
+		onAllDown, p.ID)
 	if err != nil {
 		return classifyErr(err)
 	}
@@ -133,6 +251,9 @@ func (s *Store) UpdatePolicy(ctx context.Context, p *policy.Policy) error {
 }
 
 // replaceHops 在事务内整体替换候选出口（按优先级升序写入）。
+//
+// PK (policy_id, priority) 冲突**不能**走 classifyErr（它会说是"名称已存在"，错码）：
+// 这里单列成 HOPS_PRIORITY_CONFLICT，让 API/UI 指到优先级而不是名字。
 func replaceHops(ctx context.Context, tx *sql.Tx, p *policy.Policy) error {
 	if _, err := tx.ExecContext(ctx, `DELETE FROM policy_hops WHERE policy_id=?`, p.ID); err != nil {
 		return classifyErr(err)
@@ -140,6 +261,13 @@ func replaceHops(ctx context.Context, tx *sql.Tx, p *policy.Policy) error {
 	for _, h := range p.HopsSorted() {
 		if _, err := tx.ExecContext(ctx, `INSERT INTO policy_hops (policy_id,priority,profile_id) VALUES (?,?,?)`,
 			p.ID, h.Priority, nullIfEmptyStr(h.ProfileID)); err != nil {
+			if strings.Contains(err.Error(), "UNIQUE constraint failed") {
+				return &PolicyError{
+					Code: "HOPS_PRIORITY_CONFLICT",
+					Msg:  fmt.Sprintf("候选优先级 %d 重复（策略 %s）", h.Priority, p.ID),
+					err:  ErrHopsPriorityConflict,
+				}
+			}
 			return classifyErr(err)
 		}
 	}

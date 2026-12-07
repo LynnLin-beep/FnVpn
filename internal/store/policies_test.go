@@ -7,12 +7,16 @@ import (
 	"testing"
 	"time"
 
+	"github.com/fnosvpn/fnosvpn/internal/domain"
 	"github.com/fnosvpn/fnosvpn/internal/policy"
 )
 
 func TestPolicyCRUDAndHopsReplace(t *testing.T) {
 	ctx := context.Background()
 	s := newTestStore(t)
+	for _, id := range []string{"prof_aaaaaaaa", "prof_bbbbbbbb", "prof_cccccccc"} {
+		createProfile(t, s, id, "实例-"+id)
+	}
 	p := &policy.Policy{ID: "pol_a1b2c3d4", Name: "全部出网", Enabled: true,
 		Match:  policy.Classifier{Fallback: true},
 		Egress: []policy.EgressHop{{Priority: 1, ProfileID: "prof_aaaaaaaa"}, {Priority: 2, ProfileID: "prof_bbbbbbbb"}},
@@ -92,6 +96,7 @@ func TestPolicyOnAllDownPersisted(t *testing.T) {
 func TestPolicyDirectHopRoundTrip(t *testing.T) {
 	ctx := context.Background()
 	s := newTestStore(t)
+	createProfile(t, s, "prof_aaaaaaaa", "实例-direct")
 	p := &policy.Policy{ID: "pol_00000003", Name: "直连兜底", Enabled: true,
 		Match:  policy.Classifier{},
 		Egress: []policy.EgressHop{{Priority: 1, ProfileID: "prof_aaaaaaaa"}, {Priority: 2}},
@@ -195,6 +200,143 @@ func TestMigration0003UpgradesExistingPolicies(t *testing.T) {
 		t.Fatalf("%+v %v", got, err)
 	}
 	if err := s.SetActiveHop(ctx, "pol_legacy01", "", time.Unix(1700000001, 0)); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// policyErrCode 取出结构化错误码（非 PolicyError 返回 ""）。
+func policyErrCode(err error) string {
+	var pe *PolicyError
+	if errors.As(err, &pe) {
+		return pe.Code
+	}
+	return ""
+}
+
+// T1：优先级空档/0/重复必须在写入前被拒，且**不能**被报成"名称已存在"。
+func TestPolicyWriteRejectsInvalidHopPriorities(t *testing.T) {
+	ctx := context.Background()
+	s := newTestStore(t)
+	cases := map[string][]policy.EgressHop{
+		"重复":   {{Priority: 1}, {Priority: 1}},
+		"空档":   {{Priority: 2}},
+		"零值":   {{Priority: 0}},
+		"负值":   {{Priority: -1}},
+		"不从1起": {{Priority: 1}, {Priority: 3}},
+	}
+	for name, hops := range cases {
+		p := &policy.Policy{ID: "pol_" + name, Name: "策略-" + name, Enabled: true,
+			Egress: hops, Health: policy.HealthPolicy{Method: "icmp"}}
+		err := s.CreatePolicy(ctx, p)
+		if err == nil {
+			t.Fatalf("%s 必须被拒", name)
+		}
+		if got := policyErrCode(err); got != "HOPS_PRIORITY_CONFLICT" {
+			t.Fatalf("%s 的错误码 = %q，want HOPS_PRIORITY_CONFLICT (%v)", name, got, err)
+		}
+		// 关键回归：曾经撞 PK 被 classifyErr 翻成 ErrDuplicate「名称已存在」，是错码。
+		if errors.Is(err, ErrDuplicate) {
+			t.Fatalf("%s 不得被报成名称重复", name)
+		}
+		if errors.Is(err, ErrNotFound) {
+			t.Fatalf("%s 与「实例不存在」无关", name)
+		}
+		// 事务必须回滚：一条都不许落库。
+		if _, err := s.GetPolicy(ctx, p.ID); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("%s 写入了半成品: %v", name, err)
+		}
+	}
+}
+
+// T1：模型校验必须真的被调用（空名字、非法 cgroup、非法端口段都不许入库）。
+func TestPolicyWriteValidatesModel(t *testing.T) {
+	ctx := context.Background()
+	s := newTestStore(t)
+	cases := map[string]*policy.Policy{
+		"空名字": {ID: "pol_v1", Name: "", Egress: []policy.EgressHop{{Priority: 1}},
+			Health: policy.HealthPolicy{Method: "icmp"}},
+		"非法cgroup": {ID: "pol_v2", Name: "cgroup", Egress: []policy.EgressHop{{Priority: 1}},
+			Match:  policy.Classifier{Cgroups: []string{"a/../b"}},
+			Health: policy.HealthPolicy{Method: "icmp"}},
+		"非法端口段": {ID: "pol_v3", Name: "端口", Egress: []policy.EgressHop{{Priority: 1}},
+			Match:  policy.Classifier{Ports: []policy.PortRange{{Proto: "tcp", From: 100, To: 99}}},
+			Health: policy.HealthPolicy{Method: "icmp"}},
+	}
+	for name, p := range cases {
+		err := s.CreatePolicy(ctx, p)
+		if err == nil {
+			t.Fatalf("%s 必须被拒", name)
+		}
+		if got := policyErrCode(err); got != "POLICY_INVALID" {
+			t.Fatalf("%s 的错误码 = %q (%v)", name, got, err)
+		}
+		var pe *PolicyError
+		if !errors.As(err, &pe) || len(pe.Issues) == 0 || !domain.HasErrors(pe.Issues) {
+			t.Fatalf("%s 必须带 error 级 issues: %v", name, err)
+		}
+		if _, err := s.GetPolicy(ctx, p.ID); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("%s 写入了半成品", name)
+		}
+	}
+	// R1：on_all_down 归一后仍要校验，非法值不许入库。
+	bad := &policy.Policy{ID: "pol_v4", Name: "全断", Egress: []policy.EgressHop{{Priority: 1}},
+		OnAllDown: "drop", Health: policy.HealthPolicy{Method: "icmp"}}
+	err := s.CreatePolicy(ctx, bad)
+	if err == nil {
+		t.Fatal("on_all_down=drop 必须被拒")
+	}
+	var pe *PolicyError
+	if !errors.As(err, &pe) || !hasIssueCode(pe.Issues, "ON_ALL_DOWN_INVALID") {
+		t.Fatalf("want ON_ALL_DOWN_INVALID issue: %v", err)
+	}
+	if _, err := s.GetPolicy(ctx, bad.ID); !errors.Is(err, ErrNotFound) {
+		t.Fatal("非法 on_all_down 写入了")
+	}
+}
+
+// T2：policy_hops.profile_id 没有外键 → 写入时校验实例存在；空 = 直连，永远合法。
+func TestPolicyHopProfileMustExist(t *testing.T) {
+	ctx := context.Background()
+	s := newTestStore(t)
+	createProfile(t, s, "prof_real0001", "真实实例")
+
+	// 不存在 → HOPS_PROFILE_MISSING，且 errors.Is(ErrNotFound)。
+	p := &policy.Policy{ID: "pol_h1", Name: "悬空", Enabled: true,
+		Egress: []policy.EgressHop{{Priority: 1, ProfileID: "prof_ghost"}},
+		Health: policy.HealthPolicy{Method: "icmp"}}
+	err := s.CreatePolicy(ctx, p)
+	if err == nil {
+		t.Fatal("悬空 profile 必须被拒")
+	}
+	if got := policyErrCode(err); got != "HOPS_PROFILE_MISSING" {
+		t.Fatalf("错误码 = %q (%v)", got, err)
+	}
+	if !errors.Is(err, ErrNotFound) {
+		t.Fatalf("必须包装 ErrNotFound: %v", err)
+	}
+	if _, err := s.GetPolicy(ctx, p.ID); !errors.Is(err, ErrNotFound) {
+		t.Fatal("悬空候选写入了")
+	}
+	// Update 路径同样要查。
+	ok := &policy.Policy{ID: "pol_h2", Name: "正常", Enabled: true,
+		Egress: []policy.EgressHop{{Priority: 1, ProfileID: "prof_real0001"}},
+		Health: policy.HealthPolicy{Method: "icmp"}}
+	if err := s.CreatePolicy(ctx, ok); err != nil {
+		t.Fatal(err)
+	}
+	ok.Egress = []policy.EgressHop{{Priority: 1, ProfileID: "prof_ghost"}}
+	if got := policyErrCode(s.UpdatePolicy(ctx, ok)); got != "HOPS_PROFILE_MISSING" {
+		t.Fatalf("update 未校验: %v", got)
+	}
+	// 更新失败后原候选必须保持不变（同事务回滚）。
+	if got, _ := s.GetPolicy(ctx, ok.ID); len(got.Egress) != 1 || got.Egress[0].ProfileID != "prof_real0001" {
+		t.Fatalf("失败更新污染了候选: %+v", got.Egress)
+	}
+	// 空 ProfileID（直连）合法。
+	direct := &policy.Policy{ID: "pol_h3", Name: "直连", Enabled: true,
+		Egress: []policy.EgressHop{{Priority: 1}, {Priority: 2, ProfileID: "prof_real0001"}},
+		Health: policy.HealthPolicy{Method: "icmp"}}
+	if err := s.CreatePolicy(ctx, direct); err != nil {
 		t.Fatal(err)
 	}
 }
