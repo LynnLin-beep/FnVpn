@@ -89,13 +89,17 @@ func (s *Store) UpdateProfileFields(ctx context.Context, id string, sealed []byt
 	// 形似一个合法规则号（idx 位为 0），会让 ip rule 编译出无法归因的规则。
 	// 与 spec_enc 的 CASE 保护同思路：没给值就不覆盖。
 	mark := fwmarkBase | uint32(idx)
+	// iface 同样走 CASE 保护：空串表示"这次不改接口名"。它曾被无条件写入，于是
+	// PATCH /profiles/{id}（只改规格、iface 传空）会把接口名抹成空串，配置路径与
+	// 观测目标随之失去指向 —— 一次改 MTU 就打断一条正在跑的隧道。
 	res, err := s.db.ExecContext(ctx, `UPDATE profiles SET
   spec_enc  = CASE WHEN length(?) > 0 THEN ? ELSE spec_enc  END,
   spec_meta = CASE WHEN length(?) > 0 THEN ? ELSE spec_meta END,
   mark      = CASE WHEN ? > 0 THEN ? ELSE mark END,
-  generation=?, iface=?, table_id=?, updated_at=?
+  iface     = CASE WHEN length(?) > 0 THEN ? ELSE iface END,
+  generation=?, table_id=?, updated_at=?
  WHERE id=?`,
-		sealed, sealed, meta, meta, idx, int64(mark), gen, iface, tableID, time.Now().Unix(), id)
+		sealed, sealed, meta, meta, idx, int64(mark), iface, iface, gen, tableID, time.Now().Unix(), id)
 	if err != nil {
 		return classifyErr(err)
 	}
@@ -227,4 +231,19 @@ func (s *Store) ReleaseIdx(ctx context.Context, profileID string) error {
 	// 幂等：从未分配过（或已释放过）的 profile 不报错 —— 调用点常见于"创建失败后归还"。
 	_, err := s.db.ExecContext(ctx, `UPDATE idx_alloc SET released=1 WHERE profile_id=? AND released=0`, profileID)
 	return classifyErr(err)
+}
+
+// SetProfileEnabled 同步 profiles.enabled（对外可见的"是否启用"）。
+//
+// 为什么单独一条语句：enable/disable/apply 都已经在改 state，但 enabled 是对外
+// 表现的另一个维度（UI 与未来开机自启都读它）。它曾经恒为 false —— 于是
+// "启动"之后 GET /profiles/{id} 仍然说 enabled=false，前后矛盾。
+// 只碰 enabled/updated_at，绝不触碰 spec_enc（与 BumpGeneration 同一条规矩）。
+func (s *Store) SetProfileEnabled(ctx context.Context, id string, enabled bool) error {
+	res, err := s.db.ExecContext(ctx, `UPDATE profiles SET enabled=?, updated_at=? WHERE id=?`,
+		boolInt(enabled), time.Now().Unix(), id)
+	if err != nil {
+		return classifyErr(err)
+	}
+	return requireRow(res, "profile", id)
 }

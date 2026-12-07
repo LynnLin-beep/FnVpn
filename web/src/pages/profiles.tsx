@@ -29,6 +29,18 @@ export function Profiles() {
   const [peerPub, setPeerPub] = useState("");
   const [privKey, setPrivKey] = useState("");
   const [mode, setMode] = useState("full");
+  // 客户端的"分流"必须给出网段：后端对 split + 空列表直接 422（SPLIT_EMPTY），
+  // 而 P1 的表单里没有这个输入 —— 用户选了"分流"必然撞 422。这里补一个输入框，
+  // 并在提交前把"空"挡在本地，别让用户白跑一次请求才知道。
+  const [splitCidrs, setSplitCidrs] = useState("");
+
+  // cidrList 把"逗号分隔的网段"拆成数组（兼容全角逗号/空白；空项丢弃）。
+  function cidrList(): string[] {
+    return splitCidrs
+      .split(/[,，\s]+/)
+      .map((v) => v.trim())
+      .filter((v) => v !== "");
+  }
 
   const [issues, setIssues] = useState<api.Issue[]>([]);
   const [err, setErr] = useState<api.ApiError | null>(null);
@@ -51,6 +63,7 @@ export function Profiles() {
             endpoint,
             keepalive: 25,
             mode,
+            split_cidrs: cidrList(),
           };
     return { name: name.trim(), protocol: proto, role, spec };
   }
@@ -77,6 +90,10 @@ export function Profiles() {
     setNotice("");
     setIssues([]);
     try {
+      if (role === "client" && mode === "split" && cidrList().length === 0) {
+        setNotice("分流模式至少需要一个网段（逗号分隔，如 192.168.50.0/24）。");
+        return;
+      }
       const res = await api.createProfile(payload());
       // 私钥只随本次请求提交：提交后立刻从组件状态里抹掉，不在页面上留存。
       setPrivKey("");
@@ -223,6 +240,16 @@ export function Profiles() {
                   <option value="lan_only">仅内网</option>
                 </select>
               </label>
+              {mode === "split" && (
+                <label class="field">
+                  <span>分流网段（逗号分隔）</span>
+                  <input
+                    value={splitCidrs}
+                    placeholder="192.168.50.0/24, 10.0.0.0/8"
+                    onInput={(e) => setSplitCidrs((e.target as HTMLInputElement).value)}
+                  />
+                </label>
+              )}
             </>
           )}
         </div>

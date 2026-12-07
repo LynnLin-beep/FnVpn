@@ -1187,3 +1187,85 @@ func TestOpenTxLockIsImmediate(t *testing.T) {
 		t.Fatalf("outsider write error must classify as ErrBusy, got %v", werr)
 	}
 }
+
+// ---------------------------------------------------------------------------
+// 合入前修复 F3：两处字段写入语义。
+// ---------------------------------------------------------------------------
+
+// F3①：接口名是"分配结果"，只允许被**非空**值覆盖。
+//
+// 事故场景：PATCH /profiles/{id} 只改规格，调用 UpdateProfileFields 时 iface 传空串；
+// 若无条件写，一次改 MTU 就会把接口名抹成空串，配置路径与观测目标随之全部失去指向。
+func TestUpdateProfileFieldsKeepsIfaceWhenEmpty(t *testing.T) {
+	ctx := context.Background()
+	s := newTestStore(t)
+	sealed := sealSpec(t, s, testSpec())
+	p := &domain.Profile{
+		ID: "prof_aaaaaaaa", Name: "家庭中转", Protocol: domain.ProtoWireGuard,
+		Role: domain.RoleServer, State: domain.StateDraft, Iface: "fnv-wg3", TableID: 3,
+		CreatedAt: time.Now().UTC().Truncate(time.Second), UpdatedAt: time.Now().UTC().Truncate(time.Second),
+	}
+	if err := s.CreateProfile(ctx, p, sealed, `{"iface":"fnv-wg3"}`); err != nil {
+		t.Fatal(err)
+	}
+
+	// 空 iface = "这次不改接口名"（与 spec_enc / mark 的保护性语义同一条规矩）。
+	if err := s.UpdateProfileFields(ctx, p.ID, nil, "", p.Generation, "", p.TableID, 0); err != nil {
+		t.Fatal(err)
+	}
+	got, _, _, err := s.GetProfile(ctx, p.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Iface != "fnv-wg3" {
+		t.Fatalf("空的 iface 不得覆盖已有接口名: got %q, want fnv-wg3", got.Iface)
+	}
+
+	// 非空 iface 必须真正生效（否则重新分配编号后就永远改不动接口名了）。
+	if err := s.UpdateProfileFields(ctx, p.ID, nil, "", p.Generation, "fnv-wg9", 9, 9); err != nil {
+		t.Fatal(err)
+	}
+	got, _, _, err = s.GetProfile(ctx, p.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Iface != "fnv-wg9" || got.TableID != 9 {
+		t.Fatalf("非空 iface 必须写入: iface=%q table=%d", got.Iface, got.TableID)
+	}
+}
+
+// F3②：profiles.enabled 必须随 enable/disable 变化（它对外可见，不能恒为 false）。
+func TestSetProfileEnabled(t *testing.T) {
+	ctx := context.Background()
+	s := newTestStore(t)
+	createProfile(t, s, "prof_aaaaaaaa", "家庭中转")
+
+	enabledOf := func() bool {
+		t.Helper()
+		p, _, _, err := s.GetProfile(ctx, "prof_aaaaaaaa")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return p.Enabled
+	}
+	if enabledOf() {
+		t.Fatal("新建实例默认 enabled=false（draft），否则本测试失去意义")
+	}
+	if err := s.SetProfileEnabled(ctx, "prof_aaaaaaaa", true); err != nil {
+		t.Fatal(err)
+	}
+	if !enabledOf() {
+		t.Fatal("SetProfileEnabled(true) 之后必须是 enabled=true")
+	}
+	if err := s.SetProfileEnabled(ctx, "prof_aaaaaaaa", false); err != nil {
+		t.Fatal(err)
+	}
+	if enabledOf() {
+		t.Fatal("SetProfileEnabled(false) 之后必须是 enabled=false")
+	}
+
+	// 不存在的实例必须 ErrNotFound（不静默成功）。
+	if err := s.SetProfileEnabled(ctx, "prof_zzzzzzzz", true); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("want ErrNotFound, got %v", err)
+	}
+}

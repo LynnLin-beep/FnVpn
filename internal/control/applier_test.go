@@ -1239,3 +1239,221 @@ func TestConcurrentApplyAndRollbackStayConsistent(t *testing.T) {
 		t.Fatalf("disk config does not match current.json (说一套做一套):\n%s\n--- want ---\n%s", got, want)
 	}
 }
+
+// ---------------------------------------------------------------------------
+// 合入前修复 F1：接口已停（current.json Applied=false）时，Rollback 不得重放
+// `wg syncconf` —— 那条命令只改"已存在的接口"，对已 down 的接口必然失败并回 502。
+// ---------------------------------------------------------------------------
+
+// planArgvs 返回计划里每条命令的 argv 拼接，便于断言"出现了什么 / 没出现什么"。
+func planArgvs(plan Plan) []string {
+	out := make([]string, 0, len(plan.Artifacts.Commands))
+	for _, c := range plan.Artifacts.Commands {
+		out = append(out, strings.Join(c.Argv, " "))
+	}
+	return out
+}
+
+// planHasArg 报告计划里是否有某条命令含给定参数（如 up / syncconf）。
+func planHasArg(plan Plan, arg string) bool {
+	for _, c := range plan.Artifacts.Commands {
+		for _, a := range c.Argv {
+			if a == arg {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// 单元级：down=true 时必须把 syncconf 换成 wg-quick up，且哈希要跟着重算。
+//
+// 哈希重算不是附带效果而是硬要求：current.json / 快照的完整性校验是"哈希必须能从
+// 内容重算出来"，替换命令后不改哈希会让下一次启动把这份状态判成损坏。
+func TestAdjustForDownStateReplacesSyncconf(t *testing.T) {
+	a := NewApplier(exec.NewDryRun(t.TempDir()), t.TempDir())
+	p := serverProfile()
+	p.Generation = 1
+	plan := planFor(t, a, p, peersOf(0))
+	if !planHasArg(plan, "syncconf") {
+		t.Fatalf("前提不成立：第 >0 代的计划应使用 wg syncconf，got %v", planArgvs(plan))
+	}
+
+	adjusted, replaced := adjustForDownState(plan, true)
+	if !replaced {
+		t.Fatal("down=true 且计划含 wg syncconf 时必须报告已替换")
+	}
+	if planHasArg(adjusted, "syncconf") {
+		t.Fatalf("接口已停时回滚不得再出现 syncconf: %v", planArgvs(adjusted))
+	}
+	want := []string{"/usr/bin/wg-quick", "up", wireguard.ConfPath(p.ID, p.TableID)}
+	if len(adjusted.Artifacts.Commands) != 1 {
+		t.Fatalf("替换后应仍只有一条命令，got %v", planArgvs(adjusted))
+	}
+	if got := adjusted.Artifacts.Commands[0].Argv; strings.Join(got, " ") != strings.Join(want, " ") {
+		t.Fatalf("替换后的命令 = %v, want %v", got, want)
+	}
+	// 文件必须原样保留（回滚仍要写回上一代的配置内容）。
+	if len(adjusted.Artifacts.Files) != len(plan.Artifacts.Files) {
+		t.Fatalf("替换命令不得增删文件: %d -> %d", len(plan.Artifacts.Files), len(adjusted.Artifacts.Files))
+	}
+	// 哈希与替换后的内容自洽（否则 LoadCurrent 会在下次启动判成 ErrSnapshotCorrupt）。
+	h, err := artifactsHash(adjusted.Artifacts)
+	if err != nil {
+		t.Fatalf("hash adjusted artifacts: %v", err)
+	}
+	if adjusted.Hash != h {
+		t.Fatalf("adjusted hash = %q, want %q（哈希必须从替换后的内容重算）", adjusted.Hash, h)
+	}
+	// 纯函数：不得就地修改入参。
+	if !planHasArg(plan, "syncconf") || plan.Hash == adjusted.Hash {
+		t.Fatalf("adjustForDownState 必须返回新计划，不得改写入参")
+	}
+
+	// down=false：接口还在 → 原样返回（syncconf 才是对的，热更新不打断已有连接）。
+	kept, replaced := adjustForDownState(plan, false)
+	if replaced {
+		t.Fatal("down=false 时不应替换任何命令")
+	}
+	if !planHasArg(kept, "syncconf") || kept.Hash != plan.Hash {
+		t.Fatalf("down=false 必须原样返回, got %v hash=%s", planArgvs(kept), kept.Hash)
+	}
+}
+
+// 取不到接口/配置路径时保持原命令（不猜一个路径去撞别人的接口），并如实报告未替换。
+func TestAdjustForDownStateKeepsUnknownCommand(t *testing.T) {
+	arts := driver.Artifacts{Commands: []exec.Command{
+		{Argv: []string{"/usr/bin/wg", "syncconf"}}, // 缺 iface/配置路径：无法推导出 wg-quick 的目标
+	}}
+	h, _ := artifactsHash(arts)
+	plan := Plan{ProfileID: "prof_aaaaaaaa", Hash: h, Artifacts: arts}
+
+	got, replaced := adjustForDownState(plan, true)
+	if replaced {
+		t.Fatal("推不出配置路径时必须报告未替换")
+	}
+	if len(got.Artifacts.Commands) != 1 || got.Artifacts.Commands[0].Argv[1] != "syncconf" {
+		t.Fatalf("推不出目标时必须保持原命令, got %v", planArgvs(got))
+	}
+}
+
+// 端到端（Applier 级）：apply#1(gen0, up) → apply#2(gen1, syncconf) → apply#3(gen2, syncconf)
+// → disable → rollback。被恢复的那一代命令是 `wg syncconf`，而接口此刻不存在 ——
+// 修复前 rollback 会把它原样重放（真实环境 502），修复后必须换成 `wg-quick up`。
+func TestRollbackAfterStopRebuildsInterface(t *testing.T) {
+	ctx := context.Background()
+	ex := exec.NewDryRun(t.TempDir())
+	a := NewApplier(ex, t.TempDir())
+	p := serverProfile()
+
+	plan0 := planFor(t, a, p, nil) // gen0 → wg-quick up
+	if err := a.Apply(ctx, plan0); err != nil {
+		t.Fatal(err)
+	}
+	p.Generation = 1
+	plan1 := planFor(t, a, p, peersOf(0)) // gen1 → wg syncconf
+	if err := a.Apply(ctx, plan1); err != nil {
+		t.Fatal(err)
+	}
+	p.Generation = 2
+	plan2 := planFor(t, a, p, peersOf(1)) // gen2 → wg syncconf
+	if err := a.Apply(ctx, plan2); err != nil {
+		t.Fatal(err)
+	}
+	// 前提：第 2 代快照（= plan1，rollback 要恢复的那一代）命令必须是 syncconf。
+	if !planHasArg(plan1, "syncconf") {
+		t.Fatalf("前提不成立：plan1 应为 syncconf, got %v", planArgvs(plan1))
+	}
+
+	if err := a.Stop(ctx, p); err != nil {
+		t.Fatalf("stop: %v", err)
+	}
+	cur, err := a.snap.LoadCurrent(p.ID)
+	if err != nil {
+		t.Fatalf("current.json after stop: %v", err)
+	}
+	if cur.Applied {
+		t.Fatal("前提不成立：Stop 之后 current.json 必须是 Applied=false")
+	}
+
+	ex.Reset()
+	restored, err := a.Rollback(ctx, p.ID)
+	if err != nil {
+		t.Fatalf("回滚到 syncconf 那一代时必须改为重建接口，不该失败: %v", err)
+	}
+	var runs []string
+	for _, r := range ex.Records() {
+		if r.Kind == "run" {
+			runs = append(runs, strings.Join(r.Argv, " "))
+		}
+	}
+	if len(runs) != 1 {
+		t.Fatalf("回滚应只下发一条命令，got %v", runs)
+	}
+	want := strings.Join([]string{"/usr/bin/wg-quick", "up", wireguard.ConfPath(p.ID, p.TableID)}, " ")
+	if runs[0] != want {
+		t.Fatalf("接口已停时回滚必须用 wg-quick up 重建接口: got %q, want %q", runs[0], want)
+	}
+	for _, r := range runs {
+		if strings.Contains(r, "syncconf") {
+			t.Fatalf("接口已停时回滚不得出现 syncconf: %v", runs)
+		}
+	}
+	// 回报的哈希必须与真正执行的内容自洽，否则下次启动会把 current.json 判成损坏。
+	if restored.Hash == plan1.Hash {
+		t.Fatalf("替换命令后哈希必须变化（内容变了）: 仍是 %s", restored.Hash)
+	}
+	if h, err := artifactsHash(restored.Artifacts); err != nil || h != restored.Hash {
+		t.Fatalf("回滚返回的哈希与内容不自洽: %v", err)
+	}
+	// current.json 必须可读、applied=true（接口确实起来了），且指向这次真正执行的那一代。
+	cur, err = a.snap.LoadCurrent(p.ID)
+	if err != nil {
+		t.Fatalf("回滚后 current.json 必须可读: %v", err)
+	}
+	if !cur.Applied || cur.Plan.Hash != restored.Hash {
+		t.Fatalf("current.json 应为 applied=true/%s, got applied=%v/%s", restored.Hash, cur.Applied, cur.Plan.Hash)
+	}
+}
+
+// 未停用时回滚仍用 syncconf（不误改）：接口还在，热更新才不会打断其它连接。
+func TestRollbackWhenUpKeepsSyncconf(t *testing.T) {
+	ctx := context.Background()
+	ex := exec.NewDryRun(t.TempDir())
+	a := NewApplier(ex, t.TempDir())
+	p := serverProfile()
+
+	plan0 := planFor(t, a, p, nil)
+	if err := a.Apply(ctx, plan0); err != nil {
+		t.Fatal(err)
+	}
+	p.Generation = 1
+	plan1 := planFor(t, a, p, peersOf(0))
+	if err := a.Apply(ctx, plan1); err != nil {
+		t.Fatal(err)
+	}
+	p.Generation = 2
+	plan2 := planFor(t, a, p, peersOf(1))
+	if err := a.Apply(ctx, plan2); err != nil {
+		t.Fatal(err)
+	}
+
+	ex.Reset()
+	restored, err := a.Rollback(ctx, p.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var runs []string
+	for _, r := range ex.Records() {
+		if r.Kind == "run" {
+			runs = append(runs, strings.Join(r.Argv, " "))
+		}
+	}
+	want := strings.Join([]string{"/usr/bin/wg", "syncconf", wireguard.IfaceName(p.TableID), wireguard.ArtifactStrippedPath(p.ID, p.TableID)}, " ")
+	if len(runs) != 1 || runs[0] != want {
+		t.Fatalf("接口仍在时回滚必须仍用 syncconf: got %v, want %q", runs, want)
+	}
+	if restored.Hash != plan1.Hash {
+		t.Fatalf("未替换计划时哈希应原样保留: got %s want %s", restored.Hash, plan1.Hash)
+	}
+}

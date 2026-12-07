@@ -783,6 +783,8 @@ func (s *Server) handleApplyProfile(w http.ResponseWriter, r *http.Request) {
 			ProfileID: p.ID, Message: "应用成功但代际推进失败", Detail: safeErr(err), Actor: s.clientIP(r)})
 	}
 	_ = s.d.Store.UpdateProfileState(ctx, p.ID, domain.StateUp, "", "")
+	// 应用成功 = 正在运行：enabled 必须同步（它是对外可见的"是否启用"）。
+	_ = s.d.Store.SetProfileEnabled(ctx, p.ID, true)
 	_ = s.d.Store.AppendEvent(ctx, store.Event{Kind: "profile.state_changed", ProfileID: p.ID,
 		Message: "应用成功，进入 up", Detail: "hash=" + plan.Hash, Actor: s.clientIP(r)})
 	WriteJSON(w, http.StatusOK, map[string]any{"hash": plan.Hash, "generation": gen, "state": domain.StateUp})
@@ -850,6 +852,7 @@ func (s *Server) handleEnableProfile(w http.ResponseWriter, r *http.Request) {
 	gen := p.Generation + 1
 	_ = s.d.Store.BumpGeneration(ctx, p.ID, gen)
 	_ = s.d.Store.UpdateProfileState(ctx, p.ID, domain.StateUp, "", "")
+	_ = s.d.Store.SetProfileEnabled(ctx, p.ID, true)
 	_ = s.d.Store.AppendEvent(ctx, store.Event{Kind: "profile.enabled", ProfileID: p.ID,
 		Message: "启用实例", Detail: "hash=" + plan.Hash, Actor: s.clientIP(r)})
 	WriteJSON(w, http.StatusOK, map[string]any{"state": domain.StateUp, "hash": plan.Hash, "generation": gen})
@@ -872,9 +875,51 @@ func (s *Server) handleDisableProfile(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	_ = s.d.Store.UpdateProfileState(ctx, p.ID, domain.StateDown, "", "")
+	_ = s.d.Store.SetProfileEnabled(ctx, p.ID, false)
 	_ = s.d.Store.AppendEvent(ctx, store.Event{Kind: "profile.disabled", ProfileID: p.ID,
 		Message: "停用实例", Actor: s.clientIP(r)})
 	WriteJSON(w, http.StatusOK, map[string]any{"state": domain.StateDown})
+}
+
+// handleDeleteProfile 删除实例（DELETE /profiles/{id}）。
+//
+// 顺序不可换：
+//  1. **先停接口**（仅运行中的实例）：库行一删，接口就再没有主人了 —— 配置路径按实例
+//     ID 走，留着它只能靠人工 `wg-quick down` 收尾，那是"删除"最不该留下的尾巴；
+//  2. **删库**：不存在 → 404（不把"没删到任何行"说成成功）；
+//  3. **归还编号**：ReleaseIdx 只把该行标记为 released —— 编号**不回收**，released 行
+//     永久占位，所以它绝不会被再分配给另一个实例（见 store.AllocateIdx 的语义）；
+//  4. **审计** profile.deleted：删除不可撤销，必须可归因。
+//
+// 刻意**不走** loadProfile：它要解封规格，而规格损坏的实例恰恰最需要被删掉。
+// 删除是坏实例的逃生路径，不能被解密失败堵死（TableID 从元数据就能拿到）。
+func (s *Server) handleDeleteProfile(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	p, _, _, err := s.d.Store.GetProfile(ctx, r.PathValue("id"))
+	if err != nil {
+		writeMappedErr(w, err, http.StatusInternalServerError, "LOAD_FAILED", "读取实例失败")
+		return
+	}
+	// 与 disable 同一条判据：draft（从未应用）/down（已经停了）没有接口可停。
+	if p.State != domain.StateDraft && p.State != domain.StateDown {
+		if err := s.d.Applier.Stop(ctx, *p); err != nil {
+			// 停不下来就不删：否则接口会带着一份已无主的配置继续跑。
+			writeMappedErr(w, err, http.StatusBadGateway, "STOP_FAILED", "停止失败，未删除实例")
+			return
+		}
+	}
+	if err := s.d.Store.DeleteProfile(ctx, p.ID); err != nil {
+		writeMappedErr(w, err, http.StatusInternalServerError, "DELETE_FAILED", "删除实例失败")
+		return
+	}
+	// 归还编号：失败不影响"已删除"这一事实（编号至多继续保持占用），但要留痕。
+	if err := s.d.Store.ReleaseIdx(ctx, p.ID); err != nil {
+		_ = s.d.Store.AppendEvent(ctx, store.Event{Kind: "profile.idx_release_failed", Severity: "warn",
+			ProfileID: p.ID, Message: "实例已删除但编号未能标记释放", Detail: safeErr(err), Actor: s.clientIP(r)})
+	}
+	_ = s.d.Store.AppendEvent(ctx, store.Event{Kind: "profile.deleted", ProfileID: p.ID,
+		Message: "删除实例 " + p.Name, Detail: fmt.Sprintf("table_id=%d", p.TableID), Actor: s.clientIP(r)})
+	w.WriteHeader(http.StatusNoContent)
 }
 
 func (s *Server) handleRollbackProfile(w http.ResponseWriter, r *http.Request) {
@@ -891,6 +936,9 @@ func (s *Server) handleRollbackProfile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	_ = s.d.Store.UpdateProfileState(ctx, p.ID, domain.StateUp, "已回滚到 "+shortHash(prev.Hash), "")
+	// 回滚把接口带回 up（syncconf 热更新或 wg-quick up 重建），enabled 必须跟着回到 true：
+	// state=up 而 enabled=false 就是同一事实的两种说法，用户无从判断哪个是真的。
+	_ = s.d.Store.SetProfileEnabled(ctx, p.ID, true)
 	_ = s.d.Store.AppendEvent(ctx, store.Event{Kind: "profile.rolled_back", ProfileID: p.ID,
 		Message: "回滚到 " + shortHash(prev.Hash), Detail: "hash=" + prev.Hash, Actor: s.clientIP(r)})
 	WriteJSON(w, http.StatusOK, map[string]any{"hash": prev.Hash})

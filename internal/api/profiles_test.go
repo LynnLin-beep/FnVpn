@@ -1275,3 +1275,251 @@ func TestApplyWithCorruptCurrentStateReturns500(t *testing.T) {
 		t.Fatalf("want SNAPSHOT_CORRUPT, got %q", code)
 	}
 }
+
+// ---------------------------------------------------------------------------
+// 合入前修复 F3：字段写入语义（PATCH 不得抹掉接口名；enabled 必须跟着状态走）。
+// ---------------------------------------------------------------------------
+
+// profileView 是 GET /profiles/{id} 的最小断言视图。
+type profileView struct {
+	ID         string `json:"id"`
+	Iface      string `json:"iface"`
+	TableID    int    `json:"table_id"`
+	Enabled    bool   `json:"enabled"`
+	State      string `json:"state"`
+	Generation int64  `json:"generation"`
+}
+
+func getProfileView(t *testing.T, h http.Handler, hdr map[string]string, id string) profileView {
+	t.Helper()
+	rec := doJSON(t, h, "GET", "/api/v1/profiles/"+id, nil, hdr)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("get profile: %d %s", rec.Code, rec.Body)
+	}
+	var p profileView
+	if err := json.Unmarshal(rec.Body.Bytes(), &p); err != nil {
+		t.Fatalf("bad profile body: %s", rec.Body)
+	}
+	return p
+}
+
+// F3①：PATCH 只改规格 —— 接口名与编号是分配结果，不能被"没给值"清掉。
+func TestPatchProfileKeepsIface(t *testing.T) {
+	srv, _ := newTestServer(t, "pw-123456")
+	h := srv.Handler()
+	c, csrf := loginOK(t, h, "pw-123456")
+	hdr := authHdr(c.String(), csrf)
+	cr := mustCreateProfile(t, h, hdr, "patch-iface")
+	if cr.Iface == "" {
+		t.Fatal("前提不成立：创建应分配接口名")
+	}
+
+	// 只改 MTU，不提供 iface/private_key。
+	rec := doJSON(t, h, "PATCH", "/api/v1/profiles/"+cr.ID, map[string]any{
+		"spec": map[string]any{"listen_port": 51820, "address": "10.181.0.1/24", "mtu": 1380},
+	}, hdr)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("patch: %d %s", rec.Code, rec.Body)
+	}
+	got := getProfileView(t, h, hdr, cr.ID)
+	if got.Iface != cr.Iface {
+		t.Fatalf("PATCH 之后接口名被改掉了: got %q, want %q", got.Iface, cr.Iface)
+	}
+	if got.TableID != cr.TableID {
+		t.Fatalf("PATCH 不得改编号: got %d want %d", got.TableID, cr.TableID)
+	}
+}
+
+// F3②：enabled 是对外可见字段，必须随 apply/enable/disable 变化（曾恒为 false）。
+func TestEnableDisableTogglesEnabledField(t *testing.T) {
+	srv, _ := newTestServer(t, "pw-123456")
+	h := srv.Handler()
+	c, csrf := loginOK(t, h, "pw-123456")
+	hdr := authHdr(c.String(), csrf)
+	cr := mustCreateProfile(t, h, hdr, "enabled-flag")
+
+	if p := getProfileView(t, h, hdr, cr.ID); p.Enabled {
+		t.Fatal("新建（draft）实例不应是 enabled=true")
+	}
+	// 应用成功 = 正在运行 → enabled=true。
+	if rec := doJSON(t, h, "POST", "/api/v1/profiles/"+cr.ID+"/apply",
+		map[string]string{"plan_hash": cr.Plan.Hash}, hdr); rec.Code != http.StatusOK {
+		t.Fatalf("apply: %d %s", rec.Code, rec.Body)
+	}
+	if p := getProfileView(t, h, hdr, cr.ID); !p.Enabled {
+		t.Fatalf("apply 成功后 enabled 必须为 true（enabled=%v state=%q）", p.Enabled, p.State)
+	}
+
+	// 停用 → false。
+	if rec := doJSON(t, h, "POST", "/api/v1/profiles/"+cr.ID+"/disable", nil, hdr); rec.Code != http.StatusOK {
+		t.Fatalf("disable: %d %s", rec.Code, rec.Body)
+	}
+	if p := getProfileView(t, h, hdr, cr.ID); p.Enabled {
+		t.Fatalf("disable 之后 enabled 必须为 false（enabled=%v state=%q）", p.Enabled, p.State)
+	}
+
+	// 再启用 → true。
+	if rec := doJSON(t, h, "POST", "/api/v1/profiles/"+cr.ID+"/enable", nil, hdr); rec.Code != http.StatusOK {
+		t.Fatalf("enable: %d %s", rec.Code, rec.Body)
+	}
+	if p := getProfileView(t, h, hdr, cr.ID); !p.Enabled {
+		t.Fatalf("enable 之后 enabled 必须为 true（enabled=%v state=%q）", p.Enabled, p.State)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// 合入前修复 F4：补上实例删除（没有它，建错的实例只能靠手工进库删 —— 死路）。
+// ---------------------------------------------------------------------------
+
+// runArgvs 返回 DryRun 记录里所有 run 的 argv 拼接。
+func runArgvs(ex *exec.DryRun) []string {
+	var out []string
+	for _, r := range ex.Records() {
+		if r.Kind == "run" {
+			out = append(out, strings.Join(r.Argv, " "))
+		}
+	}
+	return out
+}
+
+// DELETE /profiles/{id}：运行中的实例必须先停接口 → 删库 → 归还编号 → 留审计；
+// 删完再删必须 404；编号不回收（新实例拿不到刚删掉的那个编号）。
+func TestDeleteProfileEndpoint(t *testing.T) {
+	srv, st := newTestServer(t, "pw-123456")
+	h := srv.Handler()
+	c, csrf := loginOK(t, h, "pw-123456")
+	hdr := authHdr(c.String(), csrf)
+	cr := mustCreateProfile(t, h, hdr, "deletable")
+	if rec := doJSON(t, h, "POST", "/api/v1/profiles/"+cr.ID+"/apply",
+		map[string]string{"plan_hash": cr.Plan.Hash}, hdr); rec.Code != http.StatusOK {
+		t.Fatalf("apply: %d %s", rec.Code, rec.Body)
+	}
+
+	dr := srv.d.Exec.(*exec.DryRun)
+	dr.Reset()
+	rec := doJSON(t, h, "DELETE", "/api/v1/profiles/"+cr.ID, nil, hdr)
+	if rec.Code != http.StatusNoContent {
+		t.Fatalf("delete: %d %s", rec.Code, rec.Body)
+	}
+	// 运行中的实例删除前必须先停：库行一删，接口就再没有主人了（配置路径随实例走）。
+	runs := runArgvs(dr)
+	if len(runs) == 0 || !strings.Contains(runs[0], "down") {
+		t.Fatalf("删除运行中的实例必须先下发 down, got %v", runs)
+	}
+
+	// 删完即 404（读与写两条路径都要如实 404，而不是"空实例"）。
+	if rec := doJSON(t, h, "GET", "/api/v1/profiles/"+cr.ID, nil, hdr); rec.Code != http.StatusNotFound {
+		t.Fatalf("after delete GET must 404, got %d %s", rec.Code, rec.Body)
+	}
+	rec = doJSON(t, h, "DELETE", "/api/v1/profiles/"+cr.ID, nil, hdr)
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("second delete must 404, got %d %s", rec.Code, rec.Body)
+	}
+	if code := errCode(t, rec); code != "NOT_FOUND" {
+		t.Fatalf("want NOT_FOUND, got %q", code)
+	}
+
+	// 审计：删除是可归因的（谁删的、哪个编号）。
+	evs := eventsOf(t, st)
+	var deleted bool
+	for _, e := range evs {
+		if e.Kind == "profile.deleted" && e.ProfileID == cr.ID && e.Actor != "" {
+			deleted = true
+		}
+	}
+	if !deleted {
+		t.Fatalf("删除必须留 profile.deleted 审计; events=%+v", evs)
+	}
+
+	// 编号"不回收"语义不变：刚释放的编号仍占位，新实例必须拿另一个号。
+	next := mustCreateProfile(t, h, hdr, "after-delete")
+	if next.TableID == cr.TableID {
+		t.Fatalf("编号不回收：新实例不得复用刚删除的 table_id=%d", cr.TableID)
+	}
+}
+
+// 从未应用过的实例（draft）没有接口可停：删除不得下发任何命令，但仍要成功。
+func TestDeleteDraftProfileRunsNoCommand(t *testing.T) {
+	srv, _ := newTestServer(t, "pw-123456")
+	h := srv.Handler()
+	c, csrf := loginOK(t, h, "pw-123456")
+	hdr := authHdr(c.String(), csrf)
+	cr := mustCreateProfile(t, h, hdr, "draft-delete")
+
+	dr := srv.d.Exec.(*exec.DryRun)
+	dr.Reset()
+	if rec := doJSON(t, h, "DELETE", "/api/v1/profiles/"+cr.ID, nil, hdr); rec.Code != http.StatusNoContent {
+		t.Fatalf("delete draft: %d %s", rec.Code, rec.Body)
+	}
+	if runs := runArgvs(dr); len(runs) != 0 {
+		t.Fatalf("draft 实例没有接口可停，不该下发命令: %v", runs)
+	}
+}
+
+// 规格密文损坏的实例必须仍然可删：删除是"坏实例的逃生路径"，
+// 走 loadProfile（要解密规格）会把这条路堵死 —— 那才是真正的死路。
+func TestDeleteProfileWorksWithCorruptSpec(t *testing.T) {
+	srv, st := newTestServer(t, "pw-123456")
+	h := srv.Handler()
+	c, csrf := loginOK(t, h, "pw-123456")
+	hdr := authHdr(c.String(), csrf)
+	cr := mustCreateProfile(t, h, hdr, "corrupt-delete")
+
+	// 把 spec_enc 换成不可能是密文的字节（长度 < nonce）。
+	if err := st.UpdateProfileFields(context.Background(), cr.ID, []byte("boom"), "", 0, "", 0, 0); err != nil {
+		t.Fatalf("corrupt spec: %v", err)
+	}
+	if rec := doJSON(t, h, "GET", "/api/v1/profiles/"+cr.ID, nil, hdr); rec.Code != http.StatusInternalServerError {
+		t.Fatalf("前提不成立：坏规格读详情应 500, got %d", rec.Code)
+	}
+	if rec := doJSON(t, h, "DELETE", "/api/v1/profiles/"+cr.ID, nil, hdr); rec.Code != http.StatusNoContent {
+		t.Fatalf("坏规格实例必须仍可删除，否则只能手工进库: %d %s", rec.Code, rec.Body)
+	}
+}
+
+// 回滚把接口带回 up → enabled 必须同步回 true。
+// 否则会出现 state=up 而 enabled=false 的自相矛盾（正是 F3② 要根治的那类漂移）。
+func TestRollbackSyncsEnabledField(t *testing.T) {
+	srv, _ := newTestServer(t, "pw-123456")
+	h := srv.Handler()
+	c, csrf := loginOK(t, h, "pw-123456")
+	hdr := authHdr(c.String(), csrf)
+	cr := mustCreateProfile(t, h, hdr, "rollback-enabled")
+
+	if rec := doJSON(t, h, "POST", "/api/v1/profiles/"+cr.ID+"/apply",
+		map[string]string{"plan_hash": cr.Plan.Hash}, hdr); rec.Code != http.StatusOK {
+		t.Fatalf("apply#1: %d %s", rec.Code, rec.Body)
+	}
+	// 加一个对端 → 计划变化 → apply#2 会为上一代留快照（回滚的来源）。
+	if rec := doJSON(t, h, "POST", "/api/v1/profiles/"+cr.ID+"/peers", map[string]any{"name": "手机"}, hdr); rec.Code != http.StatusCreated {
+		t.Fatalf("peer create: %d %s", rec.Code, rec.Body)
+	}
+	rec := doJSON(t, h, "POST", "/api/v1/profiles/"+cr.ID+"/plan", nil, hdr)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("plan#2: %d %s", rec.Code, rec.Body)
+	}
+	var plan2 struct {
+		Hash string `json:"hash"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &plan2); err != nil {
+		t.Fatalf("bad plan body: %s", rec.Body)
+	}
+	if rec := doJSON(t, h, "POST", "/api/v1/profiles/"+cr.ID+"/apply",
+		map[string]string{"plan_hash": plan2.Hash}, hdr); rec.Code != http.StatusOK {
+		t.Fatalf("apply#2: %d %s", rec.Code, rec.Body)
+	}
+
+	if rec := doJSON(t, h, "POST", "/api/v1/profiles/"+cr.ID+"/disable", nil, hdr); rec.Code != http.StatusOK {
+		t.Fatalf("disable: %d %s", rec.Code, rec.Body)
+	}
+	if p := getProfileView(t, h, hdr, cr.ID); p.Enabled {
+		t.Fatalf("disable 之后 enabled 必须为 false")
+	}
+	if rec := doJSON(t, h, "POST", "/api/v1/profiles/"+cr.ID+"/rollback", nil, hdr); rec.Code != http.StatusOK {
+		t.Fatalf("rollback: %d %s", rec.Code, rec.Body)
+	}
+	p := getProfileView(t, h, hdr, cr.ID)
+	if p.State != string(domain.StateUp) || !p.Enabled {
+		t.Fatalf("回滚后 state=up 且 enabled=true，got state=%q enabled=%v", p.State, p.Enabled)
+	}
+}

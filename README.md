@@ -25,7 +25,9 @@ Web 控制台，负责生成配置、下发到数据面、并把每一次变更�
   计划预览、应用、启停、回滚、对端管理）/ 体检明细。
 - **环境体检（doctor）**：内核模块、`/dev/net/tun`、`wg` 二进制、IP 转发、nft、端口占用、
   cgroup v2、dnsmasq、磁盘空间，逐项给出 `ok/warn/fail` 与「建议」。
-- **审计事件**：`/events`（分页）与 `/events/sse`（心跳），记录创建/应用/停用/回滚/对端变更。
+- **审计事件**：`/events`（分页）与 `/events/sse`（心跳），记录创建/应用/停用/回滚/删除/对端变更，
+  以及两类敏感动作：登录成功与失败（`kind=audit`，明细只含 IP 与原因、**绝不含口令**）、
+  一次性导出客户端凭据（`peer.key_exported`）。
 - **DryRun（模拟）执行模式**：命令不真的执行、文件写到影子根，但走完整的业务逻辑与状态机。
   DryRun 下接口一律自报 `simulated: true`；拿不到可信观测时自报 `unobserved: true`，
   **不会把「没观测到」说成「不存在」**。
@@ -202,14 +204,15 @@ npm run dev      # http://127.0.0.1:5173，/api 已代理到 127.0.0.1:8099
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
 | POST | `/auth/login` | 口令登录；返回 `csrf`、`readonly`、`version`、`dry_run` |
-| POST | `/auth/logout` | 结束会话（写方法：需 CSRF；只读会话不可登出） |
+| POST | `/auth/logout` | 结束会话（写方法：需 CSRF；只读会话**可**登出——登出不算业务写） |
 | GET | `/auth/me` | 会话元数据（`readonly` / `csrf` / `version` / `dry_run` / `expires`） |
 | GET | `/system/doctor` | 环境体检报告（`checks[]` / `overall` / `simulated`） |
 | GET | `/profiles` | 实例列表（不含 spec、不含任何密钥） |
 | POST | `/profiles/validate` | 预检：只回 `issues[]`，不落库（失败也是 200） |
 | POST | `/profiles` | 创建实例；响应带 `plan.hash`（可直接 apply） |
-| GET | `/profiles/{id}` | 实例详情（含**非敏感** spec） |
-| PATCH | `/profiles/{id}` | 修改规格（改名 422、换服务端私钥 422） |
+| GET | `/profiles/{id}` | 实例详情（含**非敏感** spec；`enabled` 随 apply/enable/disable 同步） |
+| PATCH | `/profiles/{id}` | 修改规格（改名 422、换服务端私钥 422；不给 `iface` 就不会被清空） |
+| DELETE | `/profiles/{id}` | 删除实例：先停接口 → 删库 → 归还编号（编号不回收）→ 审计 `profile.deleted`；不存在 → `404` |
 | GET | `/profiles/{id}/status` | 实测观测：`probe.present/unobserved/simulated` 三态 |
 | POST | `/profiles/{id}/plan` | 生成变更计划（纯计算：不写盘、不跑命令；因此不要求 CSRF） |
 | POST | `/profiles/{id}/apply` | 应用计划，body `{"plan_hash":"…"}`；哈希不符 → `409 PLAN_STALE` |

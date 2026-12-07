@@ -86,6 +86,8 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /api/v1/profiles", s.requireSession(s.requireCSRF(s.requireWritable(s.handleCreateProfile))))
 	s.mux.HandleFunc("GET /api/v1/profiles/{id}", s.requireSession(s.handleGetProfile))
 	s.mux.HandleFunc("PATCH /api/v1/profiles/{id}", s.requireSession(s.requireCSRF(s.requireWritable(s.handleUpdateProfile))))
+	// 删除：写操作（CSRF + 只读拦截）；先停接口再删库，见 handleDeleteProfile。
+	s.mux.HandleFunc("DELETE /api/v1/profiles/{id}", s.requireSession(s.requireCSRF(s.requireWritable(s.handleDeleteProfile))))
 	s.mux.HandleFunc("GET /api/v1/profiles/{id}/status", s.requireSession(s.handleProfileStatus))
 	s.mux.HandleFunc("POST /api/v1/profiles/{id}/plan", s.requireSession(s.handlePlanProfile))
 	s.mux.HandleFunc("POST /api/v1/profiles/{id}/apply", s.requireSession(s.requireCSRF(s.requireWritable(s.handleApplyProfile))))

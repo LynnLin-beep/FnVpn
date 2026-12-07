@@ -14,6 +14,8 @@
 //   - Apply 幂等：同一 plan.Hash 连续调用不产生任何写入或命令。
 //   - plan_hash 与本计划内容不符 → ErrPlanStale（T15 映射成 409）。
 //   - 回滚不得静默成功：没有快照 → ErrNoSnapshot；快照/状态损坏 → ErrSnapshotCorrupt。
+//   - 回滚不得对着已停的接口重放 `wg syncconf`：按 current.json 的 Applied 判断，
+//     换成 `wg-quick up` 重建接口（见 adjustForDownState）。
 //   - 命令以非零退出码结束时**不**提交 applied/last：状态必须停留在上一次成功的那一代。
 //   - "当前已应用计划"持久化在 <snapRoot>/<profileID>/current.json（0600），
 //     进程重启后据此还原"上一代"（否则回滚会跳代或 ErrNoSnapshot）。
@@ -27,6 +29,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"path"
 	"sort"
 	"strings"
 	"sync"
@@ -428,6 +431,10 @@ func (a *Applier) Stop(ctx context.Context, p domain.Profile) error {
 //
 // 读盘与提交在同一个临界区里（F2）：LoadLatest 与"写 applied/last/current.json"
 // 若是分开的，并发 Apply 可以在两者之间落新一代，回滚就会停在非最新代。
+//
+// 第六条不变式（合入前修复 F1）：**回滚必须尊重"接口已停"这个事实**。current.json 的
+// Applied=false 表示用户先停后回滚；此时被恢复那一代的 `wg syncconf` 无接口可改，
+// 必须换成 `wg-quick up`（见 adjustForDownState），否则回滚恒定 502。
 func (a *Applier) Rollback(ctx context.Context, profileID string) (Plan, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -442,9 +449,21 @@ func (a *Applier) Rollback(ctx context.Context, profileID string) (Plan, error) 
 		// ErrNoSnapshot / ErrSnapshotCorrupt 原样上抛（T15 分别映射 409 / 502）。
 		return Plan{}, err
 	}
-	if err := a.writeAndRun(ctx, prev); err != nil {
+	// 接口已被停用（current.json 的 Applied=false）时，被恢复的那一代命令可能是
+	// `wg syncconf` —— 它只改**已存在的**接口。原样重放必然失败并回 502，用户看到的是
+	// "回滚失败"而不是"配置回去了"。这里把它换成 `wg-quick up`（重建接口）。
+	down := a.interfaceDown(profileID)
+	replay, replaced := adjustForDownState(prev, down)
+	if err := a.writeAndRun(ctx, replay); err != nil {
+		if down && !replaced && hasSyncconf(prev) {
+			// 推不出 wg-quick 的目标路径：保持原命令（不猜路径），但必须说明为什么没适配。
+			return Plan{}, fmt.Errorf("rollback %s: 接口已停用，但无法从计划推导出 wg-quick 的配置路径，已按原命令（wg syncconf）重放: %w", profileID, err)
+		}
 		return Plan{}, fmt.Errorf("rollback %s: %w", profileID, err)
 	}
+	// 替换过命令时，prev 必须是**真正执行的那一份**：applied/last 与 current.json 都指向它，
+	// 否则下一次 Apply 的幂等判断会拿一个从未执行过的哈希作比较。
+	prev = replay
 	a.applied[profileID] = prev.Hash
 	a.last[profileID] = prev
 	if m := a.snap.MaxGen(profileID); m > a.seq[profileID] {
@@ -455,4 +474,114 @@ func (a *Applier) Rollback(ctx context.Context, profileID string) (Plan, error) 
 		return Plan{}, fmt.Errorf("rollback %s: restored on disk but persisting current state failed: %w", profileID, err)
 	}
 	return prev, nil
+}
+
+// interfaceDown 报告"该实例的接口此刻是否已经被停掉"。
+//
+// 真相来自 current.json 的 Applied（Stop 会把它写成 false，见 SnapshotStore.SaveCurrent）。
+// 读不到或是损坏时保守地返回 false —— 也就是**不做**任何命令替换：此时"接口还在"与
+// "接口已停"都可能成立，而猜错的两种代价不对称：
+//   - 猜成已停（换成 wg-quick up）会在接口仍然存在时把它拆掉重建，打断全部已有连接；
+//   - 猜成还在（保留 syncconf）最多换来一次命令失败，错误串里能看到真实原因。
+func (a *Applier) interfaceDown(profileID string) bool {
+	cur, err := a.snap.LoadCurrent(profileID)
+	if err != nil {
+		return false
+	}
+	return !cur.Applied
+}
+
+// downStateRebuildTimeout 是"接口已停后用 wg-quick up 重建"的命令超时。
+//
+// 与驱动在 Generation==0 时生成的那条 up 命令同一个量级（wg-quick 要建接口、配地址、
+// 跑 DNS/ip 钩子，30s 是留了余量的）。常量在本包重复一份而不是从驱动导入，是因为
+// 驱动按协议区分超时，而这里是"重放时的执行策略"，不应反向依赖某个驱动的私有常量。
+const downStateRebuildTimeout = 30 * time.Second
+
+// adjustForDownState 把"接口已停（down=true）时要重放的命令"适配到真实状态。
+//
+// 只做一件事：把 `wg syncconf <iface> <stripped>` 换成 `wg-quick up <conf>`。
+// syncconf 只更新**已存在**接口的对端表；接口 already down 时它必然失败（找不到设备），
+// 而 wg-quick up 会重新建接口、配地址（Table=off 仍然不写路由）。
+//
+// wg-quick 的目标配置**不靠拼字符串推导**，而是在这份计划自己的文件里找 basename 等于
+// `<iface>.conf` 的那一份（wg-quick 正是用 basename 决定接口名，两者必须一致）。
+// 找不到就整份保持原样并返回 replaced=false，由调用方把"无法适配"写进错误 ——
+// 绝不猜一个路径去动别人的接口。
+//
+// 替换后必须重算 Hash：计划的所有完整性校验（快照 meta.json / current.json）都要求
+// "哈希能从内容重算出来"。内容变了而哈希没变，下一次启动会把这份状态判成损坏。
+//
+// 纯函数：只读取入参，返回新 Plan（入参不被修改）。
+func adjustForDownState(plan Plan, down bool) (Plan, bool) {
+	if !down || !hasSyncconf(plan) {
+		return plan, false
+	}
+	cmds := make([]exec.Command, 0, len(plan.Artifacts.Commands))
+	for _, c := range plan.Artifacts.Commands {
+		if !isSyncconfCmd(c.Argv) {
+			cmds = append(cmds, c)
+			continue
+		}
+		confPath, ok := confPathForSyncconf(plan, c.Argv)
+		if !ok {
+			// 全有或全无：一半替换的命令序列比"完全不替换"更难推理。
+			return plan, false
+		}
+		cmds = append(cmds, exec.Command{
+			Argv:    []string{"/usr/bin/wg-quick", "up", confPath},
+			Timeout: downStateRebuildTimeout,
+		})
+	}
+	out := plan
+	out.Artifacts = plan.Artifacts
+	out.Artifacts.Commands = cmds
+	h, err := artifactsHash(out.Artifacts)
+	if err != nil {
+		return plan, false // 算不出哈希就不替换：宁可让原命令失败，也不制造一份自相矛盾的计划
+	}
+	out.Hash = h
+	return out, true
+}
+
+// hasSyncconf 报告计划里是否有 `wg syncconf` 命令。
+func hasSyncconf(plan Plan) bool {
+	for _, c := range plan.Artifacts.Commands {
+		if isSyncconfCmd(c.Argv) {
+			return true
+		}
+	}
+	return false
+}
+
+// isSyncconfCmd 判定一条命令是否是 `wg syncconf …`。
+//
+// 用 path.Base 比较程序名：同一份二进制可能被写成 /usr/bin/wg 或 /usr/sbin/wg，
+// 而 `wg-quick`/`wg` 必须区分开（base("…/wg-quick") != "wg"）。
+func isSyncconfCmd(argv []string) bool {
+	if len(argv) < 2 {
+		return false
+	}
+	return path.Base(argv[0]) == "wg" && argv[1] == "syncconf"
+}
+
+// confPathForSyncconf 在计划自身的文件里找出 `wg-quick up` 该加载的那份配置。
+//
+// 判据是 basename == `<iface>.conf`（iface 取自 `wg syncconf <iface> …` 的第二个参数）：
+// 这是驱动既有的落盘布局（ConfPath 的 basename 就是接口名），而不是新约定的命名。
+func confPathForSyncconf(plan Plan, argv []string) (string, bool) {
+	if len(argv) < 3 {
+		return "", false
+	}
+	iface := argv[2]
+	if iface == "" {
+		return "", false
+	}
+	want := iface + ".conf"
+	for _, f := range plan.Artifacts.Files {
+		if path.Base(f.Path) == want {
+			return f.Path, true
+		}
+	}
+	return "", false
 }

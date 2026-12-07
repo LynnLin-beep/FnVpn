@@ -266,6 +266,14 @@ func (s *Server) handleCreatePeer(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// 审计：这是密钥材料离开控制面的那一刻（config_text 里是客户端私钥与 PSK，
+	// qr_png 是同一份内容的编码）。必须在**回响应之前**落下，否则"发出去了却没记录"
+	// 的窗口就是审计缺口。明细只写导出发生在哪个对端，绝不写配置内容。
+	_ = s.d.Store.AppendEvent(ctx, store.Event{Kind: "peer.key_exported", Severity: "audit",
+		ProfileID: p.ID, PeerID: peer.ID, Actor: s.clientIP(r),
+		Message: "导出对端 " + peer.Name + " 的客户端配置（一次性）",
+		Detail:  "endpoint=" + endpoint + " tunnel_ip=" + ip.String()})
+
 	// P1 不持久化客户端私钥：配置与二维码**只在这一次响应里**给出。
 	// UI 必须强提示"立即保存，关掉就没了"。
 	WriteJSON(w, http.StatusCreated, map[string]any{
