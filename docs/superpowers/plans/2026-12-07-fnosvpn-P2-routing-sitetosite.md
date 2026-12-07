@@ -33,7 +33,8 @@
 
 以下为 spec 的项目级硬约束（逐字来自 §6/§8/§12/§16.3/§17），**每个任务都隐含包含**：
 
-- **fwmark**：`mark = 0x5600 | idx`，`idx ∈ [1,254]`；匹配时用 `0x5600/0xff00`。
+- **fwmark**：`mark = 0x5600 | idx`，`idx ∈ [1,254]`；**匹配必须用全掩码 `0x560N/0xffff`**。
+  > 修正（P2-T6 审查 C1）：早期版本写 `0x5600/0xff00` 是**错的**——`ip rule` 语义为 `(mark & mask) == (value & mask)`，高字节掩码会让每条规则匹配全部 `0x56xx`，prio 最小者吃掉所有打标流量（所有隧道都进 table 1001）。掩码只用于「判断某 mark 是否属于我方区间」这类纯计算场景（`MarkMatches`）。
 - **路由表**：`table = 1000 + idx`（1001–1254），**避开系统默认 255/254/253**。
 - **`ip rule` 优先级**：`10000 + idx`（10001 起）；管理面守卫规则用 `9900+i`，**必须严格小于 10001**。
 - **接口名**：`fnv-<proto><idx>`，≤15 字符；P2 只处理 `fnv-wg<idx>`。
@@ -96,9 +97,9 @@ import "testing"
 
 func TestTunnelSpaceArithmetic(t *testing.T) {
 	for _, c := range []struct{ idx int; mark uint32; table, prio int; sel string }{
-		{1, 0x5601, 1001, 10001, "0x5601/0xff00"},
-		{2, 0x5602, 1002, 10002, "0x5602/0xff00"},
-		{254, 0x56fe, 1254, 10254, "0x56fe/0xff00"},
+		{1, 0x5601, 1001, 10001, "0x5601/0xffff"},
+		{2, 0x5602, 1002, 10002, "0x5602/0xffff"},
+		{254, 0x56fe, 1254, 10254, "0x56fe/0xffff"},
 	} {
 		if TunnelMark(c.idx) != c.mark || TunnelTable(c.idx) != c.table || TunnelPrio(c.idx) != c.prio ||
 			MarkSelector(TunnelMark(c.idx)) != c.sel {
@@ -108,7 +109,7 @@ func TestTunnelSpaceArithmetic(t *testing.T) {
 	}
 }
 
-// 掩码只覆盖高字节，idx 落低字节：0x5600/0xff00 才能一网打尽我方 mark。
+// 判区间用高字节掩码（MarkMatches）；装规则必须全掩码，否则首条规则吃掉全部 0x56xx。
 func TestMarkMaskCoversAllIdxs(t *testing.T) {
 	for idx := 1; idx <= 254; idx++ {
 		if m := TunnelMark(idx); !MarkMatches(m) || m&MarkMask != MarkBase { t.Fatalf("idx=%d mark=%#x", idx, m) }
