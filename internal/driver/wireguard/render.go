@@ -22,6 +22,11 @@ const tableOff = "Table = off\n"
 // 路径刻意**不放在 /etc/wireguard/**：那里是 wg-quick 的默认搜索目录，
 // `wg-quick up <name>` 会把 <name> 当成该目录下的文件名，同名实例会互相覆盖；
 // 而且其它管理工具会把它当成"用户手写配置"来接管。
+//
+// 安全不变量：本函数**不做校验**，它只把 profileID 当一个已校验的路径分量拼接。
+// profileID 的安全判据在 ValidateProfileID（`^[a-z0-9_-]{8,32}$`，不允许 `/`/`.`），
+// 并且所有产生写盘路径的入口（Plan / DownCommands）在调用本函数之前都先跑了它。
+// 这样既保持了签名稳定（T14 的 Stop 直接消费 DownCommands），又不让 `../` 逃出目录。
 func ProfileDir(profileID string) string {
 	return "/etc/fnosvpn/profiles/" + profileID
 }
@@ -173,6 +178,11 @@ func RenderClient(spec domain.WGClientSpec, _ string) (string, error) {
 	if !spec.Address.IsValid() {
 		return "", errors.New("wireguard: client address invalid")
 	}
+	// 分流模式必须有网段：空列表会渲染出 `AllowedIPs = `，wg 会拒绝**整份**配置
+	// （这不是"什么都不走"，而是配置非法）。宁可报错让用户补 CIDR。
+	if spec.Mode == domain.WGSplit && len(spec.SplitCIDRs) == 0 {
+		return "", errors.New("wireguard: split mode requires at least one CIDR")
+	}
 	for _, f := range []struct{ name, val string }{
 		{"private key", spec.PrivateKey},
 		{"peer public key", spec.PeerPublicKey},
@@ -232,7 +242,10 @@ func clientAllowedIPs(spec domain.WGClientSpec) []string {
 	}
 }
 
-// MustParsePrefixes 便利函数，供 API 层把 JSON 字符串数组转成前缀。
+// MustParsePrefixes 便利函数，把 API 请求里的 JSON 字符串数组（如
+// ["192.168.50.0/24"]）转成前缀。**保留给 T15 的 createProfile 处理器使用**
+// （plan 第 5668 行 `cidrs, err := wireguard.MustParsePrefixes(sp.SplitCIDRs)`），
+// 本包内部不消费它。
 func MustParsePrefixes(in []string) ([]netip.Prefix, error) {
 	out := make([]netip.Prefix, 0, len(in))
 	for _, s := range in {

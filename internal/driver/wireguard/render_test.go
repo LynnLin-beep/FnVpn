@@ -27,6 +27,20 @@ func peer(name, pub, ip string) domain.Peer {
 	}
 }
 
+// readGolden 读取 testdata/golden 下的黄金文件。
+//
+// 四个黄金文件（wg_server.conf / wg_client_full.conf / wg_client_split.conf /
+// wg_stripped.conf）都以**渲染器/剥离器的实际输出**落盘：改渲染逻辑就必须
+// 同步改这里的期望值，否则测试红。
+func readGolden(t *testing.T, name string) string {
+	t.Helper()
+	b, err := os.ReadFile(filepath.Join("..", "..", "..", "testdata", "golden", name))
+	if err != nil {
+		t.Fatalf("golden %s missing: %v", name, err)
+	}
+	return string(b)
+}
+
 func TestRenderServerGolden(t *testing.T) {
 	peers := []domain.Peer{
 		peer("手机", "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=", "10.181.0.2"),
@@ -36,14 +50,64 @@ func TestRenderServerGolden(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want, err := os.ReadFile(filepath.Join("..", "..", "..", "testdata", "golden", "wg_server.conf"))
-	if err != nil {
-		t.Fatalf("golden missing: %v", err)
-	}
 	// 逐字节比对（不 TrimSpace）：换行/空格变化同样算回归——配置文件的
 	// 每一行都会被 wg-quick 解析，多一个空行或多一个尾随空格都应被看见。
 	// 这里的 fixture 私钥是全 A 的占位值，不是真实密钥，可以打印。
-	if got != string(want) {
+	if want := readGolden(t, "wg_server.conf"); got != want {
+		t.Fatalf("golden mismatch (byte-exact):\n--- got ---\n%s\n--- want ---\n%s", got, want)
+	}
+}
+
+// goldenClientFullSpec 是 wg_client_full.conf 的**输入**（spec 逐字段见下），
+// 改它必须同步改黄金文件。输出末尾恰好一个换行（渲染器保证）。
+func goldenClientFullSpec() domain.WGClientSpec {
+	return domain.WGClientSpec{
+		Address:       netip.MustParsePrefix("10.181.0.2/24"),
+		MTU:           1420,
+		PrivateKey:    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+		PeerPublicKey: "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=",
+		Endpoint:      "vpn.example.com:51820",
+		Keepalive:     25,
+		Mode:          domain.WGFull,
+		DNS:           []netip.Addr{netip.MustParseAddr("10.181.0.1")},
+	}
+}
+
+// goldenClientSplitSpec 是 wg_client_split.conf 的输入：带 PresharedKey、
+// 非默认 MTU 1280、Keepalive 0（因此不写 PersistentKeepalive 行）、两段 CIDR。
+func goldenClientSplitSpec() domain.WGClientSpec {
+	return domain.WGClientSpec{
+		Address:       netip.MustParsePrefix("10.181.0.2/24"),
+		MTU:           1280,
+		PrivateKey:    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+		PeerPublicKey: "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=",
+		PresharedKey:  "CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC=",
+		Endpoint:      "1.2.3.4:51820",
+		Keepalive:     0,
+		Mode:          domain.WGSplit,
+		SplitCIDRs: []netip.Prefix{
+			netip.MustParsePrefix("10.181.0.0/24"),
+			netip.MustParsePrefix("192.168.50.0/24"),
+		},
+	}
+}
+
+func TestRenderClientFullGolden(t *testing.T) {
+	got, err := RenderClient(goldenClientFullSpec(), "fnv-wg2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := readGolden(t, "wg_client_full.conf"); got != want {
+		t.Fatalf("golden mismatch (byte-exact):\n--- got ---\n%s\n--- want ---\n%s", got, want)
+	}
+}
+
+func TestRenderClientSplitGolden(t *testing.T) {
+	got, err := RenderClient(goldenClientSplitSpec(), "fnv-wg2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := readGolden(t, "wg_client_split.conf"); got != want {
 		t.Fatalf("golden mismatch (byte-exact):\n--- got ---\n%s\n--- want ---\n%s", got, want)
 	}
 }
@@ -176,5 +240,40 @@ func TestRenderRejectsInvalidAddress(t *testing.T) {
 	}
 	if _, err := RenderClient(cs, "fnv-wg2"); err == nil {
 		t.Fatal("invalid client address must not render")
+	}
+}
+
+// TestRenderClientSplitRequiresCIDR：分流模式没有 CIDR 时，旧行为是渲染出
+// `AllowedIPs = `（空值）——wg 会拒绝**整份**配置。必须改为渲染期报错。
+func TestRenderClientSplitRequiresCIDR(t *testing.T) {
+	spec := goldenClientSplitSpec()
+	spec.SplitCIDRs = nil
+	if _, err := RenderClient(spec, "fnv-wg2"); err == nil {
+		t.Fatal("split mode without CIDR must be rejected, not rendered as empty AllowedIPs")
+	}
+}
+
+// TestRenderClientOtherModesAllowEmptyCIDR：full 不需要 CIDR（默认路由）；
+// lan_only 在 CIDR 为空时退化为"本机网段"，两者都必须照常渲染。
+func TestRenderClientOtherModesAllowEmptyCIDR(t *testing.T) {
+	full := goldenClientFullSpec()
+	full.SplitCIDRs = nil
+	got, err := RenderClient(full, "fnv-wg2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(got, "AllowedIPs = 0.0.0.0/0, ::/0") {
+		t.Fatalf("full mode must still route all:\n%s", got)
+	}
+
+	lan := goldenClientFullSpec()
+	lan.Mode = domain.WGLanOnly
+	lan.SplitCIDRs = nil
+	got, err = RenderClient(lan, "fnv-wg2")
+	if err != nil {
+		t.Fatalf("lan_only without CIDR must fall back to local prefix: %v", err)
+	}
+	if !strings.Contains(got, "AllowedIPs = 10.181.0.0/24") {
+		t.Fatalf("lan_only must use masked client prefix:\n%s", got)
 	}
 }

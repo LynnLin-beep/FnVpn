@@ -144,7 +144,7 @@ AllowedIPs = 0.0.0.0/0
 	}
 	var warned int
 	for _, i := range iss {
-		if i.Code == "DANGEROUS_KEY_DROPPED" {
+		if i.Code == CodeDangerousKeyDropped {
 			warned++
 		}
 	}
@@ -237,12 +237,84 @@ AllowedIPs = 192.168.50.0/24
 	}
 	var warned bool
 	for _, i := range iss {
-		if i.Code == "MULTIPLE_PEERS" {
+		if i.Code == CodeMultiplePeers {
 			warned = true
 		}
 	}
 	if !warned {
 		t.Fatalf("want MULTIPLE_PEERS warning, got %+v", iss)
+	}
+	// 字段必须全部来自第一个 [Peer] 段：peer2 的 192.168.50.0/24 不得混进来。
+	if len(spec.SplitCIDRs) != 1 || spec.SplitCIDRs[0].String() != "10.181.0.0/24" {
+		t.Fatalf("allowed ips must come from the first peer only, got %+v", spec.SplitCIDRs)
+	}
+	if spec.PresharedKey != "" {
+		t.Fatal("preshared key must come from the first peer (absent), not a later peer")
+	}
+	if spec.Endpoint != "1.2.3.4:51820" {
+		t.Fatalf("endpoint must come from the first peer, got %q", spec.Endpoint)
+	}
+}
+
+// TestPeerFieldsDoNotMixAcrossSections 是 I1 的定向测试：
+// peer1 只有 PublicKey，peer2 才有 Endpoint/PSK/AllowedIPs。
+// 拍平成全局键表再 pick 的实现会把 peer2 的 Endpoint 拼给 peer1 的 PublicKey，
+// 生成一份**必然握手失败**的配置。按段解析后：Endpoint 必须为空（并有
+// MISSING_ENDPOINT 错误），AllowedIPs/PSK 也不得来自 peer2。
+func TestPeerFieldsDoNotMixAcrossSections(t *testing.T) {
+	raw := `[Interface]
+PrivateKey = AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+Address = 10.181.0.2/24
+
+[Peer]
+PublicKey = BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=
+
+[Peer]
+PublicKey = DDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDD=
+PresharedKey = CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC=
+Endpoint = 1.2.3.4:51820
+AllowedIPs = 192.168.50.0/24
+`
+	spec, iss, err := ParseClientConf([]byte(raw), "mix")
+	if err == nil {
+		t.Fatal("first peer without Endpoint must be reported as missing endpoint")
+	}
+	if spec.Endpoint != "" {
+		t.Fatalf("endpoint must not leak from the second peer: %q", spec.Endpoint)
+	}
+	if spec.PresharedKey != "" {
+		t.Fatal("preshared key must not leak from the second peer")
+	}
+	if len(spec.SplitCIDRs) != 0 {
+		t.Fatalf("allowed ips must not leak from the second peer: %+v", spec.SplitCIDRs)
+	}
+	if spec.PeerPublicKey != "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=" {
+		t.Fatal("public key must come from the first peer")
+	}
+	var hasMultiplePeers bool
+	for _, i := range iss {
+		if i.Code == CodeMultiplePeers {
+			hasMultiplePeers = true
+		}
+	}
+	if !hasMultiplePeers {
+		t.Fatalf("want MULTIPLE_PEERS warning alongside the errors, got %+v", iss)
+	}
+}
+
+// TestParseClientConfStripsBOM：Windows 记事本保存的配置首行会带 U+FEFF，
+// 不剥掉就匹配不上 `[Interface]`（表现为"配置缺少 [Interface] 段"）。
+func TestParseClientConfStripsBOM(t *testing.T) {
+	raw := append([]byte("\uFEFF"), []byte(sampleConf)...)
+	if p, ok := Sniff(raw); !ok || p != "wireguard" {
+		t.Fatalf("BOM-prefixed conf must still sniff as wireguard, got %q %v", p, ok)
+	}
+	spec, iss, err := ParseClientConf(raw, "bom")
+	if err != nil || domain.HasErrors(iss) {
+		t.Fatalf("BOM-prefixed conf must parse: %v %+v", err, iss)
+	}
+	if spec.Address.String() != "10.181.0.2/24" || spec.Endpoint != "vpn.example.com:51820" {
+		t.Fatal("BOM-prefixed conf parsed with wrong values")
 	}
 }
 

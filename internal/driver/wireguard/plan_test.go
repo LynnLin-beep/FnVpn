@@ -381,3 +381,142 @@ func TestPlanRejectsNilOrMismatchedSpec(t *testing.T) {
 		t.Fatal("role/spec mismatch must not plan")
 	}
 }
+
+// goldenStripInput 是 wg_stripped.conf 的**输入**（逐行可复现）。
+// 它刻意覆盖每个必须被剥掉的面：wg-quick 专属键（Address/DNS/MTU/Table/PostUp）、
+// 原生面要保留的键（PrivateKey/ListenPort/FwMark）、注释行、两个 [Peer] 段。
+const goldenStripInput = `[Interface]
+Address = 10.181.0.1/24
+ListenPort = 51820
+PrivateKey = AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+MTU = 1420
+DNS = 10.181.0.1
+Table = off
+PostUp = rm -rf /
+FwMark = 0x1234
+
+# 注释行：wg 原生面会忽略，剥键时一并丢弃
+[Peer]
+# name: 手机
+PublicKey = BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=
+PresharedKey = CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC=
+AllowedIPs = 10.181.0.2/32
+PersistentKeepalive = 25
+
+[Peer]
+# name: 笔记本
+PublicKey = DDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDD=
+AllowedIPs = 10.181.0.3/32
+`
+
+// TestStripGolden 逐字节比对剥键结果。黄金文件内容 = StripToWGNative(goldenStripInput)。
+func TestStripGolden(t *testing.T) {
+	got, err := StripToWGNative(goldenStripInput)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := readGolden(t, "wg_stripped.conf"); got != want {
+		t.Fatalf("golden mismatch (byte-exact):\n--- got ---\n%s\n--- want ---\n%s", got, want)
+	}
+}
+
+// TestValidateProfileID：ID 是路径分量，必须挡住穿越、绝对路径、空格与长度越界。
+func TestValidateProfileID(t *testing.T) {
+	bad := []string{
+		"",
+		"../etc",
+		"../../etc",
+		"/etc/passwd",
+		"prof aaaa",
+		"aaaaaaa",               // 7 字符
+		strings.Repeat("a", 33), // 33 字符
+		"Prof_AAAAAAA",          // 大写
+		"prof.aaaa",             // 含点
+		"prof/aaaa",             // 含斜杠
+		"prof_aaaa\n",           // 控制字符
+	}
+	for _, id := range bad {
+		if err := ValidateProfileID(id); err == nil {
+			t.Fatalf("id %q must be rejected", id)
+		}
+	}
+	good := []string{"prof_aaaaaaaa", strings.Repeat("a", 8), strings.Repeat("a", 32), "a-b_c-123"}
+	for _, id := range good {
+		if err := ValidateProfileID(id); err != nil {
+			t.Fatalf("id %q must be accepted: %v", id, err)
+		}
+	}
+}
+
+// TestValidateIfaceIdx：1..254 合法；0（未分配）与 255（越界）必须拒绝。
+func TestValidateIfaceIdx(t *testing.T) {
+	for _, idx := range []int{-1, 0, 255, 1000} {
+		if err := ValidateIfaceIdx(idx); err == nil {
+			t.Fatalf("idx %d must be rejected", idx)
+		}
+	}
+	for _, idx := range []int{1, 2, 254} {
+		if err := ValidateIfaceIdx(idx); err != nil {
+			t.Fatalf("idx %d must be accepted: %v", idx, err)
+		}
+	}
+	if len(IfaceName(254)) > 15 {
+		t.Fatal("iface name must fit IFNAMSIZ for every valid idx")
+	}
+}
+
+// TestPlanRejectsPathTraversalProfileID：`../etc` 这类 ID 不得拼出配置路径。
+func TestPlanRejectsPathTraversalProfileID(t *testing.T) {
+	d := New()
+	for _, id := range []string{"../etc", "../../etc", "/etc/passwd", "prof aaaa"} {
+		p := testProfileServer()
+		p.ID = id
+		arts, err := d.Plan(p, nil)
+		if err == nil {
+			t.Fatalf("id %q must not plan", id)
+		}
+		if len(arts.Files) != 0 || len(arts.Commands) != 0 {
+			t.Fatalf("id %q must produce no artifacts", id)
+		}
+		if strings.Contains(err.Error(), "profiles/") {
+			t.Fatalf("rejection must not echo a constructed path: %q", err.Error())
+		}
+	}
+}
+
+// TestPlanRejectsIfaceIdxOutOfRange：254 是上界，255 必须拒绝。
+func TestPlanRejectsIfaceIdxOutOfRange(t *testing.T) {
+	d := New()
+	p := testProfileServer()
+	p.TableID = 255
+	arts, err := d.Plan(p, nil)
+	if err == nil {
+		t.Fatal("table_id 255 must not plan")
+	}
+	if len(arts.Files) != 0 {
+		t.Fatal("rejected plan must not carry files")
+	}
+
+	ok := testProfileServer()
+	ok.TableID = 254
+	if _, err := d.Plan(ok, nil); err != nil {
+		t.Fatalf("table_id 254 must plan: %v", err)
+	}
+}
+
+// TestDownCommandsRejectsInvalidID：非法 ID/idx 不产生命令（fail-safe no-op），
+// 否则 `wg-quick down ../../x.conf` 会撞到 profile 目录之外的路径。
+func TestDownCommandsRejectsInvalidID(t *testing.T) {
+	if got := DownCommands("../etc", 1); len(got) != 0 {
+		t.Fatalf("invalid id must yield no down command, got %v", got)
+	}
+	if got := DownCommands("prof_aaaaaaaa", 0); len(got) != 0 {
+		t.Fatalf("idx 0 must yield no down command, got %v", got)
+	}
+	if got := DownCommands("prof_aaaaaaaa", 255); len(got) != 0 {
+		t.Fatalf("idx 255 must yield no down command, got %v", got)
+	}
+	if got := DownCommands("prof_aaaaaaaa", 1); len(got) != 1 {
+		t.Fatalf("valid id must yield one down command, got %v", got)
+	}
+}

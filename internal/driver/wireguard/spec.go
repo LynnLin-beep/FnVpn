@@ -53,16 +53,21 @@ func ArtifactStrippedPath(profileID string, idx int) string {
 // 要么为空（空产物也不会被 control 层写盘）。
 func (d *wgDriver) Plan(p domain.Profile, peers []domain.Peer) (driver.Artifacts, error) {
 	var arts driver.Artifacts
-	if p.ID == "" {
-		return arts, errors.New("wireguard: profile id required")
+	// profileID 直接决定配置路径（/etc/fnosvpn/profiles/<id>/…），必须在拼路径**之前**
+	// 校验形状：`../etc` 这类值会逃出 profile 目录（硬约束 3）。
+	if err := ValidateProfileID(p.ID); err != nil {
+		return arts, err
 	}
 	if p.Protocol != "" && p.Protocol != domain.ProtoWireGuard {
 		return arts, fmt.Errorf("wireguard: profile protocol %q is not wireguard", p.Protocol)
 	}
 	// TableID 是接口序号与配置路径的唯一来源。0 表示"还没分配"：
 	// 照渲染会得到 fnv-wg0，与其它未分配实例撞名，因此必须拒绝。
-	if p.TableID < 1 {
-		return arts, errors.New("wireguard: profile idx not allocated (table_id=0)")
+	if err := ValidateIfaceIdx(p.TableID); err != nil {
+		if p.TableID < MinIfaceIdx {
+			return arts, errors.New("wireguard: profile idx not allocated (table_id=0)")
+		}
+		return arts, err
 	}
 	iface := IfaceName(p.TableID)
 	confPath := ConfPath(p.ID, p.TableID)
@@ -135,7 +140,13 @@ func firstIssue(iss []domain.Issue) string {
 //
 // P1 无条件 down（DryRun 下安全）；P2 改为状态感知：只有观测到接口存在才 down。
 // 返回值是**新切片**，每次调用互不共享，避免调用方修改后污染后续调用。
+//
+// 与 Plan 同样先校验 profileID/idx：非法 ID 无法产生过合法配置，因此返回**空切片**
+// （fail-safe 的 no-op），而不是把 `../` 拼进 wg-quick 的路径去撞到别的 conf。
 func DownCommands(profileID string, idx int) []exec.Command {
+	if ValidateProfileID(profileID) != nil || ValidateIfaceIdx(idx) != nil {
+		return []exec.Command{}
+	}
 	return []exec.Command{{
 		Argv:    []string{"/usr/bin/wg-quick", "down", ConfPath(profileID, idx)},
 		Timeout: downTimeout,

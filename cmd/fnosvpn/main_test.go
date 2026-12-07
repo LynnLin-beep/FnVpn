@@ -106,11 +106,11 @@ func TestRunGenkeyPrintsKeyPair(t *testing.T) {
 	if len(lines) != 2 {
 		t.Fatalf("genkey must print exactly 2 lines, got %d", len(lines))
 	}
-	priv, ok := cutPrefix(strings.TrimSpace(lines[0]), "private:")
+	priv, ok := strings.CutPrefix(strings.TrimSpace(lines[0]), "private:")
 	if !ok {
 		t.Fatal("first line must start with \"private: \"")
 	}
-	pub, ok := cutPrefix(strings.TrimSpace(lines[1]), "public:")
+	pub, ok := strings.CutPrefix(strings.TrimSpace(lines[1]), "public:")
 	if !ok {
 		t.Fatal("second line must start with \"public: \"")
 	}
@@ -160,8 +160,4 @@ func TestRunGenkeyRejectsUnknownOption(t *testing.T) {
 	if stdout.Len() != 0 {
 		t.Fatal("rejected genkey must not print key material")
 	}
-}
-
-func cutPrefix(s, prefix string) (string, bool) {
-	return strings.CutPrefix(s, prefix)
 }
