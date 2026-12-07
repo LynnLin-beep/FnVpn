@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/fnosvpn/fnosvpn/internal/control"
 	"github.com/fnosvpn/fnosvpn/internal/domain"
 	"github.com/fnosvpn/fnosvpn/internal/driver/wireguard"
 	"github.com/fnosvpn/fnosvpn/internal/exec"
@@ -1521,5 +1522,135 @@ func TestRollbackSyncsEnabledField(t *testing.T) {
 	p := getProfileView(t, h, hdr, cr.ID)
 	if p.State != string(domain.StateUp) || !p.Enabled {
 		t.Fatalf("回滚后 state=up 且 enabled=true，got state=%q enabled=%v", p.State, p.Enabled)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// 第二轮拍板：删除实例时清理孤儿快照（含 0600 私钥配置，不该长期滞留）。
+// ---------------------------------------------------------------------------
+
+// failingRemoveExec 让 RemovePath 硬失败，其余能力透传给内层 Executor。
+// 用途：验证"快照清理失败不阻断删除，但要留 warning 事件"这条契约
+// （不去依赖文件系统权限 —— 那在 root 下会静默通过，测试就成了空转）。
+type failingRemoveExec struct{ exec.Executor }
+
+func (f failingRemoveExec) RemovePath(ctx context.Context, path string, recursive bool) (exec.Change, error) {
+	return exec.Change{}, errors.New("cleanup refused (injected)")
+}
+
+// snapshotDirOf 返回该实例的快照目录（与 Applier 暴露的那一份同源）。
+func snapshotDirOf(t *testing.T, srv *Server, profileID string) string {
+	t.Helper()
+	dir, err := srv.d.Applier.SnapshotDir(profileID)
+	if err != nil {
+		t.Fatalf("SnapshotDir: %v", err)
+	}
+	return dir
+}
+
+// ① 删除后 <snapRoot>/<profileID> 必须不存在：快照里是上一代配置（含私钥）。
+func TestDeleteProfilePurgesSnapshots(t *testing.T) {
+	srv, _, dir := newTestServerWithDir(t, "pw-123456")
+	// 把快照根放到 DryRun 影子根**内部**：DryRun 只把 root 之外的路径重定向进影子树，
+	// root 内的路径是真实删除。这样下面"目录不存在"的断言测的是真清理，而不是模拟。
+	srv.d.Applier = control.NewApplier(srv.d.Exec, filepath.Join(dir, "dryroot", "snapshots"))
+	h := srv.Handler()
+	c, csrf := loginOK(t, h, "pw-123456")
+	hdr := authHdr(c.String(), csrf)
+	cr := mustCreateProfile(t, h, hdr, "purge-snap")
+	if rec := doJSON(t, h, "POST", "/api/v1/profiles/"+cr.ID+"/apply",
+		map[string]string{"plan_hash": cr.Plan.Hash}, hdr); rec.Code != http.StatusOK {
+		t.Fatalf("apply: %d %s", rec.Code, rec.Body)
+	}
+	snapDir := snapshotDirOf(t, srv, cr.ID)
+	if fi, err := os.Stat(snapDir); err != nil || !fi.IsDir() {
+		t.Fatalf("前提不成立：apply 之后应存在快照目录 %s: %v", snapDir, err)
+	}
+
+	if rec := doJSON(t, h, "DELETE", "/api/v1/profiles/"+cr.ID, nil, hdr); rec.Code != http.StatusNoContent {
+		t.Fatalf("delete: %d %s", rec.Code, rec.Body)
+	}
+	if _, err := os.Stat(snapDir); !os.IsNotExist(err) {
+		t.Fatalf("删除后快照目录必须被清理（含私钥配置不得滞留）: %s err=%v", snapDir, err)
+	}
+}
+
+// ② 清理失败不阻断删除：仍然 204，但必须留 warning 事件（可归因、可排查）。
+func TestDeleteProfileSnapshotCleanupFailureIsWarned(t *testing.T) {
+	srv, st, _ := newTestServerWithDir(t, "pw-123456")
+	h := srv.Handler()
+	c, csrf := loginOK(t, h, "pw-123456")
+	hdr := authHdr(c.String(), csrf)
+	cr := mustCreateProfile(t, h, hdr, "purge-fail")
+	if rec := doJSON(t, h, "POST", "/api/v1/profiles/"+cr.ID+"/apply",
+		map[string]string{"plan_hash": cr.Plan.Hash}, hdr); rec.Code != http.StatusOK {
+		t.Fatalf("apply: %d %s", rec.Code, rec.Body)
+	}
+	snapDir := snapshotDirOf(t, srv, cr.ID)
+	// 从这一刻起 RemovePath 一律失败（只影响删除路径，apply/stop 已跑完）。
+	srv.d.Exec = failingRemoveExec{Executor: srv.d.Exec}
+
+	rec := doJSON(t, h, "DELETE", "/api/v1/profiles/"+cr.ID, nil, hdr)
+	if rec.Code != http.StatusNoContent {
+		t.Fatalf("快照清理失败不得阻断删除，want 204 got %d %s", rec.Code, rec.Body)
+	}
+	// 实例确实没了（删除真的生效），快照目录因为清理失败还在 —— 两者都要如实反映。
+	if rec := doJSON(t, h, "GET", "/api/v1/profiles/"+cr.ID, nil, hdr); rec.Code != http.StatusNotFound {
+		t.Fatalf("profile must be gone, got %d %s", rec.Code, rec.Body)
+	}
+	if _, err := os.Stat(snapDir); err != nil {
+		t.Fatalf("前提不成立：注入失败后快照目录应仍在: %v", err)
+	}
+
+	evs := eventsOf(t, st)
+	var warn *store.Event
+	for i := range evs {
+		if evs[i].Kind == "profile.snapshot_cleanup_failed" {
+			warn = &evs[i]
+		}
+	}
+	if warn == nil {
+		t.Fatalf("清理失败必须留 profile.snapshot_cleanup_failed 事件; events=%+v", evs)
+	}
+	if warn.Severity != "warning" {
+		t.Fatalf("清理失败事件 severity 必须是 warning, got %q", warn.Severity)
+	}
+	if warn.ProfileID != cr.ID || warn.Actor == "" {
+		t.Fatalf("清理失败事件必须可归因（profile_id + 来源）: %+v", warn)
+	}
+	if !strings.Contains(warn.Detail, snapDir) {
+		t.Fatalf("清理失败事件必须指出哪个目录没清掉: %q", warn.Detail)
+	}
+	// 删除本身仍要留一条正式审计。
+	var deleted bool
+	for _, e := range evs {
+		if e.Kind == "profile.deleted" && e.ProfileID == cr.ID {
+			deleted = true
+		}
+	}
+	if !deleted {
+		t.Fatalf("删除事件缺失; events=%+v", evs)
+	}
+}
+
+// Applier.SnapshotDir 必须与快照真实落盘位置同源（API 层不得自己拼路径）。
+func TestApplierSnapshotDirMatchesRealLayout(t *testing.T) {
+	srv, _, _ := newTestServerWithDir(t, "pw-123456")
+	h := srv.Handler()
+	c, csrf := loginOK(t, h, "pw-123456")
+	hdr := authHdr(c.String(), csrf)
+	cr := mustCreateProfile(t, h, hdr, "snap-layout")
+	if rec := doJSON(t, h, "POST", "/api/v1/profiles/"+cr.ID+"/apply",
+		map[string]string{"plan_hash": cr.Plan.Hash}, hdr); rec.Code != http.StatusOK {
+		t.Fatalf("apply: %d %s", rec.Code, rec.Body)
+	}
+	dir := snapshotDirOf(t, srv, cr.ID)
+	// current.json 是"当前已应用计划"的唯一落盘物；它必须就在这个目录里。
+	if _, err := os.Stat(filepath.Join(dir, "current.json")); err != nil {
+		t.Fatalf("SnapshotDir 与真实布局不一致（找不到 current.json）: %s: %v", dir, err)
+	}
+	// 不安全路径分量必须拒绝（不能把 ../ 拼进删除目标）。
+	if _, err := srv.d.Applier.SnapshotDir("../etc"); err == nil {
+		t.Fatal("非法 profile id 必须被 SnapshotDir 拒绝")
 	}
 }

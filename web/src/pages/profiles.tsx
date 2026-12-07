@@ -1,5 +1,6 @@
 import { useEffect, useState } from "preact/hooks";
 import * as api from "../api";
+import { takeFlash } from "../flash";
 import { Badge, ErrorBox, Notice, ReadOnlyHint } from "../ui";
 import { useSession } from "../session";
 
@@ -48,6 +49,9 @@ export function Profiles() {
   const [busy, setBusy] = useState(false);
 
   useEffect(() => {
+    // 上一页（实例详情）删除成功后留下的提示：在列表页呈现一次，然后消费掉。
+    const flash = takeFlash();
+    if (flash) setNotice(flash);
     api.listProfiles().then(setProfiles).catch((e) => setErr(api.toApiError(e)));
   }, []);
 

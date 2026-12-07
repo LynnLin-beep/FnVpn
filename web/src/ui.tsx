@@ -95,5 +95,5 @@ export function Action(props: {
 export function ReadOnlyHint() {
   const { readonly } = useSession();
   if (!readonly) return null;
-  return <div class="notice warn">只读会话：只能查看，应用 / 启停 / 回滚 / 新增对端均被禁用（登出仍然可用）。</div>;
+  return <div class="notice warn">只读会话：只能查看，应用 / 启停 / 回滚 / 删除 / 新增对端均被禁用（登出仍然可用）。</div>;
 }

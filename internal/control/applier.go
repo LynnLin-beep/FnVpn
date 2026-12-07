@@ -476,6 +476,15 @@ func (a *Applier) Rollback(ctx context.Context, profileID string) (Plan, error) 
 	return prev, nil
 }
 
+// SnapshotDir 返回该实例的快照目录（`<root>/<profileID>`）。
+//
+// 导出给上层（API 的删除路径）用它清理孤儿快照：快照里有上一代配置与私钥，
+// 实例删掉之后它们不该继续躺在磁盘上。刻意**不让**调用方自己拼路径 —— 布局只属于
+// control 包（见 SnapshotStore.InstanceDir），两处各写一份就会漂移。
+func (a *Applier) SnapshotDir(profileID string) (string, error) {
+	return a.snap.InstanceDir(profileID)
+}
+
 // interfaceDown 报告"该实例的接口此刻是否已经被停掉"。
 //
 // 真相来自 current.json 的 Applied（Stop 会把它写成 false，见 SnapshotStore.SaveCurrent）。

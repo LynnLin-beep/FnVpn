@@ -172,6 +172,7 @@ mkdir -p ./.tmp/data
 4. 实例详情页「预览变更」看计划（文件 + 命令），再「应用」。
 5. 「生成配置」新增一个对端：**那一刻**会给出二维码与客户端配置文本，只显示一次，请立即保存。
 6. 客户端导入配置后即可连回 NAS 自身（P1 边界：仅 NAS 自身）。
+7. 不再需要的实例用详情页「删除实例」：**会先停接口再删配置**，隧道编号不回收，快照目录一并清理。
 
 左下角/顶部的 **「模拟模式 · 未接真实数据面」** 角标表示当前是 DryRun：
 所有写操作都写进了影子根，命令没有真的执行。只读会话会额外显示「只读会话」并禁用所有写按钮。
@@ -212,7 +213,7 @@ npm run dev      # http://127.0.0.1:5173，/api 已代理到 127.0.0.1:8099
 | POST | `/profiles` | 创建实例；响应带 `plan.hash`（可直接 apply） |
 | GET | `/profiles/{id}` | 实例详情（含**非敏感** spec；`enabled` 随 apply/enable/disable 同步） |
 | PATCH | `/profiles/{id}` | 修改规格（改名 422、换服务端私钥 422；不给 `iface` 就不会被清空） |
-| DELETE | `/profiles/{id}` | 删除实例：先停接口 → 删库 → 归还编号（编号不回收）→ 审计 `profile.deleted`；不存在 → `404` |
+| DELETE | `/profiles/{id}` | 删除实例：先停接口 → 删库 → 归还编号（编号不回收）→ 清理快照目录（失败只留 `warning` 事件，不阻断）→ 审计 `profile.deleted`；不存在 → `404` |
 | GET | `/profiles/{id}/status` | 实测观测：`probe.present/unobserved/simulated` 三态 |
 | POST | `/profiles/{id}/plan` | 生成变更计划（纯计算：不写盘、不跑命令；因此不要求 CSRF） |
 | POST | `/profiles/{id}/apply` | 应用计划，body `{"plan_hash":"…"}`；哈希不符 → `409 PLAN_STALE` |

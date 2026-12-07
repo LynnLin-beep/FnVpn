@@ -917,6 +917,20 @@ func (s *Server) handleDeleteProfile(w http.ResponseWriter, r *http.Request) {
 		_ = s.d.Store.AppendEvent(ctx, store.Event{Kind: "profile.idx_release_failed", Severity: "warn",
 			ProfileID: p.ID, Message: "实例已删除但编号未能标记释放", Detail: safeErr(err), Actor: s.clientIP(r)})
 	}
+	// 清理孤儿快照：<snapRoot>/<profileID> 里是历史代配置（含私钥，0600），实例已经
+	// 删掉了，它们再没有任何读路径 —— 长期滞留就是一份不必要的密钥材料暴露面。
+	// 走 Executor（副作用一律经它）而不是直接 os.RemoveAll：权限/沙箱/审计的口径统一。
+	// 失败**不阻断**删除（库行已经删掉，回滚删除比留一份孤儿快照危险得多），
+	// 但必须留 warning 事件 —— 静默失败等于让密钥材料无痕迹地留在盘上。
+	if snapDir, sderr := s.d.Applier.SnapshotDir(p.ID); sderr != nil {
+		_ = s.d.Store.AppendEvent(ctx, store.Event{Kind: "profile.snapshot_cleanup_failed", Severity: "warning",
+			ProfileID: p.ID, Message: "实例已删除，但快照目录无法定位，未清理", Detail: safeErr(sderr), Actor: s.clientIP(r)})
+	} else if _, rerr := s.d.Exec.RemovePath(ctx, snapDir, true); rerr != nil {
+		_ = s.d.Store.AppendEvent(ctx, store.Event{Kind: "profile.snapshot_cleanup_failed", Severity: "warning",
+			ProfileID: p.ID, Message: "实例已删除，但快照目录清理失败（含旧配置，请人工确认）",
+			Detail: snapDir + ": " + safeErr(rerr), Actor: s.clientIP(r)})
+	}
+
 	_ = s.d.Store.AppendEvent(ctx, store.Event{Kind: "profile.deleted", ProfileID: p.ID,
 		Message: "删除实例 " + p.Name, Detail: fmt.Sprintf("table_id=%d", p.TableID), Actor: s.clientIP(r)})
 	w.WriteHeader(http.StatusNoContent)

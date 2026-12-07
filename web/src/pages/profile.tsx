@@ -1,5 +1,6 @@
 import { useEffect, useState } from "preact/hooks";
 import * as api from "../api";
+import { setFlash } from "../flash";
 import { Badge, ErrorBox, Notice, ReadOnlyHint, Action } from "../ui";
 import { useSession } from "../session";
 
@@ -123,6 +124,30 @@ export function ProfilePage({ id }: { id: string }) {
       setPlan(null);
       setNotice(enable ? "已启动。" : "已停止。");
       await refresh();
+    } catch (e) {
+      setErr(api.toApiError(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  // 删除实例：不可撤销，而且会**先停掉接口**——把这两件事写进确认文案，
+  // 别让用户在"只是想清掉一条记录"的预期下打断一条正在用的隧道。
+  // 编号不回收：删了之后新实例会拿下一个号，这一点必须说清（否则用户会反复删除重建试号）。
+  async function removeProfile() {
+    if (!profile) return;
+    const ok = confirm(
+      `删除实例「${profile.name}」？\n\n将停止并删除配置，隧道编号不回收。\n此操作不可撤销。`,
+    );
+    if (!ok) return;
+    setBusy(true);
+    setNotice("");
+    setErr(null);
+    try {
+      await api.deleteProfile(id);
+      // 详情页的对象已经不存在了：回到列表页，并用一次性提示说明删掉了什么。
+      setFlash(`实例「${profile.name}」已删除（隧道编号 ${profile.table_id} 不回收）。`);
+      location.hash = "#/profiles";
     } catch (e) {
       setErr(api.toApiError(e));
     } finally {
@@ -256,6 +281,9 @@ export function ProfilePage({ id }: { id: string }) {
           </Action>
           <Action onClick={rollback} busy={busy} danger>
             回滚
+          </Action>
+          <Action onClick={removeProfile} busy={busy} danger title="停止接口、删除配置并清理快照；隧道编号不回收">
+            删除实例
           </Action>
           <button type="button" class="btn ghost" onClick={() => refresh()} disabled={busy}>
             刷新

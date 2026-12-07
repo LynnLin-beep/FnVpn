@@ -278,6 +278,12 @@ export async function disableProfile(id: string): Promise<{ state: string }> {
   return req(`/api/v1/profiles/${encodeURIComponent(id)}/disable`, { method: "POST" });
 }
 
+// deleteProfile 删除实例：后端会先停接口、再删库、再清理孤儿快照（204 无正文）。
+// 编号不回收 —— 调用方要把这一点写进提示，否则用户会以为"删了就能复用编号"。
+export async function deleteProfile(id: string): Promise<void> {
+  await req<void>(`/api/v1/profiles/${encodeURIComponent(id)}`, { method: "DELETE" });
+}
+
 export async function rollbackProfile(id: string): Promise<{ hash: string }> {
   return req(`/api/v1/profiles/${encodeURIComponent(id)}/rollback`, { method: "POST" });
 }

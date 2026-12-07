@@ -109,7 +109,21 @@ type SnapshotStore struct{ root string }
 func NewSnapshotStore(root string) *SnapshotStore { return &SnapshotStore{root: root} }
 
 func (s *SnapshotStore) dir(profileID string, gen int64) string {
-	return filepath.Join(s.root, profileID, strconv.FormatInt(gen, 10))
+	return filepath.Join(filepath.Join(s.root, profileID), strconv.FormatInt(gen, 10))
+}
+
+// InstanceDir 返回该实例的快照目录（`<root>/<profileID>`），也就是"这一代/历史代"
+// 全部元数据的父目录。
+//
+// 导出它的理由：删除实例时要整目录清掉（快照里是上一代配置，含私钥），而**路径布局
+// 只属于本包**。让上层自己拼 `<root>/<id>` 就是把同一份规则写两处，迟早漂移
+// （改一次布局，清理就会指向错误目录 —— 那是会静默删错东西的一类 bug）。
+// 非法分量（`../`、`.`、空串）一律拒绝，不把不可信的字符串当路径。
+func (s *SnapshotStore) InstanceDir(profileID string) (string, error) {
+	if !validSnapshotID(profileID) {
+		return "", fmt.Errorf("control: profile id %q is not a safe path component", profileID)
+	}
+	return filepath.Join(s.root, profileID), nil
 }
 
 // Save 把一份计划固化到 gen 代快照。
@@ -247,7 +261,7 @@ func (s *SnapshotStore) LoadCurrent(profileID string) (AppliedPlan, error) {
 }
 
 func (s *SnapshotStore) currentPath(profileID string) string {
-	return filepath.Join(s.root, profileID, currentFile)
+	return filepath.Join(filepath.Join(s.root, profileID), currentFile)
 }
 
 // writeMetaFile 以"临时文件 → fsync → rename → 目录 fsync"落盘一份元数据。
