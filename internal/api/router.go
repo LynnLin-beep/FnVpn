@@ -128,6 +128,10 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /api/v1/policies/{id}/preview", s.requireSession(s.handlePreviewPolicy))
 	// 观测面：只读接口只需会话（排障时只读账号最需要它）。观测 ≠ 通过，见 handlers_routing.go。
 	s.mux.HandleFunc("GET /api/v1/routing/state", s.requireSession(s.handleRoutingState))
+	// 全局预览：算"当前库状态下会装载什么"并给出可应用的 hash。
+	// 与 /policies/{id}/preview 同理**不套** CSRF/只读：它不写盘、不跑命令、不改库；
+	// 真正的写是随后的 /routing/apply。没有它，PLAN_STALE 之后无 form 的页面无法重新取哈希。
+	s.mux.HandleFunc("POST /api/v1/routing/preview", s.requireSession(s.handleRoutingPreview))
 	s.mux.HandleFunc("POST /api/v1/routing/apply", s.requireSession(s.requireCSRF(s.requireWritable(s.handleRoutingApply))))
 	s.mux.HandleFunc("POST /api/v1/routing/rollback", s.requireSession(s.requireCSRF(s.requireWritable(s.handleRoutingRollback))))
 	s.mux.HandleFunc("GET /api/v1/profiles/{id}/route-verify", s.requireSession(s.handleRouteVerify))

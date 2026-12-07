@@ -37,6 +37,9 @@ export function Routing() {
   const [err, setErr] = useState<api.ApiError | null>(null);
   const [verifyErr, setVerifyErr] = useState<api.ApiError | null>(null);
   const [notice, setNotice] = useState("");
+  // 全局预览：只读地问"现在点应用会装载哪一份规则集"。状态不可信时也能用 ——
+  // 它走的是同一个 Plan（不落盘、不装载），正好用来核对"我看到的哈希"与"库里的策略"是否一致。
+  const [preview, setPreview] = useState<api.RoutingPreview | null>(null);
   const [busy, setBusy] = useState(false);
 
   const nameOf = (id: string) => profiles.find((p) => p.id === id)?.name ?? id;
@@ -86,6 +89,19 @@ export function Routing() {
     setBusy(false);
   }
 
+  async function doPreview() {
+    setBusy(true);
+    setErr(null);
+    try {
+      setPreview(await api.previewRouting());
+    } catch (e) {
+      setErr(api.toApiError(e));
+      setPreview(null);
+    } finally {
+      setBusy(false);
+    }
+  }
+
   async function rollback() {
     if (!confirm("回滚规则集到上一代？\n\n会同时把库里的生效出口写回那一代；只能回退一代。")) return;
     setBusy(true);
@@ -115,6 +131,15 @@ export function Routing() {
           <button type="button" class="btn ghost" onClick={() => refresh()} disabled={busy}>
             重新自检
           </button>
+          <button
+            type="button"
+            class="btn"
+            disabled={busy}
+            title="只读地算出「现在应用会装载哪一份规则集」（不落盘、不装载）"
+            onClick={doPreview}
+          >
+            预览规则集
+          </button>
           <Action onClick={rollback} busy={busy} danger title="回到上一代规则集（同时回写库里的生效出口）">
             回滚规则集
           </Action>
@@ -131,6 +156,13 @@ export function Routing() {
           <div class="notice fail">
             <strong>「应用」已被禁用</strong>：{blocked}
           </div>
+        )}
+        {preview && (
+          <p class="mono small">
+            全局预览：hash={preview.hash.slice(0, 16)}… · {preview.rule_count} 条规则 · {preview.tunnels.length} 条隧道 ·{" "}
+            {preview.ops.length} 条 ip 变更
+            {preview.warnings.length > 0 && <span class="warn-line"> （{preview.warnings.length} 条警告，见分流策略页）</span>}
+          </p>
         )}
         {st && (
           <div class="chips">

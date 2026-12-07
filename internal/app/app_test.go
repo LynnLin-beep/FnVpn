@@ -544,3 +544,133 @@ func TestRoutingApplyFailsClosedInDryRun(t *testing.T) {
 		t.Fatalf("failed apply must not advance generation: %s", rec.Body)
 	}
 }
+
+// loginHeaders 登录并返回可直接喂给 doJSON 的请求头（Cookie + CSRF）。
+func loginHeaders(t *testing.T, h http.Handler, pw string) map[string]string {
+	t.Helper()
+	rec := doJSON(t, h, "POST", "/api/v1/auth/login", map[string]string{"password": pw}, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("login: %d %s", rec.Code, rec.Body)
+	}
+	var login struct {
+		CSRF string `json:"csrf"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &login)
+	cookie := ""
+	for _, c := range rec.Result().Cookies() {
+		if c.Name == "fnv_session" {
+			cookie = c.String()
+		}
+	}
+	if cookie == "" || login.CSRF == "" {
+		t.Fatalf("login must yield session + csrf: %s", rec.Body)
+	}
+	return map[string]string{"Cookie": cookie, "X-CSRF-Token": login.CSRF}
+}
+
+// TestBuildFeedsGuardPortAndSitePeers 钉住装配层的两条"必须同源"（审查 F4）。
+//
+// 为什么必须在这里测：`internal/api` 的跨层夹具是**镜像**装配 —— `internal/app` import
+// `internal/api`，反向 import 会成环，所以夹具只能照抄一遍 `newRoutingEngine`。
+// "照抄的那一份是否与真实装配一致"在本包里才能证：
+//
+//	① `/routing/state` 的 `guard.port` 必须等于**配置的监听端口**，且监听地址必须在
+//	   守卫前缀里。否则守卫豁免的端口/地址与实际管理面不是同一个 —— 编译期放行、
+//	   运行期不豁免 = 把用户锁在门外（本项目的最高危失败模式）。
+//	② 站点对端的 `allowed_cidrs` 必须真的进到变更计划的 ops 里（`route replace … table main`）。
+//	   否则"站点到站点"只在库里存在，主表路由永远不会铺 —— 现象是"远端 LAN 永远不通"。
+func TestBuildFeedsGuardPortAndSitePeers(t *testing.T) {
+	cfg := testConfig(t)
+	cfg.Listen = "192.168.10.10:8099"
+	cfg.DevAdminPassword = "pw-123456"
+	a, err := build(context.Background(), cfg, quietLogger(), io.Discard)
+	if err != nil {
+		t.Fatalf("build: %v", err)
+	}
+	defer func() { _ = a.Close() }()
+	hdr := loginHeaders(t, a.Handler, "pw-123456")
+
+	t.Run("guard-port-follows-listen", func(t *testing.T) {
+		rec := doJSON(t, a.Handler, "GET", "/api/v1/routing/state", nil,
+			map[string]string{"Cookie": hdr["Cookie"]})
+		if rec.Code != http.StatusOK {
+			t.Fatalf("state: %d %s", rec.Code, rec.Body)
+		}
+		var st struct {
+			Guard struct {
+				Port     uint16   `json:"port"`
+				Prefixes []string `json:"prefixes"`
+			} `json:"guard"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &st); err != nil {
+			t.Fatalf("bad state body: %s", rec.Body)
+		}
+		if want := guardPortOf(cfg.Listen); st.Guard.Port != want {
+			t.Fatalf("state guard port = %d, want %d（= 配置的监听端口）", st.Guard.Port, want)
+		}
+		// 监听地址本身必须在守卫前缀里（managementPrefixes 的职责）。
+		want := "192.168.10.10/32"
+		found := false
+		for _, p := range st.Guard.Prefixes {
+			if p == want {
+				found = true
+			}
+		}
+		if !found {
+			t.Fatalf("listen address must be inside the guard prefixes, got %v (want %s)", st.Guard.Prefixes, want)
+		}
+	})
+
+	t.Run("site-peers-reach-plan", func(t *testing.T) {
+		rec := doJSON(t, a.Handler, "POST", "/api/v1/profiles", map[string]any{
+			"name": "s2s", "protocol": "wireguard", "role": "server",
+			"spec": map[string]any{"listen_port": 51820, "address": "10.181.0.1/24", "mtu": 1420},
+		}, hdr)
+		if rec.Code != http.StatusCreated {
+			t.Fatalf("create profile: %d %s", rec.Code, rec.Body)
+		}
+		var prof struct {
+			ID      string `json:"id"`
+			Iface   string `json:"iface"`
+			TableID int    `json:"table_id"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &prof); err != nil || prof.ID == "" {
+			t.Fatalf("bad create body: %s", rec.Body)
+		}
+		rec = doJSON(t, a.Handler, "POST", "/api/v1/profiles/"+prof.ID+"/peers", map[string]any{
+			"name": "site-bj", "kind": "site", "endpoint": "vpn.example.com:51820",
+			"allowed_cidrs": []string{"192.168.50.0/24"},
+		}, hdr)
+		if rec.Code != http.StatusCreated {
+			t.Fatalf("create site peer: %d %s", rec.Code, rec.Body)
+		}
+
+		rec = doJSON(t, a.Handler, "POST", "/api/v1/profiles/"+prof.ID+"/plan", nil, hdr)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("plan: %d %s", rec.Code, rec.Body)
+		}
+		var plan struct {
+			Commands [][]string `json:"commands"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &plan); err != nil {
+			t.Fatalf("bad plan body: %s", rec.Body)
+		}
+		var joined []string
+		for _, argv := range plan.Commands {
+			joined = append(joined, strings.Join(argv, " "))
+		}
+		// 判据用"三个成分都在同一条命令里"，而不是整串相等：接口名/表名由装配决定，
+		// 断言它们等于自己算出来的值反而会把"装配对了但格式变了"误判成失败。
+		ok := false
+		for _, c := range joined {
+			if strings.Contains(c, "route replace 192.168.50.0/24") &&
+				strings.Contains(c, "dev "+prof.Iface) && strings.Contains(c, "table main") {
+				ok = true
+			}
+		}
+		if !ok {
+			t.Fatalf("site CIDR must reach the profile plan as a main-table route (iface=%s):\n%s",
+				prof.Iface, strings.Join(joined, "\n"))
+		}
+	})
+}

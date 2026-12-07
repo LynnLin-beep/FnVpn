@@ -19,13 +19,40 @@
 | iproute2 版本（`ip -V`） | |
 | `$DATA`（fnosvpn 的 data_dir） | 默认 `/var/lib/fnosvpn` |
 
-下文命令统一用这两个变量：
+下文命令统一用这几个变量：
 
 ```bash
 DATA=/var/lib/fnosvpn                 # 与 config.toml 的 data_dir 一致
 RULESET=$DATA/run/ruleset.nft         # 规则集文本（netctl 每次装载都会写这一份）
 NFT="nft -f"                          # 便于整体替换
 ```
+
+### 前置：取得 `$COOKIE` 与 `$CSRF`（需要 `jq`）
+
+本清单里凡是读写管理 API 的条目（A3、D3、G1、G2、H3）都用这两个变量。
+`$COOKIE` 是 curl 的 **cookie jar 路径**（不是 Cookie 头的值）：这样既能把会话写到文件，
+又能直接用 `-b "$COOKIE"` 复用，不必手工抄一串 Cookie。`$CSRF` 来自登录响应的 `csrf` 字段。
+
+```bash
+# ① 登录：把会话写进 cookie jar，同时取出 CSRF（口令就是首次启动时打印的那个）
+COOKIE=/tmp/fnv-cookie.jar
+CSRF=$(curl -sk -c "$COOKIE" -X POST https://127.0.0.1:8099/api/v1/auth/login \
+        -H 'Content-Type: application/json' -d '{"password":"<管理口令>"}' | jq -r .csrf)
+
+# ② 自检：能读到会话与 CSRF 才算前置就绪（都应该有非空输出）
+[ -s "$COOKIE" ] && echo "cookie ok" || echo "cookie MISSING"
+[ -n "$CSRF" ] && echo "csrf=${CSRF:0:8}…" || echo "csrf MISSING"
+
+# ③ 验证：带会话读一个只读端点（期望 200 + JSON）
+curl -s -b "$COOKIE" https://127.0.0.1:8099/api/v1/auth/me | jq .
+```
+
+注意：
+- 登录端点对错误口令返回 401 并且**不写** cookie jar → 上面第 ② 步会告诉你"缺前置"，
+  不要带着空 `$COOKIE` 继续下面的条目（否则你看到的是 401，不是真实结论）；
+- 写操作（D3、H3）必须同时带 `X-CSRF-Token: $CSRF`，只带 Cookie 会得到
+  `403 CSRF_INVALID`——那是预期行为，不是登录失效；
+- 会话有有效期：长时间勾选过程中如果突然全部变 401，重跑 ① 即可。
 
 ---
 
@@ -431,12 +458,15 @@ curl -s -b "$COOKIE" https://127.0.0.1:8099/api/v1/policies | jq '[.policies[].n
 | F1 管理面 | `TestInvariant3…`（管理面自检失败会回滚） | 只到"发现不符会回滚"；断线可达性未验证 |
 | G1 / G2 切换 | `internal/routing`（决策与预算，注入时钟） | 决策正确；真实检测/装载耗时未验证 |
 | H1 / H2 / H3 | `TestInvariant6StalePlanHashIsRejected`、`TestCreatePolicyRejectsManagementConflict` | H1/H2 完全未覆盖（要重启真机） |
+| `POST /routing/preview`（全局预览，供 A3/G1 的"先看哈希"用） | `TestRoutingPreviewEndpoint` | 已覆盖（哈希稳定 + 随库变更而变化）；"这个哈希真的能装上"仍要看 A1/A2 |
 
-六条不变量的端到端用例在 `internal/api/invariants_e2e_test.go`（`-tags e2e`）：
+六条不变量 + 全局预览端点的哈希稳定性都在默认门禁里（不需要 build tag、不需要特权：
 
 ```bash
-go test -tags e2e ./internal/api -run TestInvariant -v
+go test ./internal/api -run 'TestInvariant|TestRoutingPreviewEndpoint' -v
 ```
+
+它们用 `exec.NewDryRun` + 注入伪内核输出，因此可以在任何机器上跑；真数据面仍然只能在本清单里验证。
 
 ---
 

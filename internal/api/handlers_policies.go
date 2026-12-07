@@ -462,13 +462,7 @@ func (s *Server) writePreviewWith(w http.ResponseWriter, r *http.Request, p *pol
 
 // previewSummary 是编译产物的摘要（T17 的"这次会动什么"）。
 func previewSummary(pv routing.Preview, policyID string) map[string]any {
-	tunnels := make([]map[string]any, 0, len(pv.Ruleset.Tunnels))
-	for _, t := range pv.Ruleset.Tunnels {
-		tunnels = append(tunnels, map[string]any{
-			"profile_id": t.ProfileID, "iface": t.Iface, "idx": t.Idx,
-			"mark": fmt.Sprintf("0x%04x", t.Mark), "table": t.Table, "masquerade": t.Masquerade,
-		})
-	}
+	tunnels := previewTunnels(pv.Ruleset)
 	inRuleset := false
 	comment := ""
 	for _, r := range pv.Ruleset.MarkOut {
@@ -488,6 +482,21 @@ func previewSummary(pv routing.Preview, policyID string) map[string]any {
 		"mark_out": len(pv.Ruleset.MarkOut) - 1, // 减去守卫那一条（guard 永远在首位）
 		"ip_ops":   len(pv.Ops),
 	}
+}
+
+// previewTunnels 是编译产物里的隧道摘要（预览接口与全局预览共用一份）。
+//
+// 抽出来而不是各写一遍：两处字段名一旦漂移，UI 的隧道表就会在一处显示 masquerade、
+// 另一处显示空白 —— 而 masquerade 正是站点到站点（no_masquerade）的判据。
+func previewTunnels(rs policy.Ruleset) []map[string]any {
+	out := make([]map[string]any, 0, len(rs.Tunnels))
+	for _, t := range rs.Tunnels {
+		out = append(out, map[string]any{
+			"profile_id": t.ProfileID, "iface": t.Iface, "idx": t.Idx,
+			"mark": fmt.Sprintf("0x%04x", t.Mark), "table": t.Table, "masquerade": t.Masquerade,
+		})
+	}
+	return out
 }
 
 // nftHead 取 nft 文本的前 N 行（带"已截断"标记由调用方给的 nft_bytes/行数判断）。

@@ -1,6 +1,6 @@
 import { useEffect, useState } from "preact/hooks";
 import * as api from "../api";
-import { applyBlockReason, useRoutingGate } from "../gate";
+import { applyBlockReason, applyReady, refreshPlanAfterStale, useRoutingGate } from "../gate";
 import { Action, Badge, ErrorBox, Notice, ReadOnlyHint } from "../ui";
 import { useSession } from "../session";
 import {
@@ -76,7 +76,13 @@ export function Policies() {
   const [events, setEvents] = useState<api.EventView[]>([]);
   const [form, setForm] = useState<PolicyForm | null>(null);
   const [preview, setPreview] = useState<api.PolicyPreview | null>(null);
+  // globalPreview 是"没有打开编辑器时"的预览结果（POST /routing/preview）。
+  // 它与 form 预览是同一个 Plan 实现，只是不带未保存的 override。
+  const [globalPreview, setGlobalPreview] = useState<api.RoutingPreview | null>(null);
   const [hash, setHash] = useState("");
+  // previewedHash 记录"最近一次**成功预览**的哈希"（审查 F2）：
+  // 应用的前置条件是它 === hash。列表顶层的 plan_hash 不算 —— 用户没看过那份规则集。
+  const [previewedHash, setPreviewedHash] = useState("");
   const [err, setErr] = useState<api.ApiError | null>(null);
   const [notice, setNotice] = useState("");
   const [busy, setBusy] = useState(false);
@@ -104,6 +110,8 @@ export function Policies() {
   function openNew() {
     setForm(emptyForm());
     setPreview(null);
+    setGlobalPreview(null);
+    setPreviewedHash("");
     setNotice("");
     setErr(null);
   }
@@ -111,6 +119,8 @@ export function Policies() {
   function openEdit(p: api.Policy) {
     setForm(formFromPolicy(p));
     setPreview(null);
+    setGlobalPreview(null);
+    setPreviewedHash("");
     setNotice("");
     setErr(null);
   }
@@ -123,15 +133,38 @@ export function Policies() {
   //
   // 必须带上未保存的改动：只看库内现状的预览，会让用户改完之后看到的永远是旧规则集
   // 与旧哈希（in_ruleset 恒 false）——那不是预览。
-  async function doPreview(): Promise<api.PolicyPreview | null> {
-    if (!form) return null;
-    setErr(null);
-    try {
+  // previewNow 是"取一份预览"的**唯一**实现，由 `doPreview` 与 PLAN_STALE 的自动刷新共用。
+  //
+  // 有编辑器时带表单（含未保存改动）；没有编辑器时走**全局预览**（F1）——
+  // 这正是此前缺失的那条路：没有 form 也要能拿到（刷新）可应用的 hash，
+  // 否则 `409 PLAN_STALE` 之后页面无路可走（提示"手动点预览"而预览按钮是灰的）。
+  async function previewNow(): Promise<{ hash: string }> {
+    if (form) {
       const body = toReq(form);
       const pv = form.id ? await api.previewPolicy(form.id, body) : await api.previewNewPolicy(body);
       setPreview(pv);
-      if (pv.plan_hash) setHash(pv.plan_hash);
-      return pv;
+      setGlobalPreview(null);
+      return { hash: pv.plan_hash ?? "" };
+    }
+    const pv = await api.previewRouting();
+    setGlobalPreview(pv);
+    setPreview(null);
+    return { hash: pv.hash };
+  }
+
+  async function doPreview(): Promise<string | null> {
+    setErr(null);
+    try {
+      const { hash: fresh } = await previewNow();
+      if (!fresh) {
+        // 算不出计划时后端会给 422；走到这里说明响应缺哈希（契约问题），别假装成功。
+        setNotice("预览没有返回可用的 plan_hash：请检查服务端日志后再试。");
+        return null;
+      }
+      setHash(fresh);
+      setPreviewedHash(fresh);
+      setNotice(`已生成预览（哈希 ${fresh.slice(0, 12)}…）：确认规则集后再点应用。`);
+      return fresh;
     } catch (e) {
       setErr(api.toApiError(e));
       return null;
@@ -149,9 +182,12 @@ export function Policies() {
       // 保存后后端已经把新哈希给我们了（省一次往返 = 少一个 TOCTOU 窗口）。
       if (saved.plan_hash) setHash(saved.plan_hash);
       setPreview(saved);
+      setGlobalPreview(null);
+      // 保存**不算**预览（F2）：用户还没看过这份规则集，必须显式点一次预览才能应用。
+      setPreviewedHash("");
       setForm({ ...form, id: saved.id });
       setNotice(
-        `已保存到库（仍未生效）。内核里的规则集要等「应用」才会换：当前待应用哈希 ${(saved.plan_hash ?? "").slice(0, 12)}…`,
+        `已保存到库（仍未生效）。下一步请点「预览」看一眼规则集（哈希 ${(saved.plan_hash ?? "").slice(0, 12)}…），确认后再应用。`,
       );
       await refresh();
     } catch (e) {
@@ -166,8 +202,10 @@ export function Policies() {
     setErr(null);
     setNotice("");
     try {
-      if (!hash) {
-        setNotice("没有待应用的 plan_hash：先「预览」，确认规则集之后再应用。");
+      // F2：前置条件是"当前 hash 来自一次成功的预览"，不是"hash 非空"。
+      const ready = applyReady({ previewedHash, currentHash: hash });
+      if (!ready.ok) {
+        setNotice(ready.reason);
         return;
       }
       try {
@@ -178,16 +216,22 @@ export function Policies() {
             : `已装载第 ${res.generation} 代规则集（${res.ops} 条 ip 变更）。`,
         );
         setPreview(null);
+        setGlobalPreview(null);
       } catch (e) {
         const ae = api.toApiError(e);
         if (ae.code === "PLAN_STALE") {
-          // 计划过期：重新预览，把新哈希摆出来让用户自己确认，**不**自动用新哈希重试。
-          const fresh = await doPreview();
-          setNotice(
-            fresh?.plan_hash
-              ? `计划已过期（库在预览之后变了），已重新预览（新哈希 ${fresh.plan_hash.slice(0, 12)}…）：请确认规则集后再点应用。`
-              : "计划已过期且重新预览失败：请手动点「预览」。",
-          );
+          // 计划过期：走**唯一**的刷新路径（F1）—— 重新预览，把新哈希摆出来让用户确认。
+          // 这里**不需要**页面上有编辑器：没 form 时自动改用全局预览，
+          // 因此"列表入口 + 过期"不再是死路。
+          try {
+            const fresh = await refreshPlanAfterStale(previewNow);
+            setHash(fresh.hash);
+            setPreviewedHash(fresh.hash);
+            setNotice(fresh.notice);
+          } catch (e2) {
+            setPreviewedHash("");
+            setErr(api.toApiError(e2));
+          }
           return;
         }
         if (ae.code === "ROUTING_BUSY") {
@@ -226,6 +270,7 @@ export function Policies() {
   }
 
   const blocked = applyBlockReason(gate.state);
+  const ready = applyReady({ previewedHash, currentHash: hash });
   // 本地预检：兜底策略忽略条件，所以兜底时不校验网段（否则会报一堆"反正不会用"的错误）。
   const localErrs = form
     ? validateLocally(
@@ -341,14 +386,32 @@ export function Policies() {
         )}
 
         <div class="row" style={{ marginTop: 12 }}>
-          <Action onClick={doPreview} busy={busy || !form} title="算出这份配置会变成什么（不落盘、不跑命令）">
+          {/* 预览在**没有编辑器时也必须是可点的**（F1）：它是 PLAN_STALE 之后唯一的刷新入口。
+              刻意用普通按钮而不是 Action：预览不写任何东西（不需要 CSRF），
+              只读会话同样应该能看规则集会变成什么样 —— Action 会把写权限的禁用规则套在它身上。 */}
+          <button
+            type="button"
+            class="btn"
+            disabled={busy}
+            title="算出当前（或编辑器里未保存的）配置会变成什么：不落盘、不跑命令"
+            onClick={doPreview}
+          >
             预览
-          </Action>
-          <Action onClick={apply} busy={busy} primary disabled={!!blocked || !hash} title={blocked || "按 plan_hash 一次性装载全量规则集"}>
+          </button>
+          <Action
+            onClick={apply}
+            busy={busy}
+            primary
+            disabled={!!blocked || !ready.ok}
+            title={blocked || ready.reason || "按 plan_hash 一次性装载全量规则集"}
+          >
             应用规则集
           </Action>
-          <span class="mono muted small">待应用哈希：{hash ? `${hash.slice(0, 16)}…` : "（无：先预览）"}</span>
+          <span class="mono muted small">
+            待应用哈希：{hash ? `${hash.slice(0, 16)}…` : "（无）"} · 已预览：{previewedHash ? `${previewedHash.slice(0, 16)}…` : "尚未"}
+          </span>
         </div>
+        {!blocked && !ready.ok && <div class="notice warn">{ready.reason}</div>}
         <p class="muted small" style={{ marginBottom: 0 }}>
           「保存」只改库（pending），「应用」才装载内核 —— 规则集是全局单一产物，逐策略生效会制造不一致的中间态。
         </p>
@@ -370,14 +433,15 @@ export function Policies() {
           }}
           onSave={save}
           onPreview={doPreview}
-          canApply={!blocked}
-          applyReason={blocked}
+          canApply={!blocked && ready.ok}
+          applyReason={blocked || ready.reason}
           hash={hash}
           onApply={apply}
         />
       )}
 
       {preview && <PreviewCard pv={preview} nameOf={nameOf} />}
+      {globalPreview && <GlobalPreviewCard pv={globalPreview} nameOf={nameOf} />}
     </div>
   );
 }
@@ -700,9 +764,15 @@ function PolicyEditor(props: {
         <Action onClick={props.onSave} busy={busy} primary title="只改库并返回 plan_hash（内核未改）">
           保存
         </Action>
-        <Action onClick={props.onPreview} busy={busy} title="用当前表单（含未保存改动）预览规则集">
+        <button
+          type="button"
+          class="btn"
+          disabled={busy}
+          title="用当前表单（含未保存改动）预览规则集（只读，不需要写权限）"
+          onClick={props.onPreview}
+        >
           预览
-        </Action>
+        </button>
         <Action onClick={props.onApply} busy={busy} disabled={!props.canApply || !props.hash} title={props.applyReason || "装载全量规则集"}>
           应用规则集
         </Action>
@@ -711,7 +781,7 @@ function PolicyEditor(props: {
         </button>
       </div>
       {!props.canApply && <div class="notice fail">已禁用「应用」：{props.applyReason}</div>}
-      {props.canApply && !props.hash && <p class="muted small">先「保存」或「预览」拿到 plan_hash，才能应用。</p>}
+      {props.canApply && !props.hash && <p class="muted small">先「预览」拿到 plan_hash 才能应用（保存本身不算预览）。</p>}
       <p class="muted small" style={{ marginBottom: 0 }}>
         本表单不含任何密钥字段：策略只描述"哪些流量走哪个出口"，隧道私钥只存在于实例配置里。
       </p>
@@ -775,6 +845,52 @@ function PreviewCard({ pv, nameOf }: { pv: api.PolicyPreview; nameOf: (id: strin
       <pre class="code">{(pv.ops ?? []).join("\n") || "（无命令）"}</pre>
       <p class="muted small" style={{ marginBottom: 0 }}>
         预览只做纯计算：不落盘、不跑命令、不改库。规则集文本里没有任何密钥材料。
+      </p>
+    </div>
+  );
+}
+
+// GlobalPreviewCard 展示**全局**预览（POST /routing/preview）：没有打开编辑器时，
+// 这份就是点「应用」会装载的全量规则集 —— 同一个 Plan 实现算出的同一个哈希。
+function GlobalPreviewCard({ pv, nameOf }: { pv: api.RoutingPreview; nameOf: (id: string) => string }) {
+  return (
+    <div class="card">
+      <div class="card-head">
+        <h2>规则集预览（全量）</h2>
+        <span class="mono muted">hash={pv.hash.slice(0, 16)}…</span>
+      </div>
+      <div class="chips">
+        <span class="badge">{pv.rule_count} 条规则</span>
+        <span class="badge">{pv.tunnels.length} 条隧道</span>
+        <span class="badge">{pv.ops.length} 条 ip 变更</span>
+      </div>
+      {pv.tunnels.length > 0 && (
+        <table class="table">
+          <thead>
+            <tr>
+              <th>隧道</th>
+              <th>接口</th>
+              <th>mark</th>
+              <th>表</th>
+            </tr>
+          </thead>
+          <tbody>
+            {pv.tunnels.map((t) => (
+              <tr key={t.profile_id}>
+                <td>{nameOf(t.profile_id)}</td>
+                <td class="mono">{t.iface}</td>
+                <td class="mono">{t.mark}</td>
+                <td class="mono">{t.table}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      )}
+      {pv.warnings.length > 0 && <ErrorBox issues={pv.warnings} />}
+      <h3>将要执行的 ip 命令</h3>
+      <pre class="code">{pv.ops.join("\n") || "（无命令）"}</pre>
+      <p class="muted small" style={{ marginBottom: 0 }}>
+        全局预览只做纯计算：不落盘、不装载、不改库。上面这个 hash 就是「应用」会装载的那一份。
       </p>
     </div>
   );

@@ -7,7 +7,7 @@
 //   - validateLocally 漏判管理端口 → 用户白填一次表单（后端仍会 400，所以是体验问题）；
 //   - applyBlockReason 判据写错**不是体验问题**：漏判等于 UI 绕过了后端的 fail-closed。
 import { moveHop, renumber, toReq, validateLocally, describeMatch, emptyForm } from "../src/pages/policies.logic.ts";
-import { applyBlockReason, verifyTone } from "../src/gate-logic.ts";
+import { applyBlockReason, applyReady, refreshPlanAfterStale, verifyTone } from "../src/gate-logic.ts";
 
 function assert(cond: boolean, msg: string): void {
   if (!cond) {
@@ -106,4 +106,41 @@ function assert(cond: boolean, msg: string): void {
   }
 }
 
-console.log("check-policies: OK（moveHop/validateLocally/toReq/gate/verify 七组断言全过）");
+// ⑧ 应用的前置条件（F2）：必须"看过"过当前这一份规则集，而不只是"有哈希"。
+{
+  const fresh = applyReady({ previewedHash: "", currentHash: "h1" });
+  assert(!fresh.ok && /预览/.test(fresh.reason), "初始态（从未预览）必须禁用应用，实际：" + JSON.stringify(fresh));
+  const ok = applyReady({ previewedHash: "h1", currentHash: "h1" });
+  assert(ok.ok && ok.reason === "", "预览过且哈希一致时必须允许应用，实际：" + JSON.stringify(ok));
+  const stale = applyReady({ previewedHash: "h1", currentHash: "h2" });
+  assert(!stale.ok && /重新预览/.test(stale.reason), "预览之后库变了必须要求重新预览，实际：" + JSON.stringify(stale));
+  const noHash = applyReady({ previewedHash: "h1", currentHash: "" });
+  assert(!noHash.ok, "没有待应用哈希时必须禁用应用");
+}
+
+// ⑨ PLAN_STALE 的刷新路径（F1）：必须真的重新 preview 一次，且**不**自动重试 apply。
+//    这条断言的目的很直接：旧实现在没有 form 时 `doPreview()` 直接返回 null，
+//    于是 stale → 什么都没发生 → 用户拿着旧哈希反复点 → 反复 409（死路）。
+{
+  let calls = 0;
+  const got = await refreshPlanAfterStale(async () => {
+    calls++;
+    return { hash: "newhash-0123456789" };
+  });
+  assert(calls === 1, "stale 之后必须恰好重新预览一次，实际 " + calls);
+  assert(got.hash === "newhash-0123456789", "必须把新哈希交回调用方（下次应用用它）");
+  assert(/已刷新预览/.test(got.notice) && got.notice.includes("newhash-0123"), "提示必须说清已刷新并给出新哈希前缀：" + got.notice);
+
+  // 预览本身失败时不能假装刷新成功（调用方要能看到错误）。
+  let failed = false;
+  try {
+    await refreshPlanAfterStale(async () => {
+      throw new Error("network down");
+    });
+  } catch {
+    failed = true;
+  }
+  assert(failed, "预览失败时必须抛给调用方，不能吞成「已刷新」");
+}
+
+console.log("check-policies: OK（moveHop/validateLocally/toReq/gate/verify/applyReady/staleRefresh 九组断言全过）");

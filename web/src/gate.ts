@@ -4,9 +4,9 @@
 
 import { useEffect, useState } from "preact/hooks";
 import * as api from "./api";
-import { applyBlockReason, verifyTone } from "./gate-logic";
+import { applyBlockReason, applyReady, refreshPlanAfterStale, verifyTone } from "./gate-logic";
 
-export { applyBlockReason, verifyTone };
+export { applyBlockReason, applyReady, refreshPlanAfterStale, verifyTone };
 
 // useRoutingGate 拉一次规则集状态并暴露刷新入口。
 //

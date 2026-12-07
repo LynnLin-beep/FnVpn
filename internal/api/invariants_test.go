@@ -1,29 +1,27 @@
-//go:build e2e
-
 package api
 
-// 六条不变量的**端到端**验证（spec §16.3，T18）。
+// 六条不变量的**跨层**验证（spec §16.3，T18）+ 全局预览端点的哈希稳定性。
 //
-// 为什么单独一个 `e2e` 构建标签的文件：
-//   - 这些用例走**真实装配**（真实 store / Sealer / Applier / netctl.Loader / 路由引擎 /
-//     HTTP），比单测慢一个量级，且对注入的"内核输出"形状很敏感；
-//   - 它们验证的是**跨层语义**（API → 引擎 → netctl → Executor），任何一层改名都可能
-//     让它们失败，但它们不该成为日常 `go test ./...` 的噪声源。
-//
-//		go test -tags e2e ./internal/api -run TestInvariant -v
+// 为什么不再加 `//go:build e2e`（审查 F3）：这些用例全部走 DryRun + 注入伪输出，
+// **不需要任何特权**，跑完约 1.5s。把它们藏在构建标签后面，等于让默认门禁
+// （`go test ./...`）里没有这六条 —— 而"默认门禁没覆盖的安全断言"在回归时会静默失效，
+// 这正是它们最该防的事。现在 `go test ./internal/api -run TestInvariant` 直接跑。
 //
 // 本机没有 NET_ADMIN、没有 root：所有"特权命令"都经 exec.NewDryRun —— 它**记录 argv、
 // 不执行任何东西**，并允许注入伪输出。因此这里验证的是控制面（"会不会发命令、发什么命令、
 // 失败后状态有没有漂移"），不是数据面。真数据面见
 // docs/superpowers/specs/2026-12-08-fnosvpn-P2-real-machine-checklist.md。
 //
-// 六条不变量（与本文件六个用例一一对应）：
+// 六条不变量（与本文件六个 TestInvariant* 一一对应）：
 //  1. 同一 desired 重复 apply 零命令（零抖动）；
 //  2. 管理端口永不被策略命中（API 守卫 + 编译期拒绝两条路径）；
 //  3. 规则集装载失败必回滚且状态不变；
 //  4. Risks 非空 → 拒绝 apply（fail-closed，一条命令都不发）；
 //  5. v6 / 过宽的陈旧站点网段 → 不产生危险命令；
 //  6. plan_hash 过期 → 409 且零变更。
+//
+// 外加 TestRoutingPreviewEndpoint（F1）：全局预览的哈希必须稳定（无变更时两次相同）
+// 且随变更而变 —— 它是"列表页在没有 form 时也能重新取 hash"的唯一依据。
 
 import (
 	"context"
@@ -945,4 +943,94 @@ func TestInvariant6StalePlanHashIsRejected(t *testing.T) {
 	}
 	// 用新哈希仍然可以成功装载（过期不等于坏掉）。
 	f.mustApply(hash2)
+}
+
+// ---------- F1：全局预览端点（POST /routing/preview） ----------
+
+// invPreview 是全局预览响应的断言子集。
+type invPreview struct {
+	Hash      string   `json:"hash"`
+	RuleCount int      `json:"rule_count"`
+	Ops       []string `json:"ops"`
+	Tunnels   []struct {
+		ProfileID string `json:"profile_id"`
+		Iface     string `json:"iface"`
+		Mark      string `json:"mark"`
+		Table     int    `json:"table"`
+	} `json:"tunnels"`
+	Warnings []struct {
+		Code string `json:"code"`
+	} `json:"warnings"`
+}
+
+// previewRouting 调全局预览（只带会话 Cookie，**不带** CSRF —— 它不写任何东西）。
+func (f *invFixture) previewRouting() invPreview {
+	f.t.Helper()
+	rec := doJSON(f.t, f.h, "POST", "/api/v1/routing/preview", nil,
+		map[string]string{"Cookie": f.cook.String()})
+	if rec.Code != http.StatusOK {
+		f.t.Fatalf("routing preview: %d %s", rec.Code, rec.Body)
+	}
+	var out invPreview
+	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+		f.t.Fatalf("bad preview body: %s", rec.Body)
+	}
+	return out
+}
+
+// TestRoutingPreviewEndpoint 钉住全局预览（F1）的三条语义。
+//
+// 为什么需要它：apply 之前的哈希只能来自"一次成功的 preview"。列表页在没有打开编辑器
+// （没有 policy id、没有 form）时，此前**没有任何**端点能重新取哈希 ——
+// `409 PLAN_STALE` 之后就是死路（提示"手动点预览"，而预览按钮是灰的）。
+//
+// 三条断言缺一不可：
+//   - 200 + 非空 hash（无 CSRF，只读）；
+//   - 无变更时两次调用 **hash 相同**（否则"预览 → 应用"必然过期）；
+//   - 改库后 hash 变化（否则"重新预览"拿到的还是旧哈希，等于没刷新）。
+func TestRoutingPreviewEndpoint(t *testing.T) {
+	f := newInvFixture(t)
+	cr := f.createProfile("home")
+	tn := tunnelOf(cr)
+	f.injectObserved(tn)
+
+	polID, savedHash := f.createPolicy(map[string]any{
+		"name": "all", "match": map[string]any{"fallback": true},
+		"egress": []map[string]any{{"priority": 1, "profile_id": cr.ID}},
+	})
+
+	first := f.previewRouting()
+	if first.Hash == "" {
+		t.Fatal("preview must return a hash (apply 的唯一凭据)")
+	}
+	// 与保存时返回的 plan_hash 必须是同一份（同一个 Plan 实现，不允许两套算法）。
+	if first.Hash != savedHash {
+		t.Fatalf("preview hash must equal the one returned at save time: %q vs %q", first.Hash, savedHash)
+	}
+	if first.RuleCount == 0 {
+		t.Fatalf("rule_count must count both chains: %+v", first)
+	}
+	if len(first.Tunnels) != 1 || first.Tunnels[0].ProfileID != cr.ID || first.Tunnels[0].Mark != policy.MarkString(tn.mark) {
+		t.Fatalf("preview must expose the compiled tunnels: %+v", first.Tunnels)
+	}
+
+	// 无变更：两次调用哈希一致（幂等）。
+	second := f.previewRouting()
+	if second.Hash != first.Hash {
+		t.Fatalf("preview must be stable while the library is unchanged: %q → %q", first.Hash, second.Hash)
+	}
+
+	// 改库（停用策略）→ 哈希必须变。
+	if rec := doJSON(t, f.h, "PATCH", "/api/v1/policies/"+polID,
+		map[string]any{"enabled": false}, f.hdr()); rec.Code != http.StatusOK {
+		t.Fatalf("patch policy: %d %s", rec.Code, rec.Body)
+	}
+	third := f.previewRouting()
+	if third.Hash == first.Hash {
+		t.Fatalf("preview hash must change after the library changed (否则 PLAN_STALE 后的刷新等于没做): %q", third.Hash)
+	}
+	// 新哈希可以直接用于 apply（预览 → 应用）且不会被判过期。
+	if rec := f.apply(third.Hash); rec.Code != http.StatusOK {
+		t.Fatalf("apply with the freshly previewed hash must succeed: %d %s", rec.Code, rec.Body)
+	}
 }

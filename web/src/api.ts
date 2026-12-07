@@ -635,6 +635,26 @@ function normalizeState(st: RoutingState): RoutingState {
   };
 }
 
+// RoutingPreview 是**全局**预览（POST /routing/preview，无请求体）的响应。
+//
+// 为什么需要它：apply 之前必须有一份可用的 plan_hash，而策略页在没有打开编辑器
+// （没有 policy id、没有 form）时，此前只能靠列表顶层的 plan_hash —— 那是只读的，
+// 刷新不了。于是 `409 PLAN_STALE` 之后页面没有任何合法手段重新取哈希（死路）。
+// 这条端点就是"无 form 也能重新预览"的入口：不落盘、不装载、只需会话。
+export type RoutingPreview = {
+  hash: string;
+  rule_count: number;
+  tunnels: PreviewTunnel[];
+  ops: string[];
+  warnings: Issue[];
+};
+
+export async function previewRouting(): Promise<RoutingPreview> {
+  const body = await req<RoutingPreview>("/api/v1/routing/preview", { method: "POST" });
+  // Go 的 nil slice 会序列化成 null：预览卡会直接 for-of，这里归一一次（与 routingState 同理）。
+  return { ...body, tunnels: body.tunnels ?? [], ops: body.ops ?? [], warnings: body.warnings ?? [] };
+}
+
 export async function routingState(): Promise<RoutingState> {
   return normalizeState(await req<RoutingState>("/api/v1/routing/state"));
 }

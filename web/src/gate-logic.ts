@@ -37,3 +37,39 @@ export function verifyTone(v: RouteVerify): { tone: "ok" | "warn" | "fail"; text
     text: `不通过：期望 dev ${v.iface}，实际 dev ${v.actual_iface || "（无）"} table ${v.table}；${v.argv}`,
   };
 }
+
+// applyReady 是「应用规则集」按钮的**唯一**前置判据（审查 F2）。
+//
+// 为什么要它：列表可以应用、预览却是灰的，等于允许"没看过规则集就装载"。
+// 而 apply 的语义是"把这份规则集一次性推进内核" —— 用户必须至少看过一次它长什么样。
+// 因此前置条件是"当前待应用的 hash 来自一次**成功的预览**"，不是"hash 非空"：
+//   - previewedHash 为空 → 从来没预览过（哪怕列表已经给了 plan_hash）；
+//   - previewedHash ≠ currentHash → 预览之后库又变了（保存/删除/别人改过），
+//     用户看过的已经不是要装的那一份 → 重新预览。
+// 两条都必须禁用而不是"点了再报错"：报错发生在装载前，但用户已经以为点完就生效了。
+export function applyReady(input: { previewedHash: string; currentHash: string }): { ok: boolean; reason: string } {
+  if (!input.previewedHash) {
+    return { ok: false, reason: "请先预览：应用会一次性装载全量规则集，装载前必须先看过它" };
+  }
+  if (!input.currentHash || input.previewedHash !== input.currentHash) {
+    return { ok: false, reason: "规则集已变化（不是你看过的那一份）：请重新预览后再应用" };
+  }
+  return { ok: true, reason: "" };
+}
+
+// refreshPlanAfterStale 是 `409 PLAN_STALE` 的**唯一**处置路径（审查 F1）。
+//
+// 语义：重新取一次预览，把新 hash 交给调用方，并给一句"发生了什么"的提示。
+// **不**自动用新 hash 重试 apply —— 那是"看到 A、执行 B"；用户必须再确认一次。
+// preview 由调用方注入（有 form 时用带未保存改动的预览，无 form 时用全局预览），
+// 因此这条路径不依赖"页面上恰好开着一个编辑器"。preview 抛错时本函数同抛，
+// 由调用方渲染 ApiError（不能把"刷新失败"说成"已刷新"）。
+export async function refreshPlanAfterStale(
+  preview: () => Promise<{ hash: string }>,
+): Promise<{ hash: string; notice: string }> {
+  const pv = await preview();
+  return {
+    hash: pv.hash,
+    notice: `规则集已变化，已刷新预览（新哈希 ${pv.hash.slice(0, 12)}…）：确认规则集后再点应用。`,
+  };
+}

@@ -112,6 +112,49 @@ type routingApplyReq struct {
 	PlanHash string `json:"plan_hash"`
 }
 
+// handleRoutingPreview 是**全局**预览（POST /routing/preview，无请求体）。
+//
+// 为什么需要这条端点（审查 F1）：策略页在没有打开编辑器（没有 form、没有 policy id）时，
+// 也必须有一份"可应用的 plan_hash"。此前只有 `POST /policies/{id}/preview`（要 id）
+// 与列表顶层的 plan_hash（只读、无法刷新），于是一旦 apply 报 `409 PLAN_STALE`，
+// 页面没有任何合法手段重新取哈希 —— "自动重新预览"在无 form 时根本做不到，是死路。
+//
+// 语义与 `POST /policies/{id}/preview` **完全同源**（同一个 RoutingControl.Plan，
+// override=nil 即"库里的全量规则集"），只是不绑定单条策略：
+//   - 不落盘、不装载、不改库（因此与 /profiles/{id}/plan 同级：只需会话，不需 CSRF）；
+//   - 返回 `hash`（可直接交给 /routing/apply）、`rule_count`、`tunnels[]`、`ops[]`、`warnings[]`；
+//   - 算不出计划时 422 PLAN_FAILED（detail 说明原因），站点冲突时回 issues。
+//
+// 二进制/路径细节：`hash` 与 apply 校验的是**同一份** pd 的哈希（同一个 Plan 实现），
+// 所以"预览 → 应用"不会因为两条端点各算一套而必然过期。
+func (s *Server) handleRoutingPreview(w http.ResponseWriter, r *http.Request) {
+	if !s.routingAvailable(w) {
+		return
+	}
+	ctx := r.Context()
+	pv, err := s.d.Routing.Plan(ctx, nil)
+	if err != nil {
+		if errors.Is(err, routing.ErrSiteConflict) {
+			if peers, perr := s.allPeers(ctx); perr == nil {
+				writeIssues(w, http.StatusUnprocessableEntity, routing.SiteConflictIssues(peers, s.guard(ctx).Local))
+				return
+			}
+		}
+		WriteErrDetail(w, http.StatusUnprocessableEntity, "PLAN_FAILED",
+			"无法生成规则集计划", "见 detail；通常是某条策略命中了管理面或字段非法",
+			safeErr(err))
+		return
+	}
+	WriteJSON(w, http.StatusOK, map[string]any{
+		// 键名是 `hash`（与 /profiles/{id}/plan 一致）：它就是要交给 apply 的那一份。
+		"hash":       pv.PlanHash,
+		"rule_count": len(pv.Ruleset.MarkOut) + len(pv.Ruleset.MarkPre),
+		"tunnels":    previewTunnels(pv.Ruleset),
+		"ops":        opTexts(pv.Ops),
+		"warnings":   redactIssues(pv.Warnings),
+	})
+}
+
 // handleRoutingApply 装载全量规则集（POST /routing/apply）。
 //
 // 错误码是硬约束（T17 按它分支）：PLAN_STALE / RULE_RISKS_PRESENT / STATE_UNOBSERVED /
