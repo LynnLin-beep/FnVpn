@@ -302,3 +302,57 @@ func TestStaticPlaceholderServed(t *testing.T) {
 		t.Fatalf("placeholder text missing: %s", rec.Body)
 	}
 }
+
+func TestDoctorRequiresAuth(t *testing.T) {
+	srv, _ := newTestServer(t, "pw-123456")
+	h := srv.Handler()
+	rec := doJSON(t, h, "GET", "/api/v1/system/doctor", nil, nil)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("want 401, got %d", rec.Code)
+	}
+}
+
+// 有会话时 doctor 必须返回真实检查集，且 dry-run 下 simulated=true。
+func TestDoctorReturnsReportForSession(t *testing.T) {
+	srv, _ := newTestServer(t, "pw-123456")
+	h := srv.Handler()
+	cookie, _ := loginOK(t, h, "pw-123456")
+
+	rec := doJSON(t, h, "GET", "/api/v1/system/doctor", nil, map[string]string{"Cookie": cookie.String()})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("doctor: %d %s", rec.Code, rec.Body)
+	}
+	var rep struct {
+		Checks []struct {
+			ID     string `json:"id"`
+			Title  string `json:"title"`
+			Status string `json:"status"`
+			Detail string `json:"detail"`
+		} `json:"checks"`
+		Overall     string `json:"overall"`
+		GeneratedAt string `json:"generated_at"`
+		Simulated   bool   `json:"simulated"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &rep); err != nil {
+		t.Fatalf("bad doctor body: %s", rec.Body)
+	}
+	if len(rep.Checks) < 8 {
+		t.Fatalf("want all checks, got %d", len(rep.Checks))
+	}
+	for _, c := range rep.Checks {
+		if c.ID == "" || c.Title == "" || c.Status == "" {
+			t.Fatalf("incomplete check: %+v", c)
+		}
+	}
+	switch rep.Overall {
+	case "ok", "warn", "fail":
+	default:
+		t.Fatalf("unexpected overall %q", rep.Overall)
+	}
+	if !rep.Simulated {
+		t.Fatal("dry-run deps must produce simulated=true")
+	}
+	if rep.GeneratedAt == "" {
+		t.Fatal("generated_at missing")
+	}
+}

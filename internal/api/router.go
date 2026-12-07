@@ -61,6 +61,8 @@ func (s *Server) routes() {
 	// 需会话；写方法再经 CSRF 与只读拦截（顺序：会话 → CSRF → 只读）
 	s.mux.HandleFunc("POST /api/v1/auth/logout", s.requireSession(s.requireCSRF(s.requireWritable(s.handleLogout))))
 	s.mux.HandleFunc("GET /api/v1/auth/me", s.requireSession(s.handleMe))
+	// 系统
+	s.mux.HandleFunc("GET /api/v1/system/doctor", s.requireSession(s.handleDoctor))
 	// 静态资源
 	s.mux.Handle("/", web.Handler())
 }
