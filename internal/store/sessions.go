@@ -50,7 +50,7 @@ func (s *Store) CreateSession(ctx context.Context, readonly bool, ua, ip string)
 	_, err = s.db.ExecContext(ctx, `INSERT INTO sessions(token_hash,created_at,expires_at,ua,ip,csrf,readonly) VALUES(?,?,?,?,?,?,?)`,
 		hashToken(tok), now.Unix(), now.Add(SessionTTL).Unix(), ua, ip, csrf, boolInt(readonly))
 	if err != nil {
-		return "", err
+		return "", classifyErr(err)
 	}
 	return tok, nil
 }
@@ -78,11 +78,11 @@ func (s *Store) LookupSession(ctx context.Context, tok string) (*Session, error)
 // DeleteSession 注销单个会话（幂等：不存在也不报错）。
 func (s *Store) DeleteSession(ctx context.Context, tok string) error {
 	_, err := s.db.ExecContext(ctx, `DELETE FROM sessions WHERE token_hash=?`, hashToken(tok))
-	return err
+	return classifyErr(err)
 }
 
 // DeleteAllSessions 注销全部会话（改口令、降级只读等场景）。
 func (s *Store) DeleteAllSessions(ctx context.Context) error {
 	_, err := s.db.ExecContext(ctx, `DELETE FROM sessions`)
-	return err
+	return classifyErr(err)
 }

@@ -3,6 +3,7 @@ package store
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/base64"
 	"errors"
 	"fmt"
@@ -10,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -57,7 +59,7 @@ func sealSpec(t *testing.T, s *Store, spec domain.Spec) []byte {
 	if err != nil {
 		t.Fatalf("encode spec: %v", err)
 	}
-	sealed, err := s.sealer.Seal(blob)
+	sealed, err := s.sealerRef().Seal(blob)
 	if err != nil {
 		t.Fatalf("seal spec: %v", err)
 	}
@@ -784,5 +786,404 @@ func TestSecretsNeverLandOnDisk(t *testing.T) {
 	}
 	if !bytes.Equal(open, pskPlain) {
 		t.Fatal("psk mismatch after restart")
+	}
+}
+
+// ---------- 修复轮 1：F1 并发写冲突 ----------
+
+// TestBuildDSN 钉死连接参数：延迟事务在 WAL 下会撞 SQLITE_BUSY_SNAPSHOT，
+// 因此写事务必须 _txlock=immediate；busy_timeout/WAL/外键同样不能漏。
+func TestBuildDSN(t *testing.T) {
+	dsn := buildDSN("/tmp/x/state.db")
+	for _, want := range []string{
+		"_pragma=busy_timeout(5000)",
+		"_pragma=journal_mode(WAL)",
+		"_pragma=foreign_keys(1)",
+		"_txlock=immediate",
+	} {
+		if !strings.Contains(dsn, want) {
+			t.Fatalf("dsn %q missing %q", dsn, want)
+		}
+	}
+	if !strings.HasPrefix(dsn, "/tmp/x/state.db?") {
+		t.Fatalf("dsn must keep the plain path prefix, got %q", dsn)
+	}
+}
+
+// TestOpenAppliesPragmas 证明 DSN 参数真的生效（不是只写了字符串）。
+func TestOpenAppliesPragmas(t *testing.T) {
+	s := newTestStore(t)
+	var journal string
+	if err := s.db.QueryRow(`PRAGMA journal_mode`).Scan(&journal); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.EqualFold(journal, "wal") {
+		t.Fatalf("journal_mode = %q, want wal", journal)
+	}
+	var busy int
+	if err := s.db.QueryRow(`PRAGMA busy_timeout`).Scan(&busy); err != nil {
+		t.Fatal(err)
+	}
+	if busy != 5000 {
+		t.Fatalf("busy_timeout = %d, want 5000", busy)
+	}
+	var fk int
+	if err := s.db.QueryRow(`PRAGMA foreign_keys`).Scan(&fk); err != nil {
+		t.Fatal(err)
+	}
+	if fk != 1 {
+		t.Fatalf("foreign_keys = %d, want 1", fk)
+	}
+}
+
+// fakeCoder 伪造 modernc.org/sqlite 的 *Error（它只有 Code() int，字段不导出）。
+// 517 = SQLITE_BUSY_SNAPSHOT：只在真实并发快照下出现，不值得为测一行判别去制造竞态。
+type fakeCoder struct{ code int }
+
+func (f fakeCoder) Error() string { return "fake sqlite error" }
+func (f fakeCoder) Code() int     { return f.code }
+
+// TestClassifyErrBusy 覆盖 ErrBusy 判别：真实 BUSY(5)、伪造 SNAPSHOT(517)、字符串兜底、无关错误原样返回。
+func TestClassifyErrBusy(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "busy.db")
+
+	// owner：建表并占住写锁（_txlock=immediate 让 BEGIN 直接拿写锁）。
+	owner, err := sql.Open("sqlite", buildDSN(path))
+	if err != nil {
+		t.Fatal(err)
+	}
+	owner.SetMaxOpenConns(1)
+	t.Cleanup(func() { owner.Close() })
+	if _, err := owner.ExecContext(ctx, `CREATE TABLE t(x INTEGER)`); err != nil {
+		t.Fatalf("create table: %v", err)
+	}
+	tx, err := owner.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatalf("begin immediate: %v", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.ExecContext(ctx, `INSERT INTO t VALUES(1)`); err != nil {
+		t.Fatalf("hold write lock: %v", err)
+	}
+
+	// loser：busy_timeout(0)，写同一张表 → 立刻 SQLITE_BUSY(5)。
+	loser, err := sql.Open("sqlite", path+"?_pragma=busy_timeout(0)&_txlock=immediate")
+	if err != nil {
+		t.Fatal(err)
+	}
+	loser.SetMaxOpenConns(1)
+	t.Cleanup(func() { loser.Close() })
+	_, werr := loser.ExecContext(ctx, `INSERT INTO t VALUES(2)`)
+	if werr == nil {
+		t.Fatal("expected SQLITE_BUSY from the blocked writer")
+	}
+	var c coder
+	if !errors.As(werr, &c) {
+		t.Fatalf("driver error must expose Code(): %T", werr)
+	}
+	if c.Code()&0xff != 5 {
+		t.Fatalf("error code = %d, want SQLITE_BUSY(5)", c.Code())
+	}
+	if !errors.Is(classifyErr(werr), ErrBusy) {
+		t.Fatalf("classifyErr(%v) must yield ErrBusy", werr)
+	}
+	if !errors.Is(classifyErr(werr), ErrBusy) || errors.Is(classifyErr(werr), ErrDuplicate) {
+		t.Fatal("busy must not be mistaken for duplicate")
+	}
+
+	t.Run("snapshot code 517", func(t *testing.T) {
+		if !errors.Is(classifyErr(fakeCoder{code: 517}), ErrBusy) {
+			t.Fatal("517 (SQLITE_BUSY_SNAPSHOT) must classify as ErrBusy")
+		}
+	})
+	t.Run("locked code 6", func(t *testing.T) {
+		if !errors.Is(classifyErr(fakeCoder{code: 262}), ErrBusy) {
+			t.Fatal("262 (SQLITE_LOCKED_SHAREDCACHE) must classify as ErrBusy")
+		}
+	})
+	t.Run("string fallback", func(t *testing.T) {
+		if !errors.Is(classifyErr(errors.New("database is locked")), ErrBusy) {
+			t.Fatal(`"database is locked" must classify as ErrBusy`)
+		}
+	})
+	t.Run("unrelated error untouched", func(t *testing.T) {
+		other := errors.New("disk I/O error")
+		got := classifyErr(other)
+		if !errors.Is(got, other) || errors.Is(got, ErrBusy) {
+			t.Fatalf("unrelated error must pass through, got %v", got)
+		}
+		if classifyErr(nil) != nil {
+			t.Fatal("classifyErr(nil) must be nil")
+		}
+	})
+}
+
+// TestConcurrentAllocateIdxDistinct 两个 goroutine 并发分配：绝不拿到同一个 idx，
+// 失败方只能拿到 ErrBusy/ErrDuplicate（可判别），不得是裸驱动错误。
+func TestConcurrentAllocateIdxDistinct(t *testing.T) {
+	ctx := context.Background()
+	s := newTestStore(t)
+
+	type alloc struct {
+		profileID string
+		idx       int
+		err       error
+	}
+	const workers, perWorker = 2, 8
+	ch := make(chan alloc, workers*perWorker)
+
+	var wg sync.WaitGroup
+	for g := 0; g < workers; g++ {
+		for i := 0; i < perWorker; i++ {
+			wg.Add(1)
+			go func(g, i int) {
+				defer wg.Done()
+				id := fmt.Sprintf("prof_%d_%02d", g, i)
+				idx, err := s.AllocateIdx(ctx, id)
+				ch <- alloc{profileID: id, idx: idx, err: err}
+			}(g, i)
+		}
+	}
+	wg.Wait()
+	close(ch)
+
+	owner := make(map[int]string, workers*perWorker)
+	okCount, busyCount := 0, 0
+	for a := range ch {
+		if a.err != nil {
+			if !errors.Is(a.err, ErrBusy) && !errors.Is(a.err, ErrDuplicate) {
+				t.Fatalf("allocate %s returned a bare error: %v", a.profileID, a.err)
+			}
+			busyCount++
+			continue
+		}
+		if prev, dup := owner[a.idx]; dup {
+			t.Fatalf("idx %d assigned to both %s and %s", a.idx, prev, a.profileID)
+		}
+		owner[a.idx] = a.profileID
+		okCount++
+	}
+	if okCount == 0 {
+		t.Fatalf("no allocation succeeded (%d busy)", busyCount)
+	}
+	// 写事务是串行的、单次只要毫秒级，5s busy_timeout 足够，这里要求全成功；
+	// 若真的出现 busy 说明并发路径有退化，宁可红也不放松。
+	if okCount != workers*perWorker {
+		t.Fatalf("%d/%d allocations succeeded, %d hit busy", okCount, workers*perWorker, busyCount)
+	}
+	if len(owner) != workers*perWorker {
+		t.Fatalf("distinct idx count = %d, want %d", len(owner), workers*perWorker)
+	}
+}
+
+// TestSetSealerConcurrentSmoke SetSealer 与 LoadProfileSpec 并发调用不得 panic / 读到 nil Sealer。
+// （本机无 gcc，跑不了 -race；这条是可见性冒烟，并发正确性由 RWMutex 保证。）
+func TestSetSealerConcurrentSmoke(t *testing.T) {
+	ctx := context.Background()
+	s := newTestStore(t)
+	sealed := sealSpec(t, s, testSpec())
+	p := &domain.Profile{
+		ID: "prof_aaaaaaaa", Name: "家庭中转", Protocol: domain.ProtoWireGuard, Role: domain.RoleServer,
+		State: domain.StateDraft, CreatedAt: time.Now().UTC().Truncate(time.Second),
+		UpdatedAt: time.Now().UTC().Truncate(time.Second),
+	}
+	if err := s.CreateProfile(ctx, p, sealed, `{}`); err != nil {
+		t.Fatal(err)
+	}
+	sl, err := secrets.NewSealer(testSealerKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var wg sync.WaitGroup
+	errs := make(chan error, 100)
+	for i := 0; i < 100; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			if i%2 == 0 {
+				s.SetSealer(sl)
+				return
+			}
+			spec, iss, err := s.LoadProfileSpec(ctx, p.ID)
+			if err != nil {
+				errs <- err
+				return
+			}
+			if spec == nil || len(iss) != 0 {
+				errs <- fmt.Errorf("bad load: %T / %d issues", spec, len(iss))
+			}
+		}(i)
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatalf("concurrent SetSealer/LoadProfileSpec: %v", err)
+	}
+}
+
+// ---------- 修复轮 1：F2 写操作 404 契约 ----------
+
+// TestWritesOnMissingProfileReturnNotFound 四个写方法在 id 不存在时必须 ErrNotFound，
+// 不能被上层当成"保存成功"。
+func TestWritesOnMissingProfileReturnNotFound(t *testing.T) {
+	ctx := context.Background()
+	s := newTestStore(t)
+	const missing = "prof_missing0"
+	sealed := sealSpec(t, s, testSpec())
+
+	tests := []struct {
+		name string
+		call func() error
+	}{
+		{"UpdateProfileState", func() error {
+			return s.UpdateProfileState(ctx, missing, domain.StateUp, "r", "e")
+		}},
+		{"UpdateProfileFields", func() error {
+			return s.UpdateProfileFields(ctx, missing, sealed, `{}`, 1, "fnv-wg1", 1, 1)
+		}},
+		{"UpdateProfileFields(empty sealed, idx=0)", func() error {
+			return s.UpdateProfileFields(ctx, missing, nil, "", 0, "", 0, 0)
+		}},
+		{"BumpGeneration", func() error {
+			return s.BumpGeneration(ctx, missing, 2)
+		}},
+		{"DeleteProfile", func() error {
+			return s.DeleteProfile(ctx, missing)
+		}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			err := tc.call()
+			if !errors.Is(err, ErrNotFound) {
+				t.Fatalf("want ErrNotFound, got %v", err)
+			}
+			if !strings.HasPrefix(err.Error(), ErrNotFound.Error()+": profile") {
+				t.Fatalf("error must wrap as %q, got %q", ErrNotFound.Error()+": profile <id>", err.Error())
+			}
+			if strings.Contains(err.Error(), missing) == false {
+				t.Fatalf("error must carry the id, got %q", err.Error())
+			}
+		})
+	}
+}
+
+// TestDeleteProfileTwice 删除不存在返回 ErrNotFound（**不**是幂等 nil）：
+// 是否把 404 视为成功由 API 层决定，store 层如实报告。
+func TestDeleteProfileTwice(t *testing.T) {
+	ctx := context.Background()
+	s := newTestStore(t)
+	createProfile(t, s, "prof_aaaaaaaa", "A")
+	if err := s.DeleteProfile(ctx, "prof_aaaaaaaa"); err != nil {
+		t.Fatalf("first delete: %v", err)
+	}
+	if err := s.DeleteProfile(ctx, "prof_aaaaaaaa"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("second delete must be ErrNotFound, got %v", err)
+	}
+}
+
+// ---------- 修复轮 1：F3 idx=0 不写 mark ----------
+
+func TestUpdateProfileFieldsZeroIdxKeepsMark(t *testing.T) {
+	ctx := context.Background()
+	s := newTestStore(t)
+	p := &domain.Profile{
+		ID: "prof_aaaaaaaa", Name: "家庭中转", Protocol: domain.ProtoWireGuard, Role: domain.RoleServer,
+		State: domain.StateDraft, Mark: 0x5600 | 5, TableID: 5, Iface: "fnv-wg5",
+		CreatedAt: time.Now().UTC().Truncate(time.Second), UpdatedAt: time.Now().UTC().Truncate(time.Second),
+	}
+	if err := s.CreateProfile(ctx, p, sealSpec(t, s, testSpec()), `{}`); err != nil {
+		t.Fatal(err)
+	}
+
+	// idx<=0：保留原 mark（绝不出 0x5600 这种形似合法规则号的中间值）。
+	for _, idx := range []int{0, -1} {
+		if err := s.UpdateProfileFields(ctx, p.ID, nil, "", 2, "fnv-wg5", 5, idx); err != nil {
+			t.Fatalf("update with idx=%d: %v", idx, err)
+		}
+		got, _, _, err := s.GetProfile(ctx, p.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.Mark != 0x5600|5 {
+			t.Fatalf("idx=%d changed mark to %#x, want %#x", idx, got.Mark, uint32(0x5600|5))
+		}
+		if got.Generation != 2 {
+			t.Fatalf("idx=%d: generation must still update, got %d", idx, got.Generation)
+		}
+	}
+
+	// idx>0：正常写入 fwmarkBase|idx。
+	if err := s.UpdateProfileFields(ctx, p.ID, nil, "", 3, "fnv-wg9", 9, 9); err != nil {
+		t.Fatal(err)
+	}
+	got, _, _, err := s.GetProfile(ctx, p.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Mark != 0x5600|9 || got.TableID != 9 || got.Iface != "fnv-wg9" {
+		t.Fatalf("idx=9 update mismatch: mark=%#x table=%d iface=%q", got.Mark, got.TableID, got.Iface)
+	}
+}
+
+// TestCreateProfileMarkZeroStaysZero 未分配编号时 mark 保持 0（不被 update 顺手写成 0x5600）。
+func TestCreateProfileMarkZeroStaysZero(t *testing.T) {
+	ctx := context.Background()
+	s := newTestStore(t)
+	p := &domain.Profile{
+		ID: "prof_aaaaaaaa", Name: "A", Protocol: domain.ProtoWireGuard, Role: domain.RoleServer,
+		State: domain.StateDraft, CreatedAt: time.Now().UTC().Truncate(time.Second),
+		UpdatedAt: time.Now().UTC().Truncate(time.Second),
+	}
+	if err := s.CreateProfile(ctx, p, sealSpec(t, s, testSpec()), `{}`); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.UpdateProfileFields(ctx, p.ID, nil, "", 1, "", 0, 0); err != nil {
+		t.Fatal(err)
+	}
+	got, _, _, err := s.GetProfile(ctx, p.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Mark != 0 {
+		t.Fatalf("mark = %#x, want 0 (idx never allocated)", got.Mark)
+	}
+}
+
+// TestOpenTxLockIsImmediate 行为级证据：Open 出来的库，其事务在 **BEGIN 处** 就要拿到写锁。
+// 延迟事务（deferred）要等到第一条写语句才升级锁，那时下面的外部写者会成功 —— 因此
+// 这条测试同时守住了"Open 确实用了 buildDSN"，而不只是 buildDSN 自己返回得对。
+func TestOpenTxLockIsImmediate(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "state.db")
+	s, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { s.Close() })
+	if err := s.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatalf("begin: %v", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	outsider, err := sql.Open("sqlite", path+"?_pragma=busy_timeout(0)&_txlock=immediate")
+	if err != nil {
+		t.Fatal(err)
+	}
+	outsider.SetMaxOpenConns(1)
+	t.Cleanup(func() { outsider.Close() })
+
+	_, werr := outsider.ExecContext(ctx, `INSERT INTO settings(k,v) VALUES('probe','1')`)
+	if werr == nil {
+		t.Fatal("outsider write succeeded: 事务在 BEGIN 处没有持有写锁（_txlock 未生效）")
+	}
+	if !errors.Is(classifyErr(werr), ErrBusy) {
+		t.Fatalf("outsider write error must classify as ErrBusy, got %v", werr)
 	}
 }

@@ -28,7 +28,7 @@ func (s *Store) CreateProfile(ctx context.Context, p *domain.Profile, sealedSpec
 		p.ID, p.Name, string(p.Protocol), string(p.Role), boolInt(p.Enabled), boolInt(p.AutoStart), boolInt(p.BootGuard),
 		sealedSpec, meta, p.Generation, p.Iface, p.TableID, int64(p.Mark), string(p.State), p.StateReason, p.LastError,
 		p.CreatedAt.Unix(), p.UpdatedAt.Unix())
-	return wrapWriteErr(err)
+	return classifyErr(err)
 }
 
 // GetProfile 返回元数据、封存密文与公开摘要（spec_meta）。
@@ -71,9 +71,12 @@ func (s *Store) ListProfiles(ctx context.Context) ([]*domain.Profile, error) {
 
 // UpdateProfileState 只改状态机字段（state/state_reason/last_error），永不触碰 spec_enc。
 func (s *Store) UpdateProfileState(ctx context.Context, id string, st domain.State, reason, lastErr string) error {
-	_, err := s.db.ExecContext(ctx, `UPDATE profiles SET state=?, state_reason=?, last_error=?, updated_at=? WHERE id=?`,
+	res, err := s.db.ExecContext(ctx, `UPDATE profiles SET state=?, state_reason=?, last_error=?, updated_at=? WHERE id=?`,
 		string(st), reason, lastErr, time.Now().Unix(), id)
-	return err
+	if err != nil {
+		return classifyErr(err)
+	}
+	return requireRow(res, "profile", id)
 }
 
 // UpdateProfileFields 更新规格密文与分配结果。
@@ -82,27 +85,43 @@ func (s *Store) UpdateProfileState(ctx context.Context, id string, st domain.Sta
 // 否则一次"只改 iface"的调用就会把 spec_enc 清空，实例从此无法应用（等于数据丢失）。
 // 需要显式清空 spec_enc 的场景不存在：删除实例请用 DeleteProfile。
 func (s *Store) UpdateProfileFields(ctx context.Context, id string, sealed []byte, meta string, gen int64, iface string, tableID, idx int) error {
+	// idx<=0 表示"这次不改分配结果"：此时**保留原 mark**，不写 0x5600 —— 裸的 0x5600
+	// 形似一个合法规则号（idx 位为 0），会让 ip rule 编译出无法归因的规则。
+	// 与 spec_enc 的 CASE 保护同思路：没给值就不覆盖。
 	mark := fwmarkBase | uint32(idx)
-	_, err := s.db.ExecContext(ctx, `UPDATE profiles SET
+	res, err := s.db.ExecContext(ctx, `UPDATE profiles SET
   spec_enc  = CASE WHEN length(?) > 0 THEN ? ELSE spec_enc  END,
   spec_meta = CASE WHEN length(?) > 0 THEN ? ELSE spec_meta END,
-  generation=?, iface=?, table_id=?, mark=?, updated_at=?
+  mark      = CASE WHEN ? > 0 THEN ? ELSE mark END,
+  generation=?, iface=?, table_id=?, updated_at=?
  WHERE id=?`,
-		sealed, sealed, meta, meta, gen, iface, tableID, int64(mark), time.Now().Unix(), id)
-	return err
+		sealed, sealed, meta, meta, idx, int64(mark), gen, iface, tableID, time.Now().Unix(), id)
+	if err != nil {
+		return classifyErr(err)
+	}
+	return requireRow(res, "profile", id)
 }
 
 // BumpGeneration 只推进代际，绝不触碰 spec_enc（避免把已封存规格覆盖成空）。
 func (s *Store) BumpGeneration(ctx context.Context, id string, gen int64) error {
-	_, err := s.db.ExecContext(ctx, `UPDATE profiles SET generation=?, updated_at=? WHERE id=?`, gen, time.Now().Unix(), id)
-	return err
+	res, err := s.db.ExecContext(ctx, `UPDATE profiles SET generation=?, updated_at=? WHERE id=?`, gen, time.Now().Unix(), id)
+	if err != nil {
+		return classifyErr(err)
+	}
+	return requireRow(res, "profile", id)
 }
 
 // DeleteProfile 删除实例；对端由 peers.profile_id 的 ON DELETE CASCADE 级联清理。
 // 隧道编号不随删除回收（见 AllocateIdx/ReleaseIdx 的语义说明）。
+//
+// 删除不存在的 id 返回 ErrNotFound（**刻意不是幂等 nil**）：由 API 层决定是否把 404
+// 当成功（例如 UI 重复点删除）。这里如实报告"没有删到任何行"，避免"删除成功"的假象。
 func (s *Store) DeleteProfile(ctx context.Context, id string) error {
-	_, err := s.db.ExecContext(ctx, `DELETE FROM profiles WHERE id=?`, id)
-	return err
+	res, err := s.db.ExecContext(ctx, `DELETE FROM profiles WHERE id=?`, id)
+	if err != nil {
+		return classifyErr(err)
+	}
+	return requireRow(res, "profile", id)
 }
 
 // LoadProfileSpec 是 API 层读取规格的唯一入口：解封 + 结构解码 + 语义校验。
@@ -114,7 +133,8 @@ func (s *Store) DeleteProfile(ctx context.Context, id string) error {
 //
 // 绝不返回"零值但没报错"的 spec：那会让上层拿空配置去 apply。
 func (s *Store) LoadProfileSpec(ctx context.Context, id string) (domain.Spec, []domain.Issue, error) {
-	if s.sealer == nil {
+	sealer := s.sealerRef()
+	if sealer == nil {
 		return nil, nil, ErrNoSealer
 	}
 	var sealed []byte
@@ -125,7 +145,7 @@ func (s *Store) LoadProfileSpec(ctx context.Context, id string) (domain.Spec, []
 	if err != nil {
 		return nil, nil, err
 	}
-	plain, err := s.sealer.Open(sealed)
+	plain, err := sealer.Open(sealed)
 	if err != nil {
 		// 错误里只带实例 ID，绝不回显任何明文片段。
 		return nil, nil, fmt.Errorf("store: 解封实例 %s 的规格失败（密文损坏或主密钥不匹配）: %w", id, err)
@@ -171,7 +191,7 @@ func scanProfile(row *sql.Row) (*domain.Profile, []byte, string, error) {
 func (s *Store) AllocateIdx(ctx context.Context, profileID string) (int, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		return 0, err
+		return 0, classifyErr(err)
 	}
 	defer func() { _ = tx.Rollback() }()
 
@@ -179,9 +199,9 @@ func (s *Store) AllocateIdx(ctx context.Context, profileID string) (int, error) 
 	err = tx.QueryRowContext(ctx, `SELECT idx FROM idx_alloc WHERE profile_id=? AND released=0 ORDER BY idx LIMIT 1`, profileID).Scan(&held)
 	switch {
 	case err == nil:
-		return held, tx.Commit()
+		return held, classifyErr(tx.Commit())
 	case !errors.Is(err, sql.ErrNoRows):
-		return 0, err
+		return 0, classifyErr(err)
 	}
 
 	var idx int
@@ -190,20 +210,21 @@ func (s *Store) AllocateIdx(ctx context.Context, profileID string) (int, error) 
 WITH RECURSIVE seq(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM seq WHERE x < ?)
 SELECT COALESCE(MIN(seq.x), 0) FROM seq LEFT JOIN idx_alloc a ON a.idx = seq.x WHERE a.idx IS NULL`, MaxIdx).Scan(&idx)
 	if err != nil {
-		return 0, err
+		return 0, classifyErr(err)
 	}
 	if idx == 0 {
 		// P1 不压缩整理：254 用尽就是产品上限（P2 再加整理命令）。
 		return 0, errIdxExhausted
 	}
 	if _, err := tx.ExecContext(ctx, `INSERT INTO idx_alloc(idx, profile_id, released) VALUES(?,?,0)`, idx, profileID); err != nil {
-		return 0, err
+		return 0, classifyErr(err)
 	}
-	return idx, tx.Commit()
+	return idx, classifyErr(tx.Commit())
 }
 
 // ReleaseIdx 标记该实例的编号已释放；**不回收**该编号（后续分配不会再用到它）。
 func (s *Store) ReleaseIdx(ctx context.Context, profileID string) error {
+	// 幂等：从未分配过（或已释放过）的 profile 不报错 —— 调用点常见于"创建失败后归还"。
 	_, err := s.db.ExecContext(ctx, `UPDATE idx_alloc SET released=1 WHERE profile_id=? AND released=0`, profileID)
-	return err
+	return classifyErr(err)
 }

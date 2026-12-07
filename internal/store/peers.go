@@ -85,14 +85,14 @@ func (s *Store) CreatePeer(ctx context.Context, p *domain.Peer, pskEnc []byte) e
 	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		return err
+		return classifyErr(err)
 	}
 	defer func() { _ = tx.Rollback() }()
 
 	var dup int
 	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM peers WHERE profile_id=? AND name=?`,
 		p.ProfileID, p.Name).Scan(&dup); err != nil {
-		return err
+		return classifyErr(err)
 	}
 	if dup > 0 {
 		return fmt.Errorf("%w: 对端 %q 已存在于该实例", ErrDuplicate, p.Name)
@@ -104,9 +104,9 @@ func (s *Store) CreatePeer(ctx context.Context, p *domain.Peer, pskEnc []byte) e
 		p.ID, p.ProfileID, p.Name, string(p.Kind), p.PublicKey, nullIfEmpty(pskEnc), encodeTunnelIP(p.TunnelIP),
 		cidrs, p.QuotaBytes, boolInt(p.Enabled), p.CreatedAt.Unix())
 	if err != nil {
-		return wrapWriteErr(err)
+		return classifyErr(err)
 	}
-	return tx.Commit()
+	return classifyErr(tx.Commit())
 }
 
 // ListPeers 列出某实例的对端（按创建时间升序）。不返回 PSK 密文：列表页用不到。
@@ -158,20 +158,20 @@ func (s *Store) UpdatePeer(ctx context.Context, p *domain.Peer, pskEnc []byte) e
  WHERE id=? AND profile_id=?`,
 		p.Name, string(p.Kind), p.PublicKey, nullIfEmpty(pskEnc), nullIfEmpty(pskEnc),
 		encodeTunnelIP(p.TunnelIP), cidrs, p.QuotaBytes, boolInt(p.Enabled), p.ID, p.ProfileID)
-	return wrapWriteErr(err)
+	return classifyErr(err)
 }
 
 // DeletePeer 硬删除对端。
 func (s *Store) DeletePeer(ctx context.Context, profileID, peerID string) error {
 	_, err := s.db.ExecContext(ctx, `DELETE FROM peers WHERE id=? AND profile_id=?`, peerID, profileID)
-	return err
+	return classifyErr(err)
 }
 
 // MarkPeerRevoked 吊销对端：记 revoked_at 并禁用（保留记录用于审计与流量核对）。
 func (s *Store) MarkPeerRevoked(ctx context.Context, profileID, peerID string) error {
 	_, err := s.db.ExecContext(ctx, `UPDATE peers SET revoked_at=?, enabled=0 WHERE id=? AND profile_id=?`,
 		time.Now().Unix(), peerID, profileID)
-	return err
+	return classifyErr(err)
 }
 
 // nullIfEmpty 把空切片转成 SQL NULL：BLOB 列上的 NULL 表示"没有密钥"，

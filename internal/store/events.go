@@ -38,7 +38,7 @@ func (s *Store) AppendEvent(ctx context.Context, ev Event) error {
  VALUES(?,?,?,?,?,?,?,?,?)`,
 		ev.At.Unix(), ev.Kind, ev.Severity, nullIfEmptyStr(ev.ProfileID), nullIfEmptyStr(ev.PeerID),
 		nullIfEmptyStr(ev.PolicyID), ev.Message, ev.Detail, ev.Actor)
-	return err
+	return classifyErr(err)
 }
 
 // ListEvents 按 id 倒序返回 id > sinceID 的事件（增量轮询：前端记住最后一个 id）。
@@ -71,7 +71,7 @@ func (s *Store) ListEvents(ctx context.Context, sinceID int64, limit int) ([]Eve
 // SetSetting 写设置项（upsert）。
 func (s *Store) SetSetting(ctx context.Context, k, v string) error {
 	_, err := s.db.ExecContext(ctx, `INSERT INTO settings(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v`, k, v)
-	return err
+	return classifyErr(err)
 }
 
 // GetSetting 读设置项；不存在返回 ErrNotFound（调用方据此用默认值）。
