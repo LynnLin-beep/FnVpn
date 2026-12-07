@@ -3,6 +3,7 @@ import * as api from "../api";
 import { setFlash } from "../flash";
 import { Badge, ErrorBox, Notice, ReadOnlyHint, Action } from "../ui";
 import { useSession } from "../session";
+import { splitList } from "./policies.logic";
 
 function markHex(mark: number): string {
   return "0x" + (mark || 0).toString(16);
@@ -25,6 +26,14 @@ export function ProfilePage({ id }: { id: string }) {
   const [plan, setPlan] = useState<api.Plan | null>(null);
   const [peerName, setPeerName] = useState("");
   const [peerEndpoint, setPeerEndpoint] = useState("");
+  // 对端类型与站点网段：kind=site + allowed_cidrs 才是「站点到站点」。
+  // 这两个输入只描述"远端有哪些 LAN 网段"，与密钥材料无关。
+  const [peerKind, setPeerKind] = useState("device");
+  const [peerCIDRs, setPeerCIDRs] = useState("");
+  // history 记录最近一次写操作有没有把**站点网段历史**写回库。
+  // 它是"下一代撤销陈旧主表路由"的唯一依据：没记住不会让当前配置失效，
+  // 但会让陈旧的 route replace 永远没人撤（黑洞）—— 所以必须显示出来。
+  const [history, setHistory] = useState<{ persisted: boolean; error?: string; what: string } | null>(null);
   const [newPeer, setNewPeer] = useState<api.NewPeer | null>(null);
   const [err, setErr] = useState<api.ApiError | null>(null);
   const [peerErr, setPeerErr] = useState<api.ApiError | null>(null);
@@ -90,7 +99,8 @@ export function ProfilePage({ id }: { id: string }) {
       let current = plan ?? (await doPlan());
       if (!current) return;
       try {
-        await api.applyProfile(id, current.hash);
+        const applied = await api.applyProfile(id, current.hash);
+        setHistory({ persisted: applied.history_persisted !== false, error: applied.history_error, what: "应用" });
       } catch (e) {
         const ae = api.toApiError(e);
         if (ae.code === "PLAN_STALE") {
@@ -119,8 +129,12 @@ export function ProfilePage({ id }: { id: string }) {
     setNotice("");
     setErr(null);
     try {
-      if (enable) await api.enableProfile(id);
-      else await api.disableProfile(id);
+      if (enable) {
+        const r = await api.enableProfile(id);
+        setHistory({ persisted: r.history_persisted !== false, error: r.history_error, what: "启动" });
+      } else {
+        await api.disableProfile(id);
+      }
       setPlan(null);
       setNotice(enable ? "已启动。" : "已停止。");
       await refresh();
@@ -161,8 +175,40 @@ export function ProfilePage({ id }: { id: string }) {
     setErr(null);
     try {
       const r = await api.rollbackProfile(id);
+      setHistory({ persisted: r.history_persisted !== false, error: r.history_error, what: "回滚" });
       setPlan(null);
       setNotice(`已回滚到上一代配置（${r.hash.slice(0, 8)}…）。`);
+      await refresh();
+    } catch (e) {
+      setErr(api.toApiError(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  // no_masquerade 是站点到站点的**语义开关**：true 时服务端不对该实例的流量做 NAT，
+  // 对端看到原始源地址（否则对端 LAN 只能看到一个隧道地址，回程与审计全部失真）。
+  // 规格变更只落库，内核要等「应用」才换 —— 提示里必须说清这一点。
+  async function toggleNoMasquerade(next: boolean) {
+    if (!profile) return;
+    setBusy(true);
+    setErr(null);
+    setNotice("");
+    try {
+      const sp = (profile.spec ?? {}) as Record<string, unknown>;
+      // 只回传非敏感字段：私钥不在响应里，也不需要（后端在缺省时沿用原私钥）。
+      await api.updateProfileSpec(id, {
+        listen_port: sp.listen_port,
+        address: sp.address,
+        mtu: sp.mtu,
+        dns: (sp.dns as string[] | undefined) ?? [],
+        no_masquerade: next,
+      });
+      setNotice(
+        next
+          ? "已保存「不 NAT」：对端将看到原始源地址。这次只改库，需重新「应用」才进内核。"
+          : "已保存「NAT」：对端只会看到隧道地址。这次只改库，需重新「应用」才进内核。",
+      );
       await refresh();
     } catch (e) {
       setErr(api.toApiError(e));
@@ -176,11 +222,17 @@ export function ProfilePage({ id }: { id: string }) {
     setPeerErr(null);
     setNewPeer(null);
     try {
-      const created = await api.createPeer(id, peerName.trim(), peerEndpoint);
+      const created = await api.createPeer(id, {
+        name: peerName.trim(),
+        kind: peerKind,
+        endpoint: peerEndpoint,
+        allowed_cidrs: splitList(peerCIDRs),
+      });
       // 只在此刻展示：P1 不持久化客户端私钥，/bundle 恒 501。
       setNewPeer(created);
       setPeerName("");
       setPeerEndpoint("");
+      setPeerCIDRs("");
       await refresh();
     } catch (e) {
       setPeerErr(api.toApiError(e));
@@ -215,6 +267,9 @@ export function ProfilePage({ id }: { id: string }) {
 
   const probe = describeProbe(status?.probe);
   const spec = (profile.spec ?? {}) as Record<string, unknown>;
+  // 站点对端 = kind=site：只有一个 site 对端才应该出现在「站点到站点」区块里
+  // （device 对端是手机/笔记本，它们不宣告远端 LAN 网段）。
+  const sitePeers = peers.filter((x) => x.kind === "site");
 
   return (
     <div class="stack">
@@ -332,6 +387,92 @@ export function ProfilePage({ id }: { id: string }) {
         </div>
       )}
 
+      {profile.role === "server" && (
+        <div class="card">
+          <div class="card-head">
+            <h2>站点到站点</h2>
+            <Badge status={spec.no_masquerade ? "ok" : "warn"}>
+              {spec.no_masquerade ? "不 NAT（对端看到源地址）" : "NAT（对端只看到隧道地址）"}
+            </Badge>
+            <a href="#/policies" class="muted small">
+              分流策略 →
+            </a>
+          </div>
+          <p class="muted small">
+            站点对端宣告的远端网段会被铺成主表路由（<code class="mono">ip route replace &lt;cidr&gt; dev {profile.iface || "fnv-wg*"}</code>），
+            让本机 LAN 客户端也能访问对端局域网。网段与本机 LAN 冲突时后端会拒绝保存（<code class="mono">CIDR_OVERLAP</code>）。
+          </p>
+
+          <label class="field">
+            <span>no_masquerade（不 NAT：保留源地址，对端能看到真实来源）</span>
+            <select
+              value={spec.no_masquerade ? "1" : "0"}
+              disabled={readonly || busy}
+              onChange={(e) => toggleNoMasquerade((e.target as HTMLSelectElement).value === "1")}
+            >
+              <option value="0">关闭（默认）：对端只看到隧道地址</option>
+              <option value="1">开启：站点到站点的正解，对端看到原始源地址</option>
+            </select>
+          </label>
+          <p class="muted small">
+            开启后本实例的 masquerade 规则会消失（编译期生效）：只有"对端自己知道回程路由"时才该开，
+            否则对端 LAN 的回包会找不到 192.168.x.x 的来路。
+          </p>
+
+          <h3>对端网段（allowed_cidrs）</h3>
+          {sitePeers.length === 0 ? (
+            <p class="muted">
+              还没有站点对端。在下面的「对端」里新增一个类型为 <code class="mono">site</code> 的对端并填写远端网段。
+            </p>
+          ) : (
+            <table class="table">
+              <thead>
+                <tr>
+                  <th>对端</th>
+                  <th>隧道地址</th>
+                  <th>远端网段</th>
+                  <th>状态</th>
+                </tr>
+              </thead>
+              <tbody>
+                {sitePeers.map((x) => (
+                  <tr key={x.id}>
+                    <td>{x.name}</td>
+                    <td class="mono">{x.tunnel_ip || "—"}</td>
+                    <td class="mono small">{(x.allowed_cidrs ?? []).join("、") || <span class="muted">（未宣告：只建隧道地址）</span>}</td>
+                    <td>
+                      <Badge status={x.revoked ? "fail" : x.enabled ? "ok" : "warn"}>
+                        {x.revoked ? "已吊销" : x.enabled ? "启用" : "停用"}
+                      </Badge>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          )}
+
+          <h3>站点网段历史（撤销陈旧路由的依据）</h3>
+          {!history ? (
+            <p class="muted small">
+              本次会话还没有应用/启动/回滚记录。只有成功落地之后的历史才会写回库；
+              历史没记住不会让当前配置失效，但陈旧路由可能永远没人撤 —— 应用之后这里会明确告诉你结果。
+            </p>
+          ) : (
+            <div class={history.persisted ? "notice ok" : "notice warn"}>
+              {history.persisted ? (
+                <>上一次「{history.what}」已把站点网段历史写回库（下一代撤销有依据）。</>
+              ) : (
+                <>
+                  上一次「{history.what}」<strong>未能</strong>把站点网段历史写回库
+                  {history.error ? `：${history.error}` : "（原因未返回）"}。配置本身已生效，但陈旧的主表路由
+                  可能无人撤销 —— 请检查数据库与事件流里的 <code class="mono">router.history_persist_failed</code>。
+                </>
+              )}
+            </div>
+          )}
+        </div>
+      )}
+
       <div class="card">
         <div class="card-head">
           <h2>对端</h2>
@@ -344,7 +485,9 @@ export function ProfilePage({ id }: { id: string }) {
             <thead>
               <tr>
                 <th>名称</th>
+                <th>类型</th>
                 <th>隧道地址</th>
+                <th>远端网段</th>
                 <th>公钥</th>
                 <th>状态</th>
                 <th />
@@ -354,7 +497,13 @@ export function ProfilePage({ id }: { id: string }) {
               {peers.map((x) => (
                 <tr key={x.id}>
                   <td>{x.name}</td>
+                  <td>
+                    <Badge status={x.kind === "site" ? "ok" : ""}>{x.kind === "site" ? "站点" : x.kind === "user" ? "用户" : "设备"}</Badge>
+                  </td>
                   <td class="mono">{x.tunnel_ip || "—"}</td>
+                  <td class="mono small">
+                    {(x.allowed_cidrs ?? []).join("、") || <span class="muted">—</span>}
+                  </td>
                   <td class="mono">{x.public_key ? `${x.public_key.slice(0, 12)}…` : "—"}</td>
                   <td>
                     <Badge status={x.revoked ? "fail" : x.enabled ? "ok" : "warn"}>
@@ -377,6 +526,14 @@ export function ProfilePage({ id }: { id: string }) {
             <span>新对端名称</span>
             <input value={peerName} placeholder="如：我的手机" onInput={(e) => setPeerName((e.target as HTMLInputElement).value)} />
           </label>
+          <label class="field">
+            <span>类型</span>
+            <select value={peerKind} onChange={(e) => setPeerKind((e.target as HTMLSelectElement).value)}>
+              <option value="device">设备（手机/笔记本）</option>
+              <option value="site">站点（另一个 NAS/机房）</option>
+              <option value="user">用户</option>
+            </select>
+          </label>
           <label class="field grow">
             <span>对外地址（可选）</span>
             <input
@@ -389,6 +546,27 @@ export function ProfilePage({ id }: { id: string }) {
             生成配置
           </Action>
         </div>
+        {peerKind === "site" && (
+          <label class="field">
+            <span>远端网段（每行一个 CIDR：对端的局域网）</span>
+            <textarea
+              rows={2}
+              value={peerCIDRs}
+              placeholder={"192.168.50.0/24"}
+              onInput={(e) => setPeerCIDRs((e.target as HTMLTextAreaElement).value)}
+            />
+          </label>
+        )}
+        {/* 冲突信息按字段贴在输入下方：CIDR_OVERLAP / S2S_CIDR_CONFLICT 是**保存被拒**的原因，
+            只在页面顶部列一遍，用户会以为"点保存没反应"。 */}
+        {peerErr?.issues
+          ?.filter((i) => (i.field ?? "").startsWith("allowed_cidrs") || i.code === "CIDR_OVERLAP" || i.code === "S2S_CIDR_CONFLICT")
+          .map((i, n) => (
+            <div key={n} class="field-err">
+              <code class="mono">{i.code}</code> {i.message}
+              {i.hint && <span class="muted">（{i.hint}）</span>}
+            </div>
+          ))}
         <ErrorBox err={peerErr} issues={peerErr?.issues} />
 
         {newPeer && (

@@ -43,6 +43,10 @@ func (s *Server) handleListPeers(w http.ResponseWriter, r *http.Request) {
 }
 
 // peerView 是对端的对外表示：只有公钥与隧道地址，绝无 PSK/私钥。
+//
+// allowed_cidrs 是**站点**对端宣告的远端网段：它是网段清单（不是密钥材料），
+// T17 的「站点到站点」区块要显示它才能回答"这台机器为哪些远端网段铺了主表路由"。
+// 少了这个字段，UI 只能显示空列表 —— 那会把"已配置的站点"显示成"没配"。
 func peerView(p *domain.Peer) map[string]any {
 	ip := ""
 	if p.TunnelIP.IsValid() {
@@ -51,7 +55,7 @@ func peerView(p *domain.Peer) map[string]any {
 	return map[string]any{
 		"id": p.ID, "name": p.Name, "kind": p.Kind, "public_key": p.PublicKey,
 		"tunnel_ip": ip, "enabled": p.Enabled, "revoked": p.RevokedAt != nil,
-		"created_at": p.CreatedAt,
+		"created_at": p.CreatedAt, "allowed_cidrs": prefixStrings(p.AllowedCIDRs),
 	}
 }
 

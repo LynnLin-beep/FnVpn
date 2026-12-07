@@ -79,6 +79,9 @@ export type Peer = {
   enabled: boolean;
   revoked: boolean;
   created_at?: string;
+  // allowed_cidrs 是**站点**对端宣告的远端网段（P2 站点到站点）。
+  // 它是公网/私网网段清单，不是密钥材料，可以回显；空的站点对端只建隧道地址、不铺主表路由。
+  allowed_cidrs?: string[];
 };
 
 // NewPeer 只在创建成功后出现一次：config_text / qr_png 里就是客户端凭据，
@@ -263,14 +266,27 @@ export async function planProfile(id: string): Promise<Plan> {
   return req<Plan>(`/api/v1/profiles/${encodeURIComponent(id)}/plan`, { method: "POST" });
 }
 
-export async function applyProfile(id: string, planHash: string): Promise<{ hash: string; generation: number; state: string }> {
+// ProfileTransition 是 apply / enable / rollback 的共同回执。
+//
+// history_persisted 说明**站点网段历史**（下一代撤销陈旧主表路由的唯一依据）有没有
+// 写回库：HTTP 仍是 200（配置已经生效），但没记住是另一件事，必须能判别，
+// 否则陈旧路由会永远没人撤（黑洞），而用户以为一切正常。
+export type ProfileTransition = {
+  hash: string;
+  generation?: number;
+  state?: string;
+  history_persisted?: boolean;
+  history_error?: string;
+};
+
+export async function applyProfile(id: string, planHash: string): Promise<ProfileTransition> {
   return req(`/api/v1/profiles/${encodeURIComponent(id)}/apply`, {
     method: "POST",
     body: JSON.stringify({ plan_hash: planHash }),
   });
 }
 
-export async function enableProfile(id: string): Promise<{ state: string; hash: string; generation: number }> {
+export async function enableProfile(id: string): Promise<ProfileTransition> {
   return req(`/api/v1/profiles/${encodeURIComponent(id)}/enable`, { method: "POST" });
 }
 
@@ -284,8 +300,19 @@ export async function deleteProfile(id: string): Promise<void> {
   await req<void>(`/api/v1/profiles/${encodeURIComponent(id)}`, { method: "DELETE" });
 }
 
-export async function rollbackProfile(id: string): Promise<{ hash: string }> {
+export async function rollbackProfile(id: string): Promise<ProfileTransition> {
   return req(`/api/v1/profiles/${encodeURIComponent(id)}/rollback`, { method: "POST" });
+}
+
+// updateProfileSpec 只改规格（PATCH /profiles/{id}）。
+//
+// 私钥刻意**不在**本文件的任何类型里：后端在 spec 缺 private_key 时沿用原私钥，
+// 因此前端只需要把非敏感字段原样回传，永远不需要（也拿不到）私钥。
+export async function updateProfileSpec(id: string, spec: Record<string, unknown>): Promise<{ id: string; state: string; plan?: { hash: string } }> {
+  return req(`/api/v1/profiles/${encodeURIComponent(id)}`, {
+    method: "PATCH",
+    body: JSON.stringify({ spec }),
+  });
 }
 
 export async function status(id: string): Promise<ProfileStatus> {
@@ -297,9 +324,23 @@ export async function listPeers(id: string): Promise<Peer[]> {
   return body.peers ?? [];
 }
 
-export async function createPeer(id: string, name: string, endpoint?: string): Promise<NewPeer> {
-  const payload: Record<string, string> = { name };
-  if (endpoint && endpoint.trim() !== "") payload.endpoint = endpoint.trim();
+// NewPeerReq 是新增对端的请求体。
+//
+// kind=device 是默认值；kind=site 时 allowed_cidrs 才是"远端 LAN 网段"，
+// 服务端会把每个非 /32 前缀铺成主表路由（`ip route replace <cidr> dev fnv-*`）。
+// 站点网段只能从这里进库：空 = 只建隧道地址，不铺主表路由。
+export type NewPeerReq = {
+  name: string;
+  kind?: string;
+  endpoint?: string;
+  allowed_cidrs?: string[];
+};
+
+export async function createPeer(id: string, body: NewPeerReq): Promise<NewPeer> {
+  const payload: Record<string, unknown> = { name: body.name };
+  if (body.kind) payload.kind = body.kind;
+  if (body.endpoint && body.endpoint.trim() !== "") payload.endpoint = body.endpoint.trim();
+  if (body.allowed_cidrs && body.allowed_cidrs.length > 0) payload.allowed_cidrs = body.allowed_cidrs;
   return req<NewPeer>(`/api/v1/profiles/${encodeURIComponent(id)}/peers`, {
     method: "POST",
     body: JSON.stringify(payload),
@@ -310,4 +351,310 @@ export async function deletePeer(id: string, peerID: string): Promise<void> {
   await req<void>(`/api/v1/profiles/${encodeURIComponent(id)}/peers/${encodeURIComponent(peerID)}`, {
     method: "DELETE",
   });
+}
+
+// ---------------------------------------------------------------------------
+// 策略路由（P2）。契约见 .superpowers/sdd/2026-12-07-.../task-15to16-report.md
+// 的「给 T17 的接口契约」——那里的状态码与 code 是稳定契约，页面按它分支。
+//
+// 一条贯穿本段的纪律：**改库 ≠ 生效**。POST/PATCH 只改库并回一个 plan_hash
+// （pending:true），真正装载规则集是 applyRouting(plan_hash)。
+// 用户看到的哈希与执行的哈希必须是同一份（否则就是"看到 A 执行 B"）。
+// ---------------------------------------------------------------------------
+
+export type PortRange = { proto: string; from: number; to: number };
+
+export type Classifier = {
+  src_cidrs?: string[];
+  dst_cidrs?: string[];
+  ports?: PortRange[];
+  cgroups?: string[];
+  fallback?: boolean;
+};
+
+export type EgressHop = { priority: number; profile_id?: string };
+
+export type PolicyHealth = {
+  method: string;
+  targets: string[];
+  port?: number;
+  interval_ms: number;
+  timeout_ms: number;
+  fail_threshold: number;
+  recover_threshold: number;
+  hold_down_s: number;
+};
+
+export type Policy = {
+  id: string;
+  name: string;
+  enabled: boolean;
+  sort_order: number;
+  match: Classifier;
+  egress: EgressHop[];
+  health: PolicyHealth;
+  switchback: string;
+  on_all_down: string;
+};
+
+// PolicyReq 是保存请求体（Policy 的任意子集；后端补默认值）。
+export type PolicyReq = {
+  name?: string;
+  enabled?: boolean;
+  sort_order?: number;
+  match?: Classifier;
+  egress?: EgressHop[];
+  health?: PolicyHealth;
+  switchback?: string;
+  on_all_down?: string;
+};
+
+export type PreviewTunnel = {
+  profile_id: string;
+  iface: string;
+  idx: number;
+  mark: string;
+  table: number;
+  masquerade: boolean;
+};
+
+// PreviewSummary 是"这次会动什么"的摘要。
+// rules_out 与 rules_pre 必须分开看：按进程（cgroup）分流的策略只进 output 链。
+export type PreviewSummary = {
+  rules: number;
+  rules_out: number;
+  rules_pre: number;
+  sets: number;
+  tunnels: PreviewTunnel[];
+  policy_id: string;
+  in_ruleset: boolean;
+  rule_comment: string;
+  mark_out: number;
+  ip_ops: number;
+};
+
+export type PolicyPreview = Policy & {
+  plan_hash?: string;
+  pending?: boolean;
+  summary?: PreviewSummary;
+  nft?: string[];
+  nft_bytes?: number;
+  nft_total_lines?: number;
+  ops?: string[];
+  warnings?: Issue[];
+  issues?: Issue[];
+};
+
+export type PolicyList = {
+  policies: Policy[];
+  plan_hash?: string;
+  pending?: boolean;
+  // 算不出计划时列表仍然有效（issues 只是"暂时预览不了"的说明）。
+  issues?: Issue[];
+};
+
+export type RoutingRule = {
+  prio: number;
+  table: number;
+  from_all: boolean;
+  mark: string;
+  has_mark: boolean;
+  to: string;
+  has_to: boolean;
+};
+
+export type RoutingRoute = { table: number; dst: string; dev: string };
+
+export type RoutingCounter = {
+  comment: string;
+  packets: number;
+  bytes: number;
+  present: boolean;
+  handle: number;
+  chain: string;
+};
+
+// RouteCheck 是"自带标记的探测真的走了预期隧道"的内核判据。
+// observed=false 表示**没测成**（DryRun 未注入 / 命令不可用）：既不是通过也不是失败。
+export type RouteCheck = {
+  probe: string;
+  mark: string;
+  iface: string;
+  table: number;
+  observed: boolean;
+  ok: boolean;
+  vacuous: boolean;
+  checked: number;
+  total: number;
+  sampled: number;
+  raw: string;
+};
+
+export type TunnelState = {
+  profile_id: string;
+  iface: string;
+  idx: number;
+  mark: string;
+  table: number;
+  prio: number;
+  // policy.Health 没有 json tag，序列化出来是 PascalCase（State/ConsecFail/…）。
+  // 刻意按真实形状声明：把它写成 snake_case 会让 UI 永远读到 undefined。
+  health?: Record<string, unknown>;
+  active: boolean;
+};
+
+export type RoutingPolicyState = {
+  id: string;
+  name: string;
+  enabled: boolean;
+  active_hop: string;
+  hops: EgressHop[];
+  switchback: string;
+};
+
+export type RoutingState = {
+  observed: boolean;
+  rules_observed: boolean;
+  counters_observed: boolean;
+  main_routes_observed: boolean;
+  risks_observed: boolean;
+  risks: string[];
+  problems: string[];
+  generation: number;
+  reloads: number;
+  last_hash: string;
+  last_loaded_at?: string;
+  mark: number;
+  guard: { prefixes: string[]; port: number; local_cidrs: string[] };
+  // hop_kinds 必须用来区分"阻断"与"直连"：两者 active_hop 都是 ""。
+  hop_kinds: Record<string, string>;
+  tunnels: TunnelState[];
+  policies: RoutingPolicyState[];
+  rules: RoutingRule[];
+  routes: RoutingRoute[];
+  counters: RoutingCounter[];
+  iface: Record<string, { rx_bytes: number; tx_bytes: number; observed: boolean }>;
+  checks: RouteCheck[];
+};
+
+export type RoutingApplyResult = {
+  plan_hash: string;
+  generation: number;
+  loaded: boolean;
+  skipped?: boolean;
+  ops: number;
+  rolled_back?: boolean;
+  risks?: string[];
+  checks?: RouteCheck[];
+  warnings?: Issue[];
+  notes?: string[];
+};
+
+export type RouteVerify = {
+  profile_id: string;
+  ok: boolean;
+  observed: boolean;
+  iface: string;
+  mark: string;
+  probe: string;
+  actual_iface: string;
+  table: number;
+  raw: string;
+  argv: string;
+};
+
+export type EventView = {
+  id: number;
+  at: string;
+  kind: string;
+  severity: string;
+  profile_id?: string;
+  policy_id?: string;
+  message: string;
+  detail?: string;
+};
+
+export async function listPolicies(): Promise<PolicyList> {
+  const body = await req<PolicyList>("/api/v1/policies");
+  return { ...body, policies: body.policies ?? [], issues: body.issues ?? [] };
+}
+
+export async function createPolicy(body: PolicyReq): Promise<PolicyPreview> {
+  return req<PolicyPreview>("/api/v1/policies", { method: "POST", body: JSON.stringify(body) });
+}
+
+export async function updatePolicy(id: string, body: PolicyReq): Promise<PolicyPreview> {
+  return req<PolicyPreview>(`/api/v1/policies/${encodeURIComponent(id)}`, {
+    method: "PATCH",
+    body: JSON.stringify(body),
+  });
+}
+
+// deletePolicy 只删库：内核里的规则仍在，直到下一次 applyRouting。
+// 新的 plan_hash 在响应头 X-Plan-Hash；这里刻意不读头（204 无正文），
+// 调用方刷新列表即可拿到同一份哈希 —— 少一条解析路径就少一处偏差。
+export async function deletePolicy(id: string): Promise<void> {
+  await req<void>(`/api/v1/policies/${encodeURIComponent(id)}`, { method: "DELETE" });
+}
+
+// previewPolicy 预览一条策略（可带未保存的改动）。
+// 空 body = 预览库里那一条；给了字段就按部分更新合并后再编译。
+export async function previewPolicy(id: string, body?: PolicyReq): Promise<PolicyPreview> {
+  return req<PolicyPreview>(`/api/v1/policies/${encodeURIComponent(id)}/preview`, {
+    method: "POST",
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+}
+
+// previewNewPolicy 预览"这条还没保存的策略存进去之后，规则集会变成什么样"。
+// 与预览/保存走同一条校验路径（命中管理面、站点冲突都会在这里被拒），
+// 所以不会出现"预览能过、保存被拒"的不一致。
+export async function previewNewPolicy(body: PolicyReq): Promise<PolicyPreview> {
+  return req<PolicyPreview>("/api/v1/policies/preview", { method: "POST", body: JSON.stringify(body) });
+}
+
+// normalizeState 把 Go 的 nil slice（序列化成 null）归一成空数组/空对象。
+//
+// 为什么在客户端做：`risks: null` 与 `risks: []` 在语义上是同一件事（没有风险条目），
+// 但 `null.length` 会直接抛异常把整页打白 —— 而"状态页打白"恰好发生在最需要它的排障时刻。
+// 归一一次，比在每个页面写 `?? []` 可靠（漏一处就是一次白屏）。
+function normalizeState(st: RoutingState): RoutingState {
+  return {
+    ...st,
+    risks: st.risks ?? [],
+    problems: st.problems ?? [],
+    hop_kinds: st.hop_kinds ?? {},
+    tunnels: st.tunnels ?? [],
+    policies: st.policies ?? [],
+    rules: st.rules ?? [],
+    routes: st.routes ?? [],
+    counters: st.counters ?? [],
+    iface: st.iface ?? {},
+    checks: st.checks ?? [],
+    guard: st.guard ?? { prefixes: [], port: 0, local_cidrs: [] },
+  };
+}
+
+export async function routingState(): Promise<RoutingState> {
+  return normalizeState(await req<RoutingState>("/api/v1/routing/state"));
+}
+
+export async function applyRouting(planHash: string): Promise<RoutingApplyResult> {
+  return req<RoutingApplyResult>("/api/v1/routing/apply", {
+    method: "POST",
+    body: JSON.stringify({ plan_hash: planHash }),
+  });
+}
+
+export async function rollbackRouting(): Promise<RoutingApplyResult> {
+  return req<RoutingApplyResult>("/api/v1/routing/rollback", { method: "POST" });
+}
+
+export async function routeVerify(id: string): Promise<RouteVerify> {
+  return req<RouteVerify>(`/api/v1/profiles/${encodeURIComponent(id)}/route-verify`);
+}
+
+export async function listEvents(limit = 50): Promise<EventView[]> {
+  const body = await req<{ events: EventView[] }>(`/api/v1/events?limit=${limit}`);
+  return body.events ?? [];
 }

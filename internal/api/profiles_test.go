@@ -344,6 +344,71 @@ func TestApplyFailureWithBrokenRollbackReturns503(t *testing.T) {
 	}
 }
 
+// peerView 必须回显 allowed_cidrs 与 kind（T17 的「站点到站点」区块要用它们）。
+//
+// 站点网段不是密钥材料，可以回显；但少了这个字段，UI 只能把"已配置的站点"
+// 显示成"没配"—— 那会让用户去重复添加，而重复添加会撞 CIDR_OVERLAP。
+func TestPeerViewExposesKindAndAllowedCIDRs(t *testing.T) {
+	srv, _ := newTestServer(t, "pw-123456")
+	h := srv.Handler()
+	c, csrf := loginOK(t, h, "pw-123456")
+	hdr := authHdr(c.String(), csrf)
+	cr := mustCreateProfile(t, h, hdr, "s2s")
+
+	rec := doJSON(t, h, "POST", "/api/v1/profiles/"+cr.ID+"/peers", map[string]any{
+		"name": "site-bj", "kind": "site", "endpoint": "vpn.example.com:51820",
+		"allowed_cidrs": []string{"192.168.50.0/24", "192.168.60.0/24"},
+	}, hdr)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("create site peer: %d %s", rec.Code, rec.Body)
+	}
+	// device 对端：allowed_cidrs 必须是空数组（不是 null，前端直接 for-of）。
+	rec = doJSON(t, h, "POST", "/api/v1/profiles/"+cr.ID+"/peers",
+		map[string]any{"name": "手机"}, hdr)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("create device peer: %d %s", rec.Code, rec.Body)
+	}
+
+	rec = doJSON(t, h, "GET", "/api/v1/profiles/"+cr.ID+"/peers", nil, hdr)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("list peers: %d %s", rec.Code, rec.Body)
+	}
+	var body struct {
+		Peers []struct {
+			Name         string   `json:"name"`
+			Kind         string   `json:"kind"`
+			AllowedCIDRs []string `json:"allowed_cidrs"`
+		} `json:"peers"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		t.Fatalf("bad peers body: %s", rec.Body)
+	}
+	seen := 0
+	for _, p := range body.Peers {
+		switch p.Name {
+		case "site-bj":
+			seen++
+			if p.Kind != "site" {
+				t.Fatalf("site peer kind = %q", p.Kind)
+			}
+			if len(p.AllowedCIDRs) != 2 || p.AllowedCIDRs[0] != "192.168.50.0/24" || p.AllowedCIDRs[1] != "192.168.60.0/24" {
+				t.Fatalf("site peer must echo allowed_cidrs, got %v", p.AllowedCIDRs)
+			}
+		case "手机":
+			seen++
+			if p.Kind != "device" {
+				t.Fatalf("device peer kind = %q", p.Kind)
+			}
+			if p.AllowedCIDRs == nil || len(p.AllowedCIDRs) != 0 {
+				t.Fatalf("device peer allowed_cidrs must be an empty array, got %v", p.AllowedCIDRs)
+			}
+		}
+	}
+	if seen != 2 {
+		t.Fatalf("both peers must be listed, seen=%d body=%s", seen, rec.Body)
+	}
+}
+
 func TestPeerCreateReturnsConfigAndQR(t *testing.T) {
 	srv, st := newTestServer(t, "pw-123456")
 	h := srv.Handler()
