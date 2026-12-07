@@ -21,6 +21,14 @@ var (
 	// 哈希校验的意义与 profiles 的 plan→apply 完全一致：用户看到的是 A，执行的必须是 A。
 	ErrPlanStale = errors.New("routing: plan_hash does not match the current ruleset (PLAN_STALE)")
 
+	// ErrBusy 表示"另一个规则变更正在进行"（单飞信号量已被占用）。
+	//
+	// 为什么必须是一个**错误**而不是 `Skipped:true, nil`：Skipped 的语义是
+	// "内容没变，无需装载"（零抖动，内核已一致），而 busy 是"这次根本没看内容"。
+	// 把 busy 当 Skipped 返回，API 会 200 并写"已装载"审计 —— 用户以为改完了，
+	// 实际什么都没发生。这是最典型的一种谎报，必须可判别（API 映射 409 ROUTING_BUSY）。
+	ErrBusy = errors.New("routing: another ruleset change is in flight (ROUTING_BUSY)")
+
 	// ErrNoPreviousGeneration 表示"还没有上一代规则集可回滚"。
 	//
 	// 两种成因，都必须如实区分于"回滚失败"：
@@ -69,9 +77,14 @@ type generation struct {
 
 // Plan 计算当前库状态下的规则集（纯计算：不写盘、不跑命令、不改库）。
 //
+// override 非 nil 时在**内存里**把它合并进编译输入（同 ID 替换、否则追加），
+// 用来预览"还没保存的改动"或"将要新建的策略"。这一点是必需的：
+// 预览若只看库内现状，用户改完一条策略点"预览"看到的永远是**旧**规则集与旧哈希，
+// 而 `in_ruleset` 会恒为 false —— 那不是预览，是欺骗。
+//
 // 站点冲突在这里就拒绝（与 apply 同一道门禁）：预览存在的意义就是让用户在**装载前**
 // 看到"这份配置根本装不上去"。冲突条目由 api 层经 SiteConflictIssues 取出。
-func (e *Engine) Plan(ctx context.Context) (Preview, error) {
+func (e *Engine) Plan(ctx context.Context, override *policy.Policy) (Preview, error) {
 	if err := e.guardSiteConflict(ctx); err != nil {
 		return Preview{}, err
 	}
@@ -79,7 +92,7 @@ func (e *Engine) Plan(ctx context.Context) (Preview, error) {
 	if err != nil {
 		return Preview{}, err
 	}
-	pd, err := e.buildPlan(ctx, active)
+	pd, err := e.buildPlan(ctx, active, override)
 	if err != nil {
 		return Preview{}, err
 	}
@@ -99,7 +112,9 @@ func (e *Engine) Plan(ctx context.Context) (Preview, error) {
 // 会在两次计算之间留下一个缝（库被另一路请求改了 → 校验 A、装载 B）。
 func (e *Engine) ApplyPlan(ctx context.Context, planHash string) (Result, error) {
 	if !e.begin() {
-		return Result{Skipped: true}, nil
+		// Skipped 保留在结果里（"这一轮没有装"），但错误必须给出去：
+		// 否则 API 会把它当成成功并写审计（见 ErrBusy 的注释）。
+		return Result{Skipped: true}, fmt.Errorf("%w: apply %s", ErrBusy, planHash)
 	}
 	defer e.end()
 	// 显式 apply 也会真的落地：站点冲突门禁不能因为"不是故障切换"而跳过（C1）。
@@ -110,7 +125,7 @@ func (e *Engine) ApplyPlan(ctx context.Context, planHash string) (Result, error)
 	if err != nil {
 		return Result{}, err
 	}
-	pd, err := e.buildPlan(ctx, active)
+	pd, err := e.buildPlan(ctx, active, nil)
 	if err != nil {
 		return Result{}, err
 	}
@@ -130,7 +145,7 @@ func (e *Engine) ApplyPlan(ctx context.Context, planHash string) (Result, error)
 //   - 风险门禁照旧（ErrRisksPresent）：上一代规则集也要在一份可信的现状基线上装载。
 func (e *Engine) Rollback(ctx context.Context) (Result, error) {
 	if !e.begin() {
-		return Result{Skipped: true}, nil
+		return Result{Skipped: true}, fmt.Errorf("%w: rollback", ErrBusy)
 	}
 	defer e.end()
 
@@ -160,7 +175,7 @@ func (e *Engine) Rollback(ctx context.Context) (Result, error) {
 		VChecks: rcpt.Checks, Risks: rcpt.Risks, RolledBack: rcpt.RolledBack, Ops: rcpt.Ops,
 		Warnings: append([]domain.Issue(nil), prev.pd.warnings...),
 	}
-	e.noteRisks(rcpt.Risks)
+	e.noteRisks(rcpt.Risks, rcpt.Snapshot.Observed())
 	if aerr != nil {
 		if errors.Is(aerr, netctl.ErrRisksPresent) {
 			return res, fmt.Errorf("%w: %w", ErrBlockingRisks, aerr)
@@ -208,10 +223,15 @@ func SiteConflictIssues(peers []domain.Peer, localCIDRs []netip.Prefix) []domain
 }
 
 // buildPlan 是 reconcile / Plan / ApplyPlan 的**唯一**编译入口。
-func (e *Engine) buildPlan(ctx context.Context, active map[string]policy.ActiveHop) (planData, error) {
+//
+// override 只被 Plan（预览）使用：它在内存里替换/追加一条策略，**不落库**。
+func (e *Engine) buildPlan(ctx context.Context, active map[string]policy.ActiveHop, override *policy.Policy) (planData, error) {
 	policies, tunnels, err := e.inputs(ctx)
 	if err != nil {
 		return planData{}, err
+	}
+	if override != nil {
+		policies = withOverride(policies, override)
 	}
 
 	// 编译输入里的 Egress 要按决策结果裁剪：编译层只能看到"接口在不在"（Tunnel.Up），
@@ -293,7 +313,7 @@ func (e *Engine) loadPlan(ctx context.Context, pd planData, active map[string]po
 	rcpt, aerr := e.d.Loader.Apply(ctx, plan)
 	res := Result{Warnings: pd.warnings, VChecks: rcpt.Checks, Risks: rcpt.Risks,
 		RolledBack: rcpt.RolledBack, Ops: rcpt.Ops}
-	e.noteRisks(rcpt.Risks)
+	e.noteRisks(rcpt.Risks, rcpt.Snapshot.Observed())
 	if aerr != nil {
 		if errors.Is(aerr, netctl.ErrRisksPresent) {
 			// 双哨兵：调用方既能按引擎契约（ErrBlockingRisks）判定，也能按 netctl 契约
@@ -322,14 +342,41 @@ func (e *Engine) loadPlan(ctx context.Context, pd planData, active map[string]po
 	return res, nil
 }
 
+// withOverride 在内存里合并一条策略：同 ID 替换，否则追加。
+//
+// 不校验、不排序：Compile 自己会按 (sort_order, id) 排序并只编启用的策略；
+// 校验是 API 保存/预览前的事（那里有 issue 列表可回给用户）。
+func withOverride(policies []*policy.Policy, one *policy.Policy) []*policy.Policy {
+	out := make([]*policy.Policy, 0, len(policies)+1)
+	replaced := false
+	for _, p := range policies {
+		if p != nil && p.ID == one.ID {
+			out = append(out, one)
+			replaced = true
+			continue
+		}
+		out = append(out, p)
+	}
+	if !replaced {
+		out = append(out, one)
+	}
+	return out
+}
+
 // noteRisks 记住最近一次装载前快照的已知缺口（State.Risks 的来源）。
 //
-// 成功与失败都记：Risks 描述的是"这台机器现状读不全"，它不因装载失败而消失。
-func (e *Engine) noteRisks(risks []string) {
+// **只有真的读到现状**才算"risks 判定完成"：快照未观测时我们对 risks 一无所知，
+// 此时把 risksObserved 置 true 会让 State 报 `risks_observed:true, risks:[]` ——
+// 那正好违反了"未观测 ≠ 没有风险"（F7）。所以这里按快照的观测状态分支。
+func (e *Engine) noteRisks(risks []string, observed bool) {
 	e.mu.Lock()
+	defer e.mu.Unlock()
+	if !observed {
+		e.lastRisks, e.risksObserved = nil, false
+		return
+	}
 	e.lastRisks = append([]string(nil), risks...)
 	e.risksObserved = true
-	e.mu.Unlock()
 }
 
 // copyActive 是活动出口表的防御性拷贝（回滚历史不能与库的读结果共享底层 map）。

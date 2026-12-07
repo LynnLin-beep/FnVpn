@@ -37,7 +37,9 @@ import (
 // 而这些恰是 Web 端最容易踩的地方。装配层（T16）在 app.Build 里注入真实引擎。
 type RoutingControl interface {
 	State(ctx context.Context) (routing.State, error)
-	Plan(ctx context.Context) (routing.Preview, error)
+	// Plan 的 override 非 nil 时表示"在内存里合并这条策略再编译"（预览未保存的改动）。
+	// 传 nil = 按库内现状编译。
+	Plan(ctx context.Context, override *policy.Policy) (routing.Preview, error)
 	ApplyPlan(ctx context.Context, planHash string) (routing.Result, error)
 	Rollback(ctx context.Context) (routing.Result, error)
 }
@@ -234,6 +236,10 @@ func (s *Server) writeRoutingErr(w http.ResponseWriter, r *http.Request, err err
 			Message: msg, Detail: text, Actor: s.clientIP(r)})
 	}
 	switch {
+	case errors.Is(err, routing.ErrBusy):
+		// 没开始 ≠ 成功：不写 applied/rolled_back 审计（那会让用户以为改完了）。
+		WriteErrDetail(w, http.StatusConflict, "ROUTING_BUSY",
+			"另一个规则集变更正在进行，本次未执行", "稍后重试（单飞：同一时刻只允许一次装载）", text)
 	case errors.Is(err, routing.ErrPlanStale), errors.Is(err, control.ErrPlanStale):
 		event("routing.apply_rejected", "warn", "规则集已变化，apply 被拒绝（plan_hash 过期）")
 		WriteErrDetail(w, http.StatusConflict, "PLAN_STALE", "规则集已变化，计划已过期",

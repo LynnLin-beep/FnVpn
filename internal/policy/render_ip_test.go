@@ -145,7 +145,7 @@ func TestDiffRuleOpsGoldenAndSafety(t *testing.T) {
 			if !o.ExpectAbsent {
 				t.Fatalf("删除类操作必须标 ExpectAbsent: %v", o.Argv)
 			}
-			if !isOurPrio(parsePrioFromDel(o.Argv)) {
+			if !IsOurPrio(parsePrioFromDel(o.Argv)) {
 				t.Fatalf("删除的优先级不在我方区间: %v", o.Argv)
 			}
 			// I4：删除只用 priority 寻址，不再用 fwmark 选择器。

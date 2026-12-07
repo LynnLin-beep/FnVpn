@@ -705,7 +705,7 @@ func (e *Engine) LoopStarted() bool { return e.loop.Load() }
 // budgetStart 是切换预算的起点（裁定 I2：首次失败判定）；零值表示"无预算"
 // （API 的显式 apply 路径 —— 那不是故障切换，不受 S2 的 5s SLO 约束）。
 func (e *Engine) reconcile(ctx context.Context, active map[string]policy.ActiveHop, budgetStart time.Time, reason string) (Result, error) {
-	pd, err := e.buildPlan(ctx, active)
+	pd, err := e.buildPlan(ctx, active, nil)
 	if err != nil {
 		return Result{}, err
 	}

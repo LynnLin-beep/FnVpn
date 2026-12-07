@@ -288,3 +288,84 @@ func bodyHasIssueCode(t *testing.T, rec *httptest.ResponseRecorder, code string)
 	}
 	return false
 }
+
+// F5：`POST /policies/{id}/preview` 必须把**请求体里的未保存改动**合并进编译输入。
+//
+// 旧实现只看库内现状：用户把策略改完点预览，看到的永远是旧规则集/旧哈希、
+// `in_ruleset` 恒 false。预览因此不是"你将要应用什么"，而是一句谎话。
+func TestPreviewMergesUnsavedPolicy(t *testing.T) {
+	f := newRoutingFixture(t, &fakeRouting{plan: routing.Preview{PlanHash: "h-old"}})
+	cr := mustCreateProfile(t, f.h, f.hdr, "prev-f5")
+	rec := doJSON(t, f.h, "POST", "/api/v1/policies", map[string]any{
+		"name": "bypass", "match": map[string]any{"fallback": true},
+		"egress": []map[string]any{{"priority": 1, "profile_id": cr.ID}},
+	}, f.hdr)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("create policy: %d %s", rec.Code, rec.Body)
+	}
+	var created struct {
+		ID string `json:"id"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &created)
+
+	// 库里把它改成停用（这一代编译时会被跳过）。
+	rec = doJSON(t, f.h, "PATCH", "/api/v1/policies/"+created.ID, map[string]any{"enabled": false}, f.hdr)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("patch: %d %s", rec.Code, rec.Body)
+	}
+
+	// 预览时合成"启用"（未保存）：假引擎按 override 回一份含该策略的规则集。
+	f.fr.mu.Lock()
+	f.fr.plan = routing.Preview{
+		PlanHash: "h-with-override",
+		Ruleset: policy.Ruleset{
+			MarkOut: []policy.MarkRule{{Comment: "guard:management"}, {PolicyID: created.ID, Comment: created.ID + ":hop1", Mark: 0x5601}},
+			MarkPre: []policy.MarkRule{{Comment: "guard:management"}, {PolicyID: created.ID, Comment: created.ID + ":hop1:fwd", Mark: 0x5601}},
+			Tunnels: []policy.Tunnel{{ProfileID: cr.ID, Iface: cr.Iface, Idx: cr.TableID, Mark: 0x5601, Table: 1000 + cr.TableID}},
+		},
+	}
+	f.fr.mu.Unlock()
+
+	rec = doJSON(t, f.h, "POST", "/api/v1/policies/"+created.ID+"/preview",
+		map[string]any{"enabled": true}, map[string]string{"Cookie": f.cook.String()})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("preview: %d %s", rec.Code, rec.Body)
+	}
+	var body struct {
+		PlanHash string         `json:"plan_hash"`
+		Summary  map[string]any `json:"summary"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		t.Fatalf("bad preview body: %s", rec.Body)
+	}
+	if body.PlanHash != "h-with-override" {
+		t.Fatalf("preview must return the hash computed **with** the override: %s", rec.Body)
+	}
+	if in, _ := body.Summary["in_ruleset"].(bool); !in {
+		t.Fatalf("preview must merge the unsaved policy (in_ruleset=true): %s", rec.Body)
+	}
+	if n, _ := body.Summary["rules_out"].(float64); n < 2 {
+		t.Fatalf("merged policy must add a rule: %s", rec.Body)
+	}
+	if got := f.fr.lastOverride(); got == nil || !got.Enabled || got.ID != created.ID {
+		t.Fatalf("engine must receive the merged (enabled) policy, got %+v", got)
+	}
+	// 不落库：库里的那条仍然是停用的。
+	stored, err := f.st.GetPolicy(context.Background(), created.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stored.Enabled {
+		t.Fatal("preview must not persist the override")
+	}
+
+	// 空体预览 = 预览库里这一条（停用），不能 400。
+	rec = doJSON(t, f.h, "POST", "/api/v1/policies/"+created.ID+"/preview", nil,
+		map[string]string{"Cookie": f.cook.String()})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("preview without body must work: %d %s", rec.Code, rec.Body)
+	}
+	if got := f.fr.lastOverride(); got == nil || got.Enabled {
+		t.Fatalf("empty-body preview must use the stored (disabled) policy, got %+v", got)
+	}
+}

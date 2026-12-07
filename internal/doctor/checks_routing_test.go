@@ -14,6 +14,7 @@ import (
 	"testing"
 
 	"github.com/fnosvpn/fnosvpn/internal/exec"
+	"github.com/fnosvpn/fnosvpn/internal/policy"
 )
 
 // 路由类检查在 DryRun 下必须是 skip（"未探测"），不能报 ok。
@@ -112,8 +113,9 @@ func TestRoutingLanCIDRsWarnsWhenUnset(t *testing.T) {
 	}
 }
 
-// inOurRuleWindow 的判据必须落在两个窗口内（隧道 10001+ / 守卫 9900+），且不误伤系统表。
-func TestInOurRuleWindow(t *testing.T) {
+// 我方窗口的判据现在只有一个实现（policy.IsOurPrio）：隧道 10001+ / 守卫 9900+，
+// 且不误伤系统表。这里守住"窗口边界"，Doctor 不再自带第二份。
+func TestOurPrioWindow(t *testing.T) {
 	cases := []struct {
 		prio int
 		want bool
@@ -123,7 +125,7 @@ func TestInOurRuleWindow(t *testing.T) {
 		{32766, false}, {0, false},
 	}
 	for _, tc := range cases {
-		if got := inOurRuleWindow(tc.prio); got != tc.want {
+		if got := policy.IsOurPrio(tc.prio); got != tc.want {
 			t.Fatalf("prio %d: want %v, got %v", tc.prio, tc.want, got)
 		}
 	}
@@ -146,4 +148,66 @@ func (m *modeExec) RemovePath(context.Context, string, bool) (exec.Change, error
 // Run 返回空输出 + 退出码 0（"命令跑了但什么也没说"）。
 func (m *modeExec) Run(context.Context, exec.Command) (exec.Result, error) {
 	return exec.Result{}, nil
+}
+
+// F6：我方**守卫**规则（9900+ 的 `to … lookup main`）也是我方规则，不能被判成外部占用。
+//
+// 误判的后果不是"多一条黄灯"，而是 Doctor 每次 apply 之后永久黄灯 —— 用户很快学会
+// 忽略整个页面，于是真正的告警也被忽略。
+func TestRoutingRulesAcceptsOwnGuardRule(t *testing.T) {
+	live := &scriptExec{mode: exec.ModeLive, out: map[string]exec.Result{
+		"ip -4 rule show": {Stdout: "9900:\tfrom all to 127.0.0.1 lookup main\n" +
+			"10001:\tfrom all fwmark 0x5601/0xffff lookup 1001\n"},
+	}}
+	// argv 是全路径，脚本键按真实 argv 拼。
+	live.out["/usr/sbin/ip -4 rule show"] = live.out["ip -4 rule show"]
+	got := checkRoutingRules(context.Background(), live, Env{})
+	if got.Status != StatusOK {
+		t.Fatalf("own guard/tunnel rules must be ok, got %+v", got)
+	}
+	if strings.Contains(got.Detail, "可疑") {
+		t.Fatalf("own rules must not be reported as suspicious: %q", got.Detail)
+	}
+	if !strings.Contains(got.Detail, "2") {
+		t.Fatalf("detail must count both of our rules: %q", got.Detail)
+	}
+}
+
+// 窗口内但形态不属于我方（无 fwmark 的 from/lookup 手工规则）→ warn 并点名优先级。
+func TestRoutingRulesFlagsForeignRuleInOurWindow(t *testing.T) {
+	live := &scriptExec{mode: exec.ModeLive, out: map[string]exec.Result{
+		"/usr/sbin/ip -4 rule show": {Stdout: "9901:\tfrom all lookup 100\n" +
+			"32766:\tfrom all lookup main\n"},
+	}}
+	got := checkRoutingRules(context.Background(), live, Env{})
+	if got.Status != StatusWarn {
+		t.Fatalf("foreign rule in our window must warn, got %+v", got)
+	}
+	if !strings.Contains(got.Detail, "9901") {
+		t.Fatalf("detail must name the offending priority: %q", got.Detail)
+	}
+	// 32766 不在我方窗口，不能被算成可疑项。
+	if strings.Contains(got.Detail, "32766") {
+		t.Fatalf("system rule must be ignored: %q", got.Detail)
+	}
+}
+
+// scriptExec 是"live 但只回放预设输出"的执行器（不执行任何命令、不写任何文件）。
+type scriptExec struct {
+	mode exec.Mode
+	out  map[string]exec.Result
+}
+
+func (m *scriptExec) Mode() exec.Mode { return m.mode }
+
+func (m *scriptExec) WriteFile(context.Context, string, []byte, fs.FileMode) (exec.Change, error) {
+	return exec.Change{}, exec.ErrUnsafePath
+}
+
+func (m *scriptExec) RemovePath(context.Context, string, bool) (exec.Change, error) {
+	return exec.Change{}, exec.ErrUnsafePath
+}
+
+func (m *scriptExec) Run(_ context.Context, cmd exec.Command) (exec.Result, error) {
+	return m.out[strings.Join(cmd.Argv, " ")], nil
 }

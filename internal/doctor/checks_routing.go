@@ -17,7 +17,6 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/fnosvpn/fnosvpn/internal/domain"
 	"github.com/fnosvpn/fnosvpn/internal/exec"
 	"github.com/fnosvpn/fnosvpn/internal/netctl"
 	"github.com/fnosvpn/fnosvpn/internal/policy"
@@ -98,16 +97,17 @@ func checkRoutingRules(ctx context.Context, ex exec.Executor, _ Env) Check {
 	ours := 0
 	var suspects []string
 	for _, r := range rules {
-		if !inOurRuleWindow(r.Prio) {
+		if !policy.IsOurPrio(r.Prio) {
 			continue
 		}
-		ours++
-		switch {
-		case !r.HasMark:
-			suspects = append(suspects, strconv.Itoa(r.Prio)+"（无 fwmark，疑似被外部占用）")
-		case !policy.MarkMatches(r.Mark):
-			suspects = append(suspects, strconv.Itoa(r.Prio)+"（fwmark 不在我方空间）")
+		// F6：判"是不是我方形态"必须用 policy.IsOurRule（与差量删除/回滚重放同一判据）。
+		// 旧实现只认 fwmark，于是运行期的**守卫规则**（`to <mgmt> lookup main` 落在 9900+）
+		// 被当成"外部占用" —— 每次 apply 之后 Doctor 永久黄灯，用户会学会忽略整个页面。
+		if policy.IsOurRule(r) {
+			ours++
+			continue
 		}
+		suspects = append(suspects, describeForeignRule(r))
 	}
 	if len(suspects) > 0 {
 		c.Status = StatusWarn
@@ -229,15 +229,16 @@ func checkRoutingLanCIDRs(ctx context.Context, ex exec.Executor, env Env) Check 
 
 // ---------- 小工具 ----------
 
-// inOurRuleWindow 报告优先级是否落在本项目的两个窗口里。
+// describeForeignRule 说明"落在我方窗口里、但不是我方形态"的那条规则长什么样。
 //
-// 两个窗口都来自 domain/policy 的常量（这里不写字面量）：隧道规则 10001..10254、
-// 守卫规则 9900..9915（GuardPrioBase + maxGuardPrefixes-1；超出的部分编译期会拒绝）。
-func inOurRuleWindow(prio int) bool {
-	if prio >= domain.RulePriorityBase+domain.MinIdx && prio <= domain.RulePriorityBase+domain.MaxIdx {
-		return true
+// 两种实际形态：
+//   - 有 fwmark 但不在 0x5600/0xff00 → 别的程序也在用 fwmark 规则，掩码/数值撞上了；
+//   - 没有 fwmark（而是 from/to 条件）→ 手工规则或别的工具占了我们的优先级。
+func describeForeignRule(r policy.ExistingRule) string {
+	if r.HasMark {
+		return strconv.Itoa(r.Prio) + "（fwmark " + policy.MarkString(r.Mark) + " 不在我方空间）"
 	}
-	return prio >= policy.GuardPrioBase && prio < policy.GuardPrioBase+16
+	return strconv.Itoa(r.Prio) + "（无 fwmark，位于我方优先级窗口）"
 }
 
 // absentStderrText 报告 stderr 是否在说"这张表不存在"（与 netctl 的判据同义）。

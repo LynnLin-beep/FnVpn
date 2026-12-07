@@ -23,7 +23,7 @@ import (
 // 否则"预览 → apply"必然报 PLAN_STALE。
 func TestPlanHashStableAfterLoad(t *testing.T) {
 	f := newFixture(t, twoHopPolicy())
-	pv, err := f.eng.Plan(context.Background())
+	pv, err := f.eng.Plan(context.Background(), nil)
 	if err != nil {
 		t.Fatalf("Plan: %v", err)
 	}
@@ -42,7 +42,7 @@ func TestPlanHashStableAfterLoad(t *testing.T) {
 		t.Fatalf("apply must load generation 1: %+v", res)
 	}
 	// 已装载状态下再算一次：哈希必须仍然等于刚才那一份（代数不进哈希）。
-	pv2, err := f.eng.Plan(context.Background())
+	pv2, err := f.eng.Plan(context.Background(), nil)
 	if err != nil {
 		t.Fatalf("Plan after load: %v", err)
 	}
@@ -213,4 +213,107 @@ func waitFor(t *testing.T, cond func() bool) {
 		time.Sleep(5 * time.Millisecond)
 	}
 	t.Fatal("condition not met within 2s")
+}
+
+// F3：并发忙必须可判别（不能当成"内容没变，已装载"）。
+//
+// Skipped 的语义是"看过了，内容没变"，而 busy 是"根本没看"。把两者混在一起，
+// API 会 200 并写"已装载"审计 —— 用户以为改完了，实际什么都没发生。
+func TestApplyPlanBusyIsAnError(t *testing.T) {
+	f := newFixture(t, twoHopPolicy())
+	pv, err := f.eng.Plan(context.Background(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 占住单飞信号量，模拟"另一个规则变更正在进行"。
+	if !f.eng.begin() {
+		t.Fatal("test setup: engine must be idle")
+	}
+	defer f.eng.end()
+	if _, err := f.eng.ApplyPlan(context.Background(), pv.PlanHash); !errors.Is(err, ErrBusy) {
+		t.Fatalf("busy apply must return ErrBusy, got %v", err)
+	}
+	if _, err := f.eng.Rollback(context.Background()); !errors.Is(err, ErrBusy) {
+		t.Fatalf("busy rollback must return ErrBusy, got %v", err)
+	}
+	if n := f.countRun("/usr/sbin/nft", "-f"); n != 0 {
+		t.Fatalf("busy must not touch the kernel, ran nft -f %d times", n)
+	}
+}
+
+// F7：risks_observed 只在"真读到现状且 risks 判定完成"时为 true。
+//
+// 未观测时把 risksObserved 置 true，State 就会报 `risks_observed:true, risks:[]` ——
+// 那正好违反"未观测 ≠ 没有风险"：一次读失败会被读成"检查过了，很干净"。
+func TestRisksObservedRequiresRealObservation(t *testing.T) {
+	f := newBareFixture(t, twoHopPolicy()) // 不注入任何伪输出 = 快照未观测
+	pv, err := f.eng.Plan(context.Background(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = f.eng.ApplyPlan(context.Background(), pv.PlanHash)
+	if !errors.Is(err, netctl.ErrStateUnobserved) {
+		t.Fatalf("want ErrStateUnobserved, got %v", err)
+	}
+	st, err := f.eng.State(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.RisksObserved {
+		t.Fatal("risks_observed must stay false when the snapshot was unobserved (F7)")
+	}
+	if len(st.Risks) != 0 {
+		t.Fatalf("unobserved must not publish risks: %v", st.Risks)
+	}
+	var noted bool
+	for _, p := range st.Problems {
+		if strings.HasPrefix(p, "risks:") {
+			noted = true
+		}
+	}
+	if !noted {
+		t.Fatalf("unobserved risks must be explained in problems: %v", st.Problems)
+	}
+}
+
+// F5：预览必须能在**内存里**合并一条策略（未保存的改动），并把它算进规则集/哈希。
+//
+// 旧实现只看库内现状：用户改完点预览，看到的永远是旧规则集与旧哈希，
+// `in_ruleset` 恒 false —— 那不是预览，是欺骗。
+func TestPlanOverrideIncludesUnsavedPolicy(t *testing.T) {
+	f := newFixture(t, twoHopPolicy())
+	// 库里这条策略是停用的（编译时会被跳过）。
+	f.store.mu.Lock()
+	f.store.policies[0].Enabled = false
+	f.store.mu.Unlock()
+	base, err := f.eng.Plan(context.Background(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(base.Ruleset.MarkOut) != 1 { // 只剩守卫那一条
+		t.Fatalf("disabled policy must not be compiled: %+v", base.Ruleset.MarkOut)
+	}
+	// 预览里把它启用（未保存）。
+	p := *f.store.policies[0]
+	p.Enabled = true
+	got, err := f.eng.Plan(context.Background(), &p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got.Ruleset.MarkOut) <= len(base.Ruleset.MarkOut) {
+		t.Fatalf("override must add rules: base %d, with override %d",
+			len(base.Ruleset.MarkOut), len(got.Ruleset.MarkOut))
+	}
+	if got.PlanHash == base.PlanHash {
+		t.Fatal("override must change the plan hash")
+	}
+	var found bool
+	for _, r := range got.Ruleset.MarkOut {
+		if r.PolicyID == p.ID {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("override policy must appear in the compiled ruleset")
+	}
 }

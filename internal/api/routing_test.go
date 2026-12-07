@@ -12,6 +12,7 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -26,6 +27,7 @@ import (
 	"github.com/fnosvpn/fnosvpn/internal/auth"
 	"github.com/fnosvpn/fnosvpn/internal/control"
 	"github.com/fnosvpn/fnosvpn/internal/domain"
+	"github.com/fnosvpn/fnosvpn/internal/driver"
 	"github.com/fnosvpn/fnosvpn/internal/exec"
 	"github.com/fnosvpn/fnosvpn/internal/netctl"
 	"github.com/fnosvpn/fnosvpn/internal/policy"
@@ -36,10 +38,11 @@ import (
 
 // fakeRouting 是 RoutingControl 的测试实现：只回放预设结果/错误。
 type fakeRouting struct {
-	mu      sync.Mutex
-	state   routing.State
-	plan    routing.Preview
-	planErr error
+	mu        sync.Mutex
+	state     routing.State
+	plan      routing.Preview
+	planErr   error
+	overrides []*policy.Policy
 
 	applyRes routing.Result
 	applyErr error
@@ -55,10 +58,21 @@ func (f *fakeRouting) State(context.Context) (routing.State, error) {
 	return f.state, nil
 }
 
-func (f *fakeRouting) Plan(context.Context) (routing.Preview, error) {
+func (f *fakeRouting) Plan(_ context.Context, override *policy.Policy) (routing.Preview, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.overrides = append(f.overrides, override)
 	return f.plan, f.planErr
+}
+
+// lastOverride 返回最近一次预览时传进来的策略（断言"预览用的是 body 里的改动"）。
+func (f *fakeRouting) lastOverride() *policy.Policy {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(f.overrides) == 0 {
+		return nil
+	}
+	return f.overrides[len(f.overrides)-1]
 }
 
 func (f *fakeRouting) ApplyPlan(_ context.Context, planHash string) (routing.Result, error) {
@@ -496,6 +510,18 @@ func (f *routingFixture) plan(t *testing.T, profileID string) (string, []string)
 	return view.Hash, cmds
 }
 
+// applyPlan 取计划并立即应用（返回哈希与逐条 argv 文本）。
+func (f *routingFixture) applyPlan(t *testing.T, profileID string) (string, []string) {
+	t.Helper()
+	hash, cmds := f.plan(t, profileID)
+	rec := doJSON(t, f.h, "POST", "/api/v1/profiles/"+profileID+"/apply",
+		map[string]string{"plan_hash": hash}, f.hdr)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("apply %s: %d %s", profileID, rec.Code, rec.Body)
+	}
+	return hash, cmds
+}
+
 // ranArgv 报告 DryRun 是否记录过这条命令。
 func (f *routingFixture) ranArgv(want string) bool {
 	for _, r := range f.dry.Records() {
@@ -528,4 +554,186 @@ func (f *routingFixture) prevSiteCIDRs(t *testing.T, profileID string) []netip.P
 		t.Fatalf("spec must be a server spec")
 	}
 	return srv.PrevSiteCIDRs
+}
+
+// F3：并发忙 → 409 ROUTING_BUSY，且**不写**成功审计。
+//
+// 旧实现把它当 `Skipped:true, nil`：API 回 200 并落 `routing.applied` 审计，
+// 用户看到"已装载"，实际这一次什么都没做。
+func TestRoutingApplyBusyIsNotSuccess(t *testing.T) {
+	f := newRoutingFixture(t, &fakeRouting{applyErr: fmt.Errorf("%w: apply h1", routing.ErrBusy)})
+	rec := f.apply(t, "h1")
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("want 409, got %d: %s", rec.Code, rec.Body)
+	}
+	if code := errCode(t, rec); code != "ROUTING_BUSY" {
+		t.Fatalf("want ROUTING_BUSY, got %q (%s)", code, rec.Body)
+	}
+	if evs := f.eventsOfKind(t, "routing.applied"); len(evs) != 0 {
+		t.Fatalf("busy must not write an applied audit event: %v", evs)
+	}
+
+	f2 := newRoutingFixture(t, &fakeRouting{rollbackErr: fmt.Errorf("%w: rollback", routing.ErrBusy)})
+	rec = doJSON(t, f2.h, "POST", "/api/v1/routing/rollback", nil, f2.hdr)
+	if rec.Code != http.StatusConflict || errCode(t, rec) != "ROUTING_BUSY" {
+		t.Fatalf("busy rollback: want 409 ROUTING_BUSY, got %d %s", rec.Code, rec.Body)
+	}
+	if evs := f2.eventsOfKind(t, "routing.rolled_back"); len(evs) != 0 {
+		t.Fatalf("busy rollback must not write an audit event: %v", evs)
+	}
+}
+
+// eventsOfKind 取事件表里某类事件的条数（用于"不该写成功审计"的断言）。
+func (f *routingFixture) eventsOfKind(t *testing.T, kind string) []string {
+	t.Helper()
+	evs, err := f.st.ListEvents(context.Background(), 0, 200)
+	if err != nil {
+		t.Fatalf("list events: %v", err)
+	}
+	var out []string
+	for _, e := range evs {
+		if e.Kind == kind {
+			out = append(out, e.Kind+": "+e.Message)
+		}
+	}
+	return out
+}
+
+// F1：回滚必须把"被恢复那一代的站点网段集合"回写为 PrevSiteCIDRs。
+//
+// 不回写时 prev 比实际状态"新"一代：恢复回来的旧网段永远撤不掉（应撤未撤 = 黑洞），
+// 而这正是约束 3 要防的东西。
+func TestRollbackRewritesPrevSiteCIDRs(t *testing.T) {
+	f := newRoutingFixture(t, nil)
+	cr := mustCreateProfile(t, f.h, f.hdr, "s2s-rb")
+	for _, one := range []struct{ name, cidr string }{
+		{"site-a", "192.168.50.0/24"},
+		{"site-b", "192.168.60.0/24"},
+	} {
+		rec := doJSON(t, f.h, "POST", "/api/v1/profiles/"+cr.ID+"/peers", map[string]any{
+			"name": one.name, "kind": "site", "endpoint": "vpn.example.com:51820",
+			"allowed_cidrs": []string{one.cidr},
+		}, f.hdr)
+		if rec.Code != http.StatusCreated {
+			t.Fatalf("create peer: %d %s", rec.Code, rec.Body)
+		}
+	}
+	// 第 1 代：两个网段。
+	f.applyPlan(t, cr.ID)
+	if prev := f.prevSiteCIDRs(t, cr.ID); len(prev) != 2 {
+		t.Fatalf("generation 1 must record both CIDRs, got %v", prev)
+	}
+	// 删掉一个对端 → 第 2 代：一个网段。
+	peers, err := f.st.ListPeers(context.Background(), cr.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range peers {
+		if p.Name == "site-b" {
+			if rec := doJSON(t, f.h, "DELETE", "/api/v1/profiles/"+cr.ID+"/peers/"+p.ID, nil, f.hdr); rec.Code != http.StatusNoContent {
+				t.Fatalf("delete peer: %d %s", rec.Code, rec.Body)
+			}
+		}
+	}
+	f.applyPlan(t, cr.ID)
+	if prev := f.prevSiteCIDRs(t, cr.ID); len(prev) != 1 || prev[0].String() != "192.168.50.0/24" {
+		t.Fatalf("generation 2 must record one CIDR, got %v", prev)
+	}
+
+	// 回滚：恢复到第 1 代（两个网段重新铺上），历史必须跟着回写。
+	rec := doJSON(t, f.h, "POST", "/api/v1/profiles/"+cr.ID+"/rollback", nil, f.hdr)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("rollback: %d %s", rec.Code, rec.Body)
+	}
+	var rb struct {
+		HistoryPersisted bool   `json:"history_persisted"`
+		HistoryError     string `json:"history_error"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &rb)
+	if !rb.HistoryPersisted || rb.HistoryError != "" {
+		t.Fatalf("rollback must report history persisted: %s", rec.Body)
+	}
+	restored := f.prevSiteCIDRs(t, cr.ID)
+	if len(restored) != 2 {
+		t.Fatalf("rollback must rewrite history to the restored generation's set, got %v", restored)
+	}
+
+	// 再 plan：撤销集合必须与"恢复后实际网段"一致（prev − cur = {60}），
+	// 既不出现"应撤未撤"（旧网段永远留着），也不出现"撤了仍在用"。
+	_, cmds := f.plan(t, cr.ID)
+	del60 := strings.Join([]string{"/usr/sbin/ip", "-4", "route", "del", "192.168.60.0/24",
+		"dev", cr.Iface, "table", "main"}, " ")
+	del50 := strings.Join([]string{"/usr/sbin/ip", "-4", "route", "del", "192.168.50.0/24",
+		"dev", cr.Iface, "table", "main"}, " ")
+	if !containsString(cmds, del60) {
+		t.Fatalf("restored stale CIDR must be revoked, commands: %v", cmds)
+	}
+	if containsString(cmds, del50) {
+		t.Fatalf("in-use CIDR must not be revoked, commands: %v", cmds)
+	}
+}
+
+// F2：历史必须来自"本次实际装载的 plan"，而不是二次读库。
+//
+// 这里直接钉住"从 plan argv 反解站点网段"这个机制：替换命令进、删除命令与
+// 隧道默认路由不进。回写路径（apply/enable/rollback）都只用它。
+func TestSiteCIDRsFromPlan(t *testing.T) {
+	mk := func(argv ...string) exec.Command { return exec.Command{Argv: argv} }
+	plan := control.Plan{Artifacts: driver.Artifacts{Commands: []exec.Command{
+		mk("/usr/bin/wg-quick", "up", "/etc/fnosvpn/profiles/prof_a/wg0.conf"),
+		mk("/usr/sbin/ip", "-4", "route", "replace", "192.168.50.0/24", "dev", "fnv-wg1", "table", "main"),
+		mk("/usr/sbin/ip", "-4", "route", "replace", "192.168.60.0/24", "dev", "fnv-wg1", "table", "main"),
+		// 撤销命令不进"本代集合"（历史记的是本代还在用的）。
+		mk("/usr/sbin/ip", "-4", "route", "del", "192.168.70.0/24", "dev", "fnv-wg1", "table", "main"),
+		// 别的表 / 别的命令形状都不算站点路由。
+		mk("/usr/sbin/ip", "-4", "route", "replace", "10.9.0.0/16", "dev", "fnv-wg1", "table", "1001"),
+	}}}
+	got := siteCIDRsFromPlan(plan.Artifacts.Commands)
+	if len(got) != 2 || got[0].String() != "192.168.50.0/24" || got[1].String() != "192.168.60.0/24" {
+		t.Fatalf("site CIDRs must come from the plan's replace commands, got %v", got)
+	}
+	if empty := siteCIDRsFromPlan(nil); len(empty) != 0 {
+		t.Fatalf("no site routes must yield an empty set, got %v", empty)
+	}
+}
+
+// F4：回写失败必须可判别（HTTP 仍 200，因为业务已经生效），并留下可查的事件。
+func TestHistoryPersistFailureIsVisible(t *testing.T) {
+	f := newRoutingFixture(t, nil)
+	cr := mustCreateProfile(t, f.h, f.hdr, "s2s-f4")
+	rec := doJSON(t, f.h, "POST", "/api/v1/profiles/"+cr.ID+"/peers", map[string]any{
+		"name": "site-a", "kind": "site", "endpoint": "vpn.example.com:51820",
+		"allowed_cidrs": []string{"192.168.50.0/24"},
+	}, f.hdr)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("create peer: %d %s", rec.Code, rec.Body)
+	}
+
+	// 注入一次回写失败（只替换落盘那一步，其余照常）。
+	orig := historyWrite
+	historyWrite = func(context.Context, *store.Store, string, []byte, int64, int) error {
+		return errors.New("injected: database is locked")
+	}
+	defer func() { historyWrite = orig }()
+
+	hash, _ := f.plan(t, cr.ID)
+	rec = doJSON(t, f.h, "POST", "/api/v1/profiles/"+cr.ID+"/apply",
+		map[string]string{"plan_hash": hash}, f.hdr)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("业务已生效 → 仍应 200，got %d: %s", rec.Code, rec.Body)
+	}
+	var body struct {
+		HistoryPersisted bool   `json:"history_persisted"`
+		HistoryError     string `json:"history_error"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &body)
+	if body.HistoryPersisted {
+		t.Fatalf("failed write-back must report history_persisted=false: %s", rec.Body)
+	}
+	if !strings.Contains(body.HistoryError, "database is locked") {
+		t.Fatalf("history_error must carry the cause: %q", body.HistoryError)
+	}
+	if evs := f.eventsOfKind(t, "router.history_persist_failed"); len(evs) == 0 {
+		t.Fatal("write-back failure must leave a router.history_persist_failed event")
+	}
 }

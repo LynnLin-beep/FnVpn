@@ -263,19 +263,6 @@ func SiteRoutes(peers []domain.Peer, iface string, prev []netip.Prefix) ([]exec.
 	return out, iss
 }
 
-// SiteCIDRs 返回**本代会铺到 main 表**的站点网段集合（排序去重后）。
-//
-// 装配层（T16）在 apply 成功后用它回写 profile 的 spec.PrevSiteCIDRs ——
-// 撤销算法要的是"上一代真的铺过什么"，所以历史必须来自一次**成功落地**的记录，
-// 而不是"计划里算过一遍"。过滤规则与 SiteRoutes 内部**同一实现**（siteCIDRs），
-// 两处各写一遍就等于两套判据：一边算"本代"，一边算"上一代"，撤销迟早多删或漏删。
-//
-// 返回 nil 表示本代没有任何站点网段（不是错误）：此时历史被清空，
-// 下一代的撤销集合也随之为空 —— 这与"没有站点"的语义一致。
-func SiteCIDRs(peers []domain.Peer) []netip.Prefix {
-	return domain.MergeCIDRs(siteCIDRs(peers, func(domain.Issue) {}))
-}
-
 // siteCIDRs 收集本代要铺的站点网段（启用、未吊销、非 /32）；IPv6 跳过并记 warning（N2）。
 func siteCIDRs(peers []domain.Peer, addIssue func(domain.Issue)) []netip.Prefix {
 	var cidrs []netip.Prefix

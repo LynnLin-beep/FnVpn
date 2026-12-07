@@ -18,6 +18,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/netip"
 	"regexp"
@@ -155,6 +156,28 @@ func (req policyReq) applyTo(p *policy.Policy) {
 	}
 }
 
+// decodeOptionalPolicy 读**可选**请求体：空体（或 EOF）表示"就预览库里这一条"。
+//
+// 为什么要容忍空体：POST /policies/{id}/preview 最常见用法是"什么都不改，先看看
+// 当前规则集会变成什么样"，逼客户端塞一个 {} 只会制造无意义的 400。
+func (s *Server) decodeOptionalPolicy(w http.ResponseWriter, r *http.Request, base *policy.Policy) (*policy.Policy, bool) {
+	var req policyReq
+	err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxJSONBody)).Decode(&req)
+	if errors.Is(err, io.EOF) {
+		cp := *base
+		cp.Health = cp.Health.Normalize()
+		return &cp, true
+	}
+	if err != nil {
+		WriteErr(w, http.StatusBadRequest, "BAD_JSON", "请求体不是合法 JSON", "")
+		return nil, false
+	}
+	cp := *base
+	req.applyTo(&cp)
+	cp.Health = cp.Health.Normalize()
+	return &cp, true
+}
+
 // decodePolicy 读请求体并合并到一个基策略上（id=="" 表示创建）。
 func (s *Server) decodePolicy(w http.ResponseWriter, r *http.Request, base *policy.Policy) (*policy.Policy, bool) {
 	var req policyReq
@@ -255,7 +278,7 @@ func (s *Server) handleListPolicies(w http.ResponseWriter, r *http.Request) {
 		out = append(out, policyView(p))
 	}
 	resp := map[string]any{"policies": out}
-	if pv, perr := s.d.Routing.Plan(ctx); perr == nil {
+	if pv, perr := s.d.Routing.Plan(ctx, nil); perr == nil {
 		resp["plan_hash"] = pv.PlanHash
 		resp["pending"] = true
 	} else {
@@ -327,7 +350,7 @@ func (s *Server) handleDeletePolicy(w http.ResponseWriter, r *http.Request) {
 	// 204 是删除的标准回执（没有响应体）。但"新的 plan_hash"仍然是 T17 需要的 ——
 	// 它放在 **X-Plan-Hash 响应头**里：既不破坏 204 语义，也不逼 UI 再请求一次预览
 	// （多一次往返就多一个"看到的是 A、应用的是 B"的窗口）。
-	if pv, perr := s.d.Routing.Plan(ctx); perr == nil {
+	if pv, perr := s.d.Routing.Plan(ctx, nil); perr == nil {
 		w.Header().Set("X-Plan-Hash", pv.PlanHash)
 	} else {
 		w.Header().Set("X-Plan-Failed", "1")
@@ -352,7 +375,7 @@ func (s *Server) handlePreviewNewPolicy(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	p.ID = "pol_preview0" // 预览用的合成 ID（集合名要拼它；不落库、不参与哈希比对）
-	s.writePreview(w, r, p, http.StatusOK)
+	s.writePreviewWith(w, r, p, http.StatusOK)
 }
 
 // handlePreviewPolicy 预览指定策略（POST /policies/{id}/preview）。
@@ -369,19 +392,30 @@ func (s *Server) handlePreviewPolicy(w http.ResponseWriter, r *http.Request) {
 		WriteErr(w, http.StatusNotFound, "NOT_FOUND", "策略不存在", "")
 		return
 	}
-	p, err := s.d.Store.GetPolicy(ctx, id)
+	stored, err := s.d.Store.GetPolicy(ctx, id)
 	if err != nil {
 		writeMappedErr(w, err, http.StatusInternalServerError, "LOAD_FAILED", "读取策略失败")
 		return
 	}
-	s.writePreview(w, r, p, http.StatusOK)
+	// F5：预览必须包含**未保存的改动**。旧实现只看库内现状，于是用户改完点预览
+	// 看到的永远是旧规则集/旧哈希、`in_ruleset` 恒 false —— 那不是预览，是欺骗。
+	// 请求体是可选的（空体 = 预览库里这一条），给了就按部分更新规则合并。
+	p, ok := s.decodeOptionalPolicy(w, r, stored)
+	if !ok {
+		return
+	}
+	if status, code, iss := s.validatePolicyForSave(ctx, p); status != 0 {
+		writeSaveIssues(w, status, code, iss)
+		return
+	}
+	s.writePreviewWith(w, r, p, http.StatusOK)
 }
 
 // writePolicySaved 是"保存成功"的统一出口：策略正文 + 预览（plan_hash / pending）。
 func (s *Server) writePolicySaved(w http.ResponseWriter, r *http.Request, p *policy.Policy, status int) {
 	resp := policyView(p)
 	resp["pending"] = true
-	preview, err := s.d.Routing.Plan(r.Context())
+	preview, err := s.d.Routing.Plan(r.Context(), nil)
 	if err != nil {
 		// 策略已经落库：如实回 201/200 + issues（"保存成功但算不出计划"），
 		// 绝不把一次成功的写入报成失败 —— 那会让用户重复提交。
@@ -394,9 +428,12 @@ func (s *Server) writePolicySaved(w http.ResponseWriter, r *http.Request, p *pol
 	WriteJSON(w, status, resp)
 }
 
-// writePreview 输出预览正文（含 nft 文本前 N 行与 ip ops）。
-func (s *Server) writePreview(w http.ResponseWriter, r *http.Request, p *policy.Policy, status int) {
-	preview, err := s.d.Routing.Plan(r.Context())
+// writePreviewWith 输出预览正文（含 nft 文本前 N 行与 ip ops）。
+//
+// p 通过 override 进入编译输入：**不落库**，但结果里必须能看到它
+// （`in_ruleset:true` 与基于它算出的 plan_hash）。
+func (s *Server) writePreviewWith(w http.ResponseWriter, r *http.Request, p *policy.Policy, status int) {
+	preview, err := s.d.Routing.Plan(r.Context(), p)
 	if err != nil {
 		// 预览失败要能解释清楚：编译失败（策略/守卫）与站点冲突是两类，码不同。
 		if errors.Is(err, routing.ErrSiteConflict) {

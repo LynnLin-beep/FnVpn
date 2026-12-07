@@ -291,7 +291,7 @@ func DiffRuleOps(desired []IPOp, existing []ExistingRule) []IPOp {
 		// 该删的三种情形：目标里没有它、或者它虽然"同名"但内容不自洽（mark/table 错配）。
 		// 同一条现状重复出现（多个来源拼出的 show）只删一次：priority 在内核里唯一，
 		// 重复的 del 第二次必然 ENOENT。
-		if isOurRule(r) && (!want[k] || !markConsistent(r)) && !seenDel[k] {
+		if IsOurRule(r) && (!want[k] || !markConsistent(r)) && !seenDel[k] {
 			seenDel[k] = true
 			dels = append(dels, IPOp{Kind: opRuleDel, Timeout: opTimeout, ExpectAbsent: true, Argv: []string{
 				ipBin, "-4", "rule", "del", "priority", strconv.Itoa(r.Prio)}})
@@ -321,16 +321,27 @@ func DiffRuleOps(desired []IPOp, existing []ExistingRule) []IPOp {
 	return ops
 }
 
-// isOurRule 判定一条现状规则是不是我们自己装的。
-func isOurRule(r ExistingRule) bool {
+// IsOurRule 判定一条现状规则是不是我们自己装的。
+//
+// 导出给 Doctor（routing-rules 检查）：守卫规则（`to <mgmt> lookup main` 落在
+// 9900..9915）也是我方规则，把它判成"外部占用"会让每次 apply 之后 Doctor 永久黄灯 ——
+// 那种"永远修不掉的告警"最终会让用户学会忽略整个 Doctor 页面。
+//
+// 判据（与差量删除、回滚重放**同一套**，不许各写一份）：
+//   - 有 fwmark 且落在 0x5600/0xff00 → 我方隧道规则；
+//   - 有 to 前缀、表是 main、优先级在我方区间 → 我方守卫规则。
+func IsOurRule(r ExistingRule) bool {
 	if r.HasMark && MarkMatches(r.Mark) {
 		return true
 	}
-	return r.HasTo && r.Table == tableMain && isOurPrio(r.Prio)
+	return r.HasTo && r.Table == tableMain && IsOurPrio(r.Prio)
 }
 
-// isOurPrio 判定优先级是否落在我们的两个区间：隧道规则 10001..10254、守卫 9900..9915。
-func isOurPrio(p int) bool {
+// IsOurPrio 判定优先级是否落在我们的两个区间：隧道规则 10001..10254、守卫规则 9900..9915。
+//
+// 它只回答"这个优先级属于我们的窗口"，不回答"这条规则的形态对不对"——
+// 前者用于圈定范围（Doctor 的可疑项、回滚重放），后者用 IsOurRule。
+func IsOurPrio(p int) bool {
 	if p >= RuleBase+MinIdx && p <= RuleBase+MaxIdx {
 		return true // 10001..10254
 	}

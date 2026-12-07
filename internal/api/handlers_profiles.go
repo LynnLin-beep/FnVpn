@@ -15,6 +15,7 @@ import (
 	"github.com/fnosvpn/fnosvpn/internal/control"
 	"github.com/fnosvpn/fnosvpn/internal/domain"
 	"github.com/fnosvpn/fnosvpn/internal/driver/wireguard"
+	"github.com/fnosvpn/fnosvpn/internal/exec"
 	"github.com/fnosvpn/fnosvpn/internal/pki"
 	"github.com/fnosvpn/fnosvpn/internal/probe"
 	"github.com/fnosvpn/fnosvpn/internal/store"
@@ -520,53 +521,94 @@ func (s *Server) buildPlan(ctx context.Context, p *domain.Profile) (control.Plan
 	return s.d.Applier.BuildPlan(planProfile(p), peers)
 }
 
-// syncPrevSiteCIDRs 把"本代真的铺了哪些站点网段"写回 profile 的 spec（经 Sealer 重新封存）。
+// syncPrevSiteCIDRsFromPlan 把"本代真的铺了哪些站点网段"写回 spec.PrevSiteCIDRs。
 //
-// 为什么必须落库：站点主表路由的撤销依赖 `spec.PrevSiteCIDRs`（"上一代有、本代没有"的
-// 网段要 `ip route del`）。这份历史若只活在内存里，下一次进程重启/下一代 apply 就再也
+// 为什么必须落库：站点主表路由的撤销依赖 `spec.PrevSiteCIDRs`（"上一代有、本代没有"
+// 的网段要 `ip route del`）。这份历史若只活在内存里，下一次进程重启/下一代 apply 就再也
 // 拿不到它 —— 陈旧路由会把整个远端网段吸进一个不再有对端的隧道（黑洞，现象是
 // "远端局域网访问超时"）。
 //
-// 三个细节（都是坑）：
+// **数据来源是刚装载/重放的那份 plan，不是二次读库**（F2）：并发改对端时，二次
+// `peersForPlan` 读到的可能是"下一份"对端集合，于是历史记下的网段既没铺过、
+// 也会漏掉真正铺过的那些 —— 下一代撤销就会去删一条从未存在的路由，而真正的
+// 陈旧路由永远没人管。plan 是**这一次真的执行过的东西**，只有它是可信的。
+//
+// 三个边界：
 //   - 只对**服务端**规格有意义（客户端不铺站点路由，M1）；
-//   - 只在 apply **成功之后**写：失败的 apply 没有"铺过"这一事实，把它记进历史会让
-//     下一代的撤销去删一条从未存在过的路由（虽然 del 是幂等的，但历史自此撒谎）；
-//   - 内容没变就不重写（避免每次 apply 都重新封存一次 spec_enc，白白改写 updated_at）。
-func (s *Server) syncPrevSiteCIDRs(ctx context.Context, p *domain.Profile, peers []domain.Peer) {
+//   - 内容没变就不重写（避免每次 apply 都重新封存 spec_enc、平白改写 updated_at）；
+//   - 回写失败**不撤销已经生效的变更**（内核已经改完了，再动只会更糟），
+//     但必须让调用方能把失败透出去（history_persisted=false + 事件），
+//     否则用户永远不知道"历史没记住"这件事。
+func (s *Server) syncPrevSiteCIDRsFromPlan(ctx context.Context, p *domain.Profile, plan control.Plan) (bool, error) {
 	srv, ok := p.Spec.(domain.WGServerSpec)
 	if !ok {
-		return
+		return true, nil // 客户端实例没有站点路由，历史与之一致（空）
 	}
-	cur := wireguard.SiteCIDRs(peers)
+	cur := siteCIDRsFromPlan(plan.Artifacts.Commands)
 	if samePrefixes(srv.PrevSiteCIDRs, cur) {
-		return
+		return true, nil
+	}
+	if s.d.Sealer == nil {
+		return false, s.failHistoryPersist(ctx, p, errSealerMissing)
 	}
 	srv.PrevSiteCIDRs = cur
-	if s.d.Sealer == nil {
-		// 没有主密钥：这是装配错误（前面读 spec 就会失败，正常路径不会到这里）。
-		// 回写失败**不撤销已经生效的 apply**，但必须留痕 —— 下一代撤销会因此拿不到历史。
-		_ = s.d.Store.AppendEvent(ctx, store.Event{Kind: "profile.prev_site_cidrs_failed",
-			Severity: "warn", ProfileID: p.ID, Message: "站点网段历史未能回写（无主密钥）"})
-		return
-	}
 	encoded, err := domain.EncodeSpec(p.Protocol, p.Role, srv)
 	if err != nil {
-		_ = s.d.Store.AppendEvent(ctx, store.Event{Kind: "profile.prev_site_cidrs_failed",
-			Severity: "warn", ProfileID: p.ID, Message: "站点网段历史未能回写：规格编码失败", Detail: safeErr(err)})
-		return
+		return false, s.failHistoryPersist(ctx, p, err)
 	}
 	sealed, err := s.d.Sealer.Seal(encoded)
 	if err != nil {
-		_ = s.d.Store.AppendEvent(ctx, store.Event{Kind: "profile.prev_site_cidrs_failed",
-			Severity: "warn", ProfileID: p.ID, Message: "站点网段历史未能回写：封存失败", Detail: safeErr(err)})
-		return
+		return false, s.failHistoryPersist(ctx, p, err)
 	}
 	// meta/idx 传空/0 = "这次不改分配结果"（store.UpdateProfileFields 的保护性语义）。
-	if err := s.d.Store.UpdateProfileFields(ctx, p.ID, sealed, "", p.Generation, "", p.TableID, 0); err != nil {
-		_ = s.d.Store.AppendEvent(ctx, store.Event{Kind: "profile.prev_site_cidrs_failed",
-			Severity: "warn", ProfileID: p.ID, Message: "站点网段历史未能回写", Detail: safeErr(err)})
+	if err := historyWrite(ctx, s.d.Store, p.ID, sealed, p.Generation, p.TableID); err != nil {
+		return false, s.failHistoryPersist(ctx, p, err)
 	}
 	p.Spec = srv
+	return true, nil
+}
+
+// failHistoryPersist 记录一次"站点网段历史没能回写"并返回可透出的错误。
+//
+// 事件用 `router.history_persist_failed`（severity=warning）：它是**长期**问题
+// （下一代撤销会失效），不是一次请求的偶发噪声，所以必须能被事件流/审计查到。
+func (s *Server) failHistoryPersist(ctx context.Context, p *domain.Profile, err error) error {
+	text := safeErr(err)
+	_ = s.d.Store.AppendEvent(ctx, store.Event{Kind: "router.history_persist_failed",
+		Severity: "warning", ProfileID: p.ID,
+		Message: "站点网段历史未能回写（下一代撤销可能失效）", Detail: text})
+	return errors.New(text)
+}
+
+// historyWrite 是"把封存后的规格写回库"的唯一落点（单测可替换以注入失败）。
+//
+// 为什么抽成变量：回写失败这条分支必须能被**真实**触发，否则只能靠"关库"这种会
+// 污染其它断言的极端手段（F4 要求响应里有 history_persisted 字段，就必须有测试钉住它）。
+var historyWrite = func(ctx context.Context, st *store.Store, id string, sealed []byte, gen int64, tableID int) error {
+	return st.UpdateProfileFields(ctx, id, sealed, "", gen, "", tableID, 0)
+}
+
+// siteCIDRsFromPlan 从**已装载的计划**里反解"本代铺到 main 表的站点网段"。
+//
+// argv 形状由 driver/wireguard.SiteRoutes 决定（`ip -4 route replace <cidr> dev <iface>
+// table main`，黄金文件 wg_server_s2s.conf 钉住）；这里只认"replace + table main"，
+// del 命令不参与 —— 历史要记的是**本代还在用的**集合（撤销靠 prev − cur 计算）。
+//
+// 为什么不用 peers 再算一遍：见 syncPrevSiteCIDRsFromPlan 的 F2 说明。
+func siteCIDRsFromPlan(cmds []exec.Command) []netip.Prefix {
+	var out []netip.Prefix
+	for _, c := range cmds {
+		a := c.Argv
+		if len(a) < 9 || a[2] != "route" || a[3] != "replace" || a[7] != "table" || a[8] != "main" {
+			continue
+		}
+		p, err := netip.ParsePrefix(a[4])
+		if err != nil || !p.Addr().Is4() || p.Bits() >= 32 {
+			continue
+		}
+		out = append(out, p.Masked())
+	}
+	return domain.MergeCIDRs(out)
 }
 
 // samePrefixes 报告两组前缀是否等价（按字符串比：值相同即可，顺序无关由 MergeCIDRs 保证）。
@@ -575,11 +617,19 @@ func samePrefixes(a, b []netip.Prefix) bool {
 		return false
 	}
 	for i := range a {
-		if a[i] != b[i] {
+		if a[i].Masked() != b[i].Masked() {
 			return false
 		}
 	}
 	return true
+}
+
+// historyFields 把回写结果填进响应体（F4：业务已生效 → HTTP 仍 200，但必须能判别）。
+func historyFields(resp map[string]any, persisted bool, err error) {
+	resp["history_persisted"] = persisted
+	if err != nil {
+		resp["history_error"] = safeErr(err)
+	}
 }
 
 // planProfile 返回用于生成计划的实例副本。
@@ -847,10 +897,9 @@ func (s *Server) handleApplyProfile(w http.ResponseWriter, r *http.Request) {
 		s.handleApplyFailure(w, r, p, err)
 		return
 	}
-	// 站点网段历史（撤销陈旧路由的唯一依据）只在**成功落地之后**才更新。
-	if peers, perr := s.peersForPlan(ctx, p.ID); perr == nil {
-		s.syncPrevSiteCIDRs(ctx, p, peers)
-	}
+	// 站点网段历史（撤销陈旧路由的唯一依据）只在**成功落地之后**才更新，
+	// 且数据来自**刚装载的这份 plan**（不二次读库，见 syncPrevSiteCIDRsFromPlan 的 F2 说明）。
+	historyOK, historyErr := s.syncPrevSiteCIDRsFromPlan(ctx, p, plan)
 	gen := p.Generation + 1
 	if err := s.d.Store.BumpGeneration(ctx, p.ID, gen); err != nil {
 		// 已经生效了：如实报告"应用成功但记账失败"，不要回滚真实变更。
@@ -862,7 +911,9 @@ func (s *Server) handleApplyProfile(w http.ResponseWriter, r *http.Request) {
 	_ = s.d.Store.SetProfileEnabled(ctx, p.ID, true)
 	_ = s.d.Store.AppendEvent(ctx, store.Event{Kind: "profile.state_changed", ProfileID: p.ID,
 		Message: "应用成功，进入 up", Detail: "hash=" + plan.Hash, Actor: s.clientIP(r)})
-	WriteJSON(w, http.StatusOK, map[string]any{"hash": plan.Hash, "generation": gen, "state": domain.StateUp})
+	resp := map[string]any{"hash": plan.Hash, "generation": gen, "state": domain.StateUp}
+	historyFields(resp, historyOK, historyErr)
+	WriteJSON(w, http.StatusOK, resp)
 }
 
 // handleApplyFailure 处理"计划执行失败"这条路径：**先真的回滚**，再按回滚结果回话。
@@ -924,16 +975,16 @@ func (s *Server) handleEnableProfile(w http.ResponseWriter, r *http.Request) {
 		s.handleApplyFailure(w, r, p, err)
 		return
 	}
-	if peers, perr := s.peersForPlan(ctx, p.ID); perr == nil {
-		s.syncPrevSiteCIDRs(ctx, p, peers)
-	}
+	historyOK, historyErr := s.syncPrevSiteCIDRsFromPlan(ctx, p, plan)
 	gen := p.Generation + 1
 	_ = s.d.Store.BumpGeneration(ctx, p.ID, gen)
 	_ = s.d.Store.UpdateProfileState(ctx, p.ID, domain.StateUp, "", "")
 	_ = s.d.Store.SetProfileEnabled(ctx, p.ID, true)
 	_ = s.d.Store.AppendEvent(ctx, store.Event{Kind: "profile.enabled", ProfileID: p.ID,
 		Message: "启用实例", Detail: "hash=" + plan.Hash, Actor: s.clientIP(r)})
-	WriteJSON(w, http.StatusOK, map[string]any{"state": domain.StateUp, "hash": plan.Hash, "generation": gen})
+	resp := map[string]any{"state": domain.StateUp, "hash": plan.Hash, "generation": gen}
+	historyFields(resp, historyOK, historyErr)
+	WriteJSON(w, http.StatusOK, resp)
 }
 
 func (s *Server) handleDisableProfile(w http.ResponseWriter, r *http.Request) {
@@ -1027,11 +1078,17 @@ func (s *Server) handleRollbackProfile(w http.ResponseWriter, r *http.Request) {
 		writeMappedErr(w, err, http.StatusBadGateway, "ROLLBACK_FAILED", "回滚失败")
 		return
 	}
+	// F1：回滚重放的是旧计划，main 表里的站点路由随之变回**那一代**的集合。
+	// 历史若不跟着回写，prev 就比实际状态"新"一代：恢复回来的旧网段永远撤不掉
+	// （应撤未撤 = 黑洞），这正是约束 3 要防的东西。数据同样取自**被重放的 plan**。
+	historyOK, historyErr := s.syncPrevSiteCIDRsFromPlan(ctx, p, prev)
 	_ = s.d.Store.UpdateProfileState(ctx, p.ID, domain.StateUp, "已回滚到 "+shortHash(prev.Hash), "")
 	// 回滚把接口带回 up（syncconf 热更新或 wg-quick up 重建），enabled 必须跟着回到 true：
 	// state=up 而 enabled=false 就是同一事实的两种说法，用户无从判断哪个是真的。
 	_ = s.d.Store.SetProfileEnabled(ctx, p.ID, true)
 	_ = s.d.Store.AppendEvent(ctx, store.Event{Kind: "profile.rolled_back", ProfileID: p.ID,
 		Message: "回滚到 " + shortHash(prev.Hash), Detail: "hash=" + prev.Hash, Actor: s.clientIP(r)})
-	WriteJSON(w, http.StatusOK, map[string]any{"hash": prev.Hash})
+	resp := map[string]any{"hash": prev.Hash}
+	historyFields(resp, historyOK, historyErr)
+	WriteJSON(w, http.StatusOK, resp)
 }
