@@ -64,6 +64,12 @@ func TestStateCollectsObservations(t *testing.T) {
 	// nft 计数器：注入 `nft -j list table inet fnosvpn` 的样本输出。
 	argv := []string{"/usr/sbin/nft", "-j", "list", "table", "inet", "fnosvpn"}
 	f.ex.SetRunOutput(argv, exec.Result{Stdout: nftCountersGolden(t)})
+	// 站点主表路由（I7）：`ip -4 -j route show table main` 里只取 dev 属于 fnv-* 的条目。
+	f.ex.SetRunOutput([]string{"/usr/sbin/ip", "-4", "-j", "route", "show", "table", "main"},
+		exec.Result{Stdout: `[
+		 {"dst":"default","gateway":"192.168.10.1","dev":"eth0"},
+		 {"dst":"172.20.0.0/24","dev":"fnv-wg1"}
+		]`})
 
 	st, err := f.eng.State(context.Background())
 	if err != nil {
@@ -104,6 +110,9 @@ func TestStateCollectsObservations(t *testing.T) {
 	want := []RouteEntry{
 		{Table: policy.TunnelTable(1), Dst: "default", Dev: "fnv-wg1"},
 		{Table: policy.TunnelTable(2), Dst: "default", Dev: "fnv-wg2"},
+		// I7：站点网段铺在 main 表（不观测它就看不出"站点到底通不通"）。
+		// eth0 的 default 不属于我们，必须被过滤掉。
+		{Table: 254, Dst: "172.20.0.0/24", Dev: "fnv-wg1"},
 	}
 	if len(st.Routes) != len(want) {
 		t.Fatalf("routes: %+v", st.Routes)
@@ -112,6 +121,9 @@ func TestStateCollectsObservations(t *testing.T) {
 		if st.Routes[i] != want[i] {
 			t.Fatalf("routes[%d]=%+v want %+v", i, st.Routes[i], want[i])
 		}
+	}
+	if !st.MainRoutesObserved {
+		t.Fatalf("main-table site routes must be observed: %v", st.Problems)
 	}
 
 	// ⑤ 隧道投影：idx 的三个投影（mark/table/prio）必须自洽且与 testTunnels 一致。
@@ -244,5 +256,42 @@ func TestStateWithoutTunnels(t *testing.T) {
 	}
 	if st.Iface == nil || st.Tunnels == nil || st.Policies == nil || st.Routes == nil {
 		t.Fatalf("empty collections must be non-nil (JSON 契约): %+v", st)
+	}
+}
+
+// I2：渲染漏了 `counter` 时，观测面必须报 **counter missing** —— 不能显示成"流量为 0"。
+//
+// 0 包数是一条真实观测（规则在、只是没命中）；漏 counter 是我们的缺陷（这条规则永远
+// 不会有计数）。两者在数据上完全一样，只有 RuleCounter.Present 能把它们分开。
+func TestStateReportsMissingCounter(t *testing.T) {
+	f := newFixture(t, twoHopPolicy())
+	f.mustReconcile(t, "initial")
+	argv := []string{"/usr/sbin/nft", "-j", "list", "table", "inet", "fnosvpn"}
+	f.ex.SetRunOutput(argv, exec.Result{Stdout: `{"nftables":[
+	 {"rule":{"chain":"mark_out","handle":1,"comment":"guard:management",
+	   "expr":[{"counter":{"packets":0,"bytes":0}},{"return":null}]}},
+	 {"rule":{"chain":"mark_out","handle":2,"comment":"pol_a1b2c3d4:hop1",
+	   "expr":[{"return":null}]}}
+	]}`})
+
+	st, err := f.eng.State(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	joined := strings.Join(st.Problems, "\n")
+	if !strings.Contains(joined, "counter missing") {
+		t.Fatalf("missing counter must be reported: %v", st.Problems)
+	}
+	if !strings.Contains(joined, "pol_a1b2c3d4:hop1") {
+		t.Fatalf("problem must name the offending rule: %v", st.Problems)
+	}
+	// 有 counter 的那条（0 包数）不该被报成缺陷。
+	if strings.Contains(joined, "guard:management") {
+		t.Fatalf("a rule with a (zero) counter is not a defect: %v", st.Problems)
+	}
+	for _, c := range st.Counters {
+		if c.Comment == "pol_a1b2c3d4:hop1" && c.Present {
+			t.Fatalf("Present must be false: %+v", c)
+		}
 	}
 }

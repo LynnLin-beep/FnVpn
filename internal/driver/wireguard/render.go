@@ -52,18 +52,36 @@ func sortedPeers(peers []domain.Peer) []domain.Peer {
 	return out
 }
 
+// allowedForPeer 返回对端的 AllowedIPs：**恒以对端自身隧道地址 /32 打头**，其后是远端网段（I8）。
+//
+// 为什么必须先放 /32（这是一次回归修复）：AllowedIPs 决定"哪些目的地址的包被送进这个对端"。
+// 站点对端若只写远端子网，对端自己的隧道地址不在列表里 —— 本机发往该对端隧道地址的包
+// （包括我们自己的健康探测目标、以及任何以隧道地址为源的通信）就**不会**被送进这个对端，
+// 现象是"站点通了但对端 ping 不到自己"。渲染层必须在任何情况下都保留它。
+//
+// 站点网段：按输入顺序追加、去重、跳过非法前缀（`netip.Prefix.String()` 对无效值返回
+// "invalid Prefix"，原样写出会让 wg 拒绝**整份**配置 —— 一个坏对端打挂所有连接）。
+// 非法前缀不静默消失：Plan 会把它们作为 warning issue 透出（见 peerCIDRIssues）。
 func allowedForPeer(p domain.Peer) []string {
-	if len(p.AllowedCIDRs) > 0 {
-		out := make([]string, 0, len(p.AllowedCIDRs))
-		for _, c := range p.AllowedCIDRs {
-			out = append(out, c.String())
+	out := make([]string, 0, len(p.AllowedCIDRs)+1)
+	seen := make(map[string]bool, len(p.AllowedCIDRs)+1)
+	if p.TunnelIP.IsValid() && p.TunnelIP.Is4() {
+		self := p.TunnelIP.String() + "/32"
+		out = append(out, self)
+		seen[self] = true
+	}
+	for _, c := range p.AllowedCIDRs {
+		if !c.IsValid() {
+			continue
 		}
-		return out
+		key := c.Masked().String()
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		out = append(out, key)
 	}
-	if p.TunnelIP.IsValid() {
-		return []string{p.TunnelIP.String() + "/32"}
-	}
-	return nil
+	return out
 }
 
 // errInjection 表示某个来自用户/导入的字段里出现了控制字符。

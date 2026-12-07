@@ -57,6 +57,12 @@ var (
 	// ErrBlockingRisks 表示变更前的快照存在**已知缺口**（例如 ip rule 回退到文本解析），
 	// 按本项目的 fail-closed 约定拒绝 apply：一份凑出来的基线不是回滚依据。
 	ErrBlockingRisks = errors.New("routing: pre-change snapshot has unresolved risks (RISK_UNACCEPTED)")
+	// ErrSiteConflict 表示站点到站点的网段冲突（本机 LAN ⟷ 远端 / 远端 ⟷ 远端）。
+	//
+	// 它是**apply 前的硬拒绝**（C1）：一条命令都不发、库里的活动出口也不动。理由见
+	// domain.SiteConflict —— 把本机 LAN 网段指向隧道会让整个局域网（含管理面）
+	// 被吸进站点，而现象是"突然全断"，事后极难归因。
+	ErrSiteConflict = errors.New("routing: site-to-site CIDR conflict (S2S_CIDR_CONFLICT)")
 )
 
 // PolicyStore 是引擎需要的存储子集（接口而非具体类型：单测不需要 SQLite，
@@ -78,9 +84,23 @@ type EngineDeps struct {
 	Dialer netctl.Dialer
 	// Prober 按健康策略造一个探测器（icmp/tcp 由 Method 决定）。单测注入假实现，
 	// **绝不在单测里真的发包**。
-	Prober       func(policy.HealthPolicy) probe.Prober
+	Prober func(policy.HealthPolicy) probe.Prober
+	// TunnelSource 直接给出编译期隧道（单测注入）。生产装配用 ProfileSource，由
+	// ProjectTunnels 统一投影 —— 那条路上 Masquerade 来自 spec.NoMasquerade（C2）。
 	TunnelSource func(ctx context.Context) ([]policy.Tunnel, error)
-	Guard        policy.Guard
+	// ProfileSource 提供 profile 集合；Engine 用 ProjectTunnels 投影（TunnelSource 优先）。
+	ProfileSource func(ctx context.Context) ([]domain.Profile, error)
+	// TunnelUp 判定接口是否在（nil ⇒ 期望在，见 TunnelUpFunc）。
+	TunnelUp TunnelUpFunc
+	// PeerSource 提供**全部** profile 的对端（跨 profile 聚合）。
+	//
+	// 站点冲突检查必须要它：两个 profile 各宣告同一远端网段时，冲突在单个 profile 的
+	// peers 里根本看不见（C1）。
+	PeerSource func(ctx context.Context) ([]domain.Peer, error)
+	// LocalCIDRs 是本机 LAN 网段（来自配置/Doctor，注入）。空值只跳过"本机 LAN ⟷ 远端"
+	// 这一维，远端⟷远端的检查照常进行。
+	LocalCIDRs []netip.Prefix
+	Guard      policy.Guard
 	// Now 是注入时钟（所有时间推进都靠它；引擎与状态机里没有 time.Sleep）。
 	Now    func() time.Time
 	Logger *slog.Logger
@@ -153,10 +173,12 @@ type PolicyState struct {
 	Switchback policy.SwitchbackMode
 }
 
-// RouteEntry 是我方期望路由里的一条（来自 policy.RuleOps 的 `route replace`）。
+// RouteEntry 是一条路由：**期望值**（来自 policy.RuleOps）与**观测值**（main 表的站点路由）共用它。
 //
-// 它是**算出来的期望值**，不是观测值 —— 与 Counters/Iface 的 observed 语义刻意不同：
-// 期望值在未观测时依然可用（这也是它能进 State 的理由）。
+// Table 的语义：1000+idx 是自有隧道的默认路由（期望值）；**254 = main 表**，那里的条目
+// 是站点到站点的 `route replace <远端网段> dev fnv-*`（观测值，见 Loader.MainRoutes）。
+// 两类混在同一个切片里是刻意的：UI/排障看"某个网段到底走哪"时，不会被"两张表分两栏"割裂。
+// 想看观测纯度就配合 State.MainRoutesObserved（只覆盖 254 那部分）。
 type RouteEntry struct {
 	Table int
 	Dst   string
@@ -199,9 +221,11 @@ type State struct {
 
 	// Observed 是各来源的 OR（"至少有一项真采集"）。
 	Observed bool
-	// RulesObserved / CountersObserved 是本项自己的观测标记（逐项，不合并）。
-	RulesObserved    bool
-	CountersObserved bool
+	// RulesObserved / CountersObserved / MainRoutesObserved 是本项自己的观测标记
+	// （逐项，不合并）。
+	RulesObserved      bool
+	CountersObserved   bool
+	MainRoutesObserved bool
 	// Problems 逐条记录**为什么**某项未观测（含解析失败原因）。
 	Problems []string
 }
@@ -228,6 +252,14 @@ type Engine struct {
 	// lastChecks 是上一次成功装载的自检结果（Task 13 的 State 透出它）。
 	// 只有成功装载才更新：失败/回滚时的自检结果是"没测成"，不该冒充观测。
 	lastChecks []netctl.Check
+	// envKind/envMsg 是最近一次**环境级故障**（探测不变量违反 / 站点冲突）。
+	//
+	// 它同时服务两件事（I6）：
+	//   - 事件去重：同一条错误每秒重发一次会把事件表刷满，只有内容变化才 Emit；
+	//   - State.Problems：UI 必须看到"权限缺失/网段冲突"，而不是一份看似正常的陈旧快照。
+	// 成功的探测轮会清空它。
+	envKind string
+	envMsg  string
 }
 
 // NewEngine 构造引擎。nil 的 Now/Logger 用默认实现（Now=time.Now 只用于生产装配；
@@ -265,11 +297,22 @@ func (e *Engine) RunOnce(ctx context.Context) (Result, time.Duration, error) {
 	if err != nil {
 		return Result{}, e.elapsed(tickStart), err
 	}
-	if err := e.probeAll(ctx, policies, tunnels); err != nil {
-		// 探测层的**不变量/环境**错误（例如 mark 没设上、平台不支持、ctx 取消）：
-		// 绝不拿来判健康 —— 那是"我们没法测"，不是"隧道不通"。
+	// C1：站点冲突必须在**探测/决策/装载之前**硬拒绝。放在这里是因为它是纯配置检查：
+	// 一旦冲突，后面每一步都没意义（而且探测会把健康表写脏）。
+	if err := e.guardSiteConflict(ctx); err != nil {
 		return Result{}, e.elapsed(tickStart), err
 	}
+	if err := e.probeAll(ctx, policies, tunnels); err != nil {
+		// 探测层的**不变量/环境**错误（例如 mark 没设上、平台不支持、权限不足、ctx 取消）：
+		// 绝不拿来判健康 —— 那是"我们没法测"，不是"隧道不通"。
+		if probe.IsFatal(err) {
+			// I6：环境故障必须变成一条事件 + State.Problems。否则 UI 上只有"一切照旧"
+			// （健康表停在旧值），用户根本看不出是权限/能力集的问题。
+			e.noteEnv(ctx, "routing.fatal_env", err.Error())
+		}
+		return Result{}, e.elapsed(tickStart), err
+	}
+	e.clearEnv()
 
 	active, err := e.d.Store.ActiveHops(ctx)
 	if err != nil {
@@ -364,6 +407,10 @@ func (e *Engine) Reconcile(ctx context.Context, reason string) (Result, error) {
 		return Result{Skipped: true}, nil
 	}
 	defer e.end()
+	// API 的 apply 路径同样要过站点冲突门禁（C1）：它不探测、不决策，但会真的落地。
+	if err := e.guardSiteConflict(ctx); err != nil {
+		return Result{}, err
+	}
 	active, err := e.d.Store.ActiveHops(ctx)
 	if err != nil {
 		return Result{}, err
@@ -378,7 +425,8 @@ func (e *Engine) Reconcile(ctx context.Context, reason string) (Result, error) {
 //	nft -j list table inet fnosvpn   → Counters（按 comment 归因；解析失败 = 显式 error 条目）
 //	<sysfs>/class/net/<iface>/statistics → Iface（接口不在 = Observed=false，不是零流量）
 //	ip -4 -j rule show                → Rules（未观测 ≠ 没有规则）
-//	policy.RuleOps(Ruleset)           → Routes（**期望值**，不依赖观测）
+//	policy.RuleOps(Ruleset)           → Routes（期望值，不依赖观测）
+//	ip -4 -j route show table main    → Routes 里 Table=main 的那部分（站点主表路由观测）
 //	policy.Compile + 决策表            → Tunnels / Policies / HopKinds
 //	上一次装载的 netctl.Check          → Checks
 //
@@ -429,7 +477,12 @@ func (e *Engine) State(ctx context.Context) (State, error) {
 	st.Health, st.HopKinds = health, kinds
 	st.Generation, st.Reloads, st.LastHash, st.LastLoadedAt = e.gen, e.reloads, e.lastHash, e.lastLoadedAt
 	st.Checks = append([]netctl.Check(nil), e.lastChecks...)
+	envKind, envMsg := e.envKind, e.envMsg
 	e.mu.Unlock()
+	// I6：环境级故障（权限/能力集/站点冲突）必须出现在观测面里，不能只发一次事件就消失。
+	if envMsg != "" {
+		st.Problems = append(st.Problems, "env("+envKind+"): "+envMsg)
+	}
 
 	// ② 隧道投影。Active 的语义是"某条策略当前选中的出口"，不是"接口在"。
 	chosen := map[string]bool{}
@@ -481,6 +534,15 @@ func (e *Engine) State(ctx context.Context) (State, error) {
 			st.Problems = append(st.Problems, "counters: 未观测（`nft -j list table` 没有输出或表不存在）")
 		default:
 			st.Counters, st.CountersObserved = counters, true
+			for _, c := range counters {
+				if c.Present {
+					continue
+				}
+				// I2：0 包数与"渲染漏了 counter"在数据上不可区分，只有 Present 能分开。
+				// 漏了 counter 是我们的缺陷（这条规则永远不会有计数），必须显式说出来。
+				st.Problems = append(st.Problems, "counters: counter missing: 规则 "+c.Comment+
+					" 缺少 counter 语句（渲染漏了？该规则计数将恒为 0）")
+			}
 		}
 	}
 
@@ -512,8 +574,25 @@ func (e *Engine) State(ctx context.Context) (State, error) {
 		st.Routes = routeEntries(policy.RuleOps(rs))
 	}
 
+	// ⑥b 站点主表路由（I7）：站点网段铺在 **main** 表，不观测它就会漏掉"站点到底通不通"
+	// 最直接的一条证据。只取 dev 属于 fnv-* 的条目（别的 main 路由不是我们的观测面）。
+	if e.d.Loader != nil {
+		mainRoutes, obs, merr := e.d.Loader.MainRoutes(ctx)
+		switch {
+		case merr != nil:
+			st.Problems = append(st.Problems, "main routes: "+merr.Error())
+		case !obs:
+			st.Problems = append(st.Problems, "main routes: 未观测（`ip -4 -j route show table main` 没有输出）")
+		default:
+			st.MainRoutesObserved = true
+			for _, r := range mainRoutes {
+				st.Routes = append(st.Routes, RouteEntry{Table: r.Table, Dst: r.Dst, Dev: r.Dev})
+			}
+		}
+	}
+
 	// ⑦ 聚合：OR 只说明"至少有一项是真采集"，逐项标记才是判据。
-	st.Observed = st.RulesObserved || st.CountersObserved
+	st.Observed = st.RulesObserved || st.CountersObserved || st.MainRoutesObserved
 	for _, c := range st.Iface {
 		st.Observed = st.Observed || c.Observed
 	}
@@ -867,14 +946,79 @@ func (e *Engine) inputs(ctx context.Context) ([]*policy.Policy, []policy.Tunnel,
 	if err != nil {
 		return nil, nil, err
 	}
-	if e.d.TunnelSource == nil {
+	// TunnelSource 优先（单测注入）；生产走 ProfileSource + ProjectTunnels，
+	// 那条路上 Masquerade 由 spec.NoMasquerade 决定（C2 的唯一生产来源）。
+	if e.d.TunnelSource != nil {
+		tunnels, terr := e.d.TunnelSource(ctx)
+		if terr != nil {
+			return nil, nil, terr
+		}
+		return policies, tunnels, nil
+	}
+	if e.d.ProfileSource == nil {
 		return policies, nil, nil
 	}
-	tunnels, err := e.d.TunnelSource(ctx)
-	if err != nil {
-		return nil, nil, err
+	profiles, perr := e.d.ProfileSource(ctx)
+	if perr != nil {
+		return nil, nil, perr
+	}
+	tunnels, issues := ProjectTunnels(profiles, e.d.TunnelUp)
+	for _, i := range issues {
+		e.d.Logger.Warn("routing: profile projection issue", "field", i.Field, "code", i.Code, "message", i.Message)
 	}
 	return policies, tunnels, nil
+}
+
+// guardSiteConflict 是 apply 前的站点冲突门禁（C1）。
+//
+// 它是**跨 profile** 的检查：PeerSource 给的是全部对端，因此"两个 profile 各宣告同一
+// 远端网段"这种冲突能被看见（只看单个 profile 的 peers 永远看不见）。
+// 返回的错误链里带 ErrSiteConflict，调用方可用 errors.Is 判定；消息里逐条列出冲突网段
+// 与两侧归属（站点名 + profileID），便于用户直接定位该改哪一个。
+//
+// 没有 PeerSource 时直接放行：那是"装配层还没接对端来源"，不是"没有冲突"——
+// 但 Engine 没有别的权限模型可用，只能不拦（T15 的保存校验同样会调 CheckSiteConflict）。
+func (e *Engine) guardSiteConflict(ctx context.Context) error {
+	if e.d.PeerSource == nil {
+		return nil
+	}
+	peers, err := e.d.PeerSource(ctx)
+	if err != nil {
+		return err
+	}
+	if err := CheckSiteConflict(peers, e.d.LocalCIDRs); err != nil {
+		e.noteEnv(ctx, "routing.site_conflict", err.Error())
+		return err
+	}
+	return nil
+}
+
+// CheckSiteConflict 是站点冲突门禁的**可复用入口**（T15 的保存校验、control 的
+// apply 前校验、以及这里的 Engine 都该调同一个函数，避免三处判据漂移）。
+func CheckSiteConflict(peers []domain.Peer, localCIDRs []netip.Prefix) error {
+	return SiteConflictError(domain.SiteConflict(localCIDRs, peers))
+}
+
+// noteEnv 记录一次环境级故障，并且**只在内容变化时**发事件。
+//
+// 为什么去重：这些故障发生在每秒一次的收敛循环里，不去重就是每秒一条 error 事件，
+// 事件表会被刷爆、真正的切换事件也会被淹没。
+func (e *Engine) noteEnv(ctx context.Context, kind, msg string) {
+	e.mu.Lock()
+	dup := e.envKind == kind && e.envMsg == msg
+	e.envKind, e.envMsg = kind, msg
+	e.mu.Unlock()
+	if dup {
+		return
+	}
+	e.emit(ctx, kind, "error", "", msg, "")
+}
+
+// clearEnv 在一次健康的探测轮之后清掉环境故障（否则 UI 会永远显示一条已恢复的错误）。
+func (e *Engine) clearEnv() {
+	e.mu.Lock()
+	e.envKind, e.envMsg = "", ""
+	e.mu.Unlock()
 }
 
 func (e *Engine) begin() bool {

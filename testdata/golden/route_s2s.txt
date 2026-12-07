@@ -1,2 +1,2 @@
-/usr/sbin/ip -4 route replace 172.20.0.0/24 dev fnv-wg1
-/usr/sbin/ip -4 route replace 192.168.50.0/24 dev fnv-wg1
+/usr/sbin/ip -4 route replace 172.20.0.0/24 dev fnv-wg1 table main
+/usr/sbin/ip -4 route replace 192.168.50.0/24 dev fnv-wg1 table main

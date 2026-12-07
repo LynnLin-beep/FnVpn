@@ -64,11 +64,11 @@ func TestRenderServerSiteToSiteGolden(t *testing.T) {
 func TestSiteRoutes(t *testing.T) {
 	peers := []domain.Peer{{Kind: domain.PeerSite, Enabled: true, AllowedCIDRs: []netipPrefix{
 		mustPrefix("10.181.0.9/32"), mustPrefix("192.168.50.0/24"), mustPrefix("192.168.50.128/25")}}}
-	cmds := SiteRoutes(peers, "fnv-wg1")
+	cmds := SiteRoutes(peers, "fnv-wg1", nil)
 	if len(cmds) != 1 {
 		t.Fatalf("want 1 merged route, got %d: %v", len(cmds), cmds)
 	}
-	want := "/usr/sbin/ip -4 route replace 192.168.50.0/24 dev fnv-wg1"
+	want := "/usr/sbin/ip -4 route replace 192.168.50.0/24 dev fnv-wg1 table main"
 	if strings.Join(cmds[0].Argv, " ") != want {
 		t.Fatalf("%v", cmds[0].Argv)
 	}
@@ -85,7 +85,7 @@ func TestSiteRoutes(t *testing.T) {
 
 // 3 条黄金文件之二：主表路由序列逐字节比对（顺序 = 归并后的地址升序，确定性）。
 func TestSiteRoutesGolden(t *testing.T) {
-	cmds := SiteRoutes(s2sPeers(), "fnv-wg1")
+	cmds := SiteRoutes(s2sPeers(), "fnv-wg1", nil)
 	var b strings.Builder
 	for _, c := range cmds {
 		b.WriteString(strings.Join(c.Argv, " "))
@@ -131,13 +131,13 @@ func TestPlanAppendsSiteRoutesAfterUp(t *testing.T) {
 	// 只有 /32 的对端（设备接入）不产生主表路由。
 	only32 := []domain.Peer{{Kind: domain.PeerSite, Enabled: true,
 		AllowedCIDRs: []netipPrefix{mustPrefix("10.181.0.9/32")}}}
-	if got := SiteRoutes(only32, "fnv-wg1"); len(got) != 0 {
+	if got := SiteRoutes(only32, "fnv-wg1", nil); len(got) != 0 {
 		t.Fatalf("%v", got)
 	}
 	// 停用/吊销的对端同样不产生路由。
 	disabled := []domain.Peer{{Kind: domain.PeerSite, Enabled: false,
 		AllowedCIDRs: []netipPrefix{mustPrefix("192.168.50.0/24")}}}
-	if got := SiteRoutes(disabled, "fnv-wg1"); len(got) != 0 {
+	if got := SiteRoutes(disabled, "fnv-wg1", nil); len(got) != 0 {
 		t.Fatalf("%v", got)
 	}
 }
@@ -184,6 +184,155 @@ func TestPlanRejectsNoMasqueradeWithoutSitePeer(t *testing.T) {
 	}
 }
 
+// I3：上一代有、本代没有的站点网段必须被**撤销**，否则旧 route 残留把整段吸进死隧道。
+//
+// 顺序也有语义：先撤后铺（不再属于本代的网段立刻停止被吸入，当前网段一条不缺）。
+func TestSiteRoutesRevokesStaleSubnets(t *testing.T) {
+	peers := []domain.Peer{{Name: "bj", Kind: domain.PeerSite, Enabled: true, PublicKey: "K1",
+		AllowedCIDRs: []netipPrefix{mustPrefix("192.168.50.0/24")}}}
+	prev := []netipPrefix{mustPrefix("192.168.50.0/24"), mustPrefix("172.20.0.0/24"), mustPrefix("10.181.0.9/32")}
+	cmds := SiteRoutes(peers, "fnv-wg1", prev)
+	if len(cmds) != 2 {
+		t.Fatalf("want 1 revoke + 1 replace, got %d: %v", len(cmds), argvOf(cmds))
+	}
+	// ① 撤销：只针对"上一代有、本代没有"的那一段；/32 不产生撤销（它从来没铺成路由）。
+	if got, want := strings.Join(cmds[0].Argv, " "),
+		"/usr/sbin/ip -4 route flush to 172.20.0.0/24 dev fnv-wg1 table main"; got != want {
+		t.Fatalf("stale revoke command:\n got %q\nwant %q", got, want)
+	}
+	// ② 当前的网段照常铺。
+	if got, want := strings.Join(cmds[1].Argv, " "),
+		"/usr/sbin/ip -4 route replace 192.168.50.0/24 dev fnv-wg1 table main"; got != want {
+		t.Fatalf("current replace command:\n got %q\nwant %q", got, want)
+	}
+	// 不许对已撤销的网段再发 replace（那等于先删后加，撤销毫无意义）。
+	for _, c := range cmds {
+		joined := strings.Join(c.Argv, " ")
+		if strings.Contains(joined, "172.20.0.0/24") && strings.Contains(joined, "replace") {
+			t.Fatalf("stale subnet must not be re-added: %v", c.Argv)
+		}
+	}
+	// 没有历史（首次 apply）⇒ 不产生任何撤销命令。
+	for _, c := range SiteRoutes(peers, "fnv-wg1", nil) {
+		if c.Argv[3] == "flush" {
+			t.Fatalf("no history must not revoke anything: %v", c.Argv)
+		}
+	}
+	// 撤销命令必须能被执行通道接受（白名单 + 无 shell 元字符）。
+	ex := exec.NewDryRun(t.TempDir())
+	for _, c := range cmds {
+		if _, err := ex.Run(context.Background(), c); err != nil {
+			t.Fatalf("executor rejected %v: %v", c.Argv, err)
+		}
+	}
+}
+
+func argvOf(cmds []exec.Command) []string {
+	out := make([]string, 0, len(cmds))
+	for _, c := range cmds {
+		out = append(out, strings.Join(c.Argv, " "))
+	}
+	return out
+}
+
+// M1：站点主表路由**只属于服务端**。客户端 profile 即便被塞进带站点网段的对端，
+// 也不许生成任何 `ip route` 命令（客户端不转发别人的网段；铺了就是把 LAN 吸进死隧道）。
+func TestPlanClientNeverGetsSiteRoutes(t *testing.T) {
+	d := New()
+	p := domain.Profile{
+		ID: "prof_bbbbbbbb", Name: "laptop", Protocol: domain.ProtoWireGuard, Role: domain.RoleClient,
+		TableID: 2,
+		Spec: domain.WGClientSpec{
+			Address: mustPrefix("10.181.0.2/24"), MTU: 1420,
+			PrivateKey:    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+			PeerPublicKey: "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=",
+			Endpoint:      "vpn.example.com:51820", Mode: domain.WGFull,
+		},
+	}
+	arts, err := d.Plan(p, s2sPeers())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range arts.Commands {
+		if c.Argv[0] == ipBin {
+			t.Fatalf("client must not get main-table site routes: %v", c.Argv)
+		}
+	}
+	// 服务端对照组：同样的 peers 必须产生站点路由。
+	srv := testProfileServer()
+	srvArts, err := d.Plan(srv, s2sPeers())
+	if err != nil {
+		t.Fatal(err)
+	}
+	routes := 0
+	for _, c := range srvArts.Commands {
+		if c.Argv[0] == ipBin {
+			routes++
+		}
+	}
+	if routes != 2 {
+		t.Fatalf("server must get site routes, got %d: %v", routes, argvOf(srvArts.Commands))
+	}
+}
+
+// I8（回归）：站点对端的 AllowedIPs **必须**先含对端自身 /32，再追加站点网段。
+// 只写站点网段会让本机发往对端隧道地址的包不进这个对端（"站点通了但对端 ping 不到自己"）。
+func TestAllowedIPsKeepsPeerTunnelAddressFirst(t *testing.T) {
+	peers := []domain.Peer{{
+		Name: "bj", Kind: domain.PeerSite, Enabled: true, PublicKey: "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=",
+		TunnelIP: mustAddr("10.181.0.9"),
+		// 故意把站点网段写在前面、并且不带自身 /32：渲染器必须自己补。
+		AllowedCIDRs: []netipPrefix{mustPrefix("192.168.50.0/24"), mustPrefix("172.20.0.10/16")},
+	}}
+	got, err := RenderServer(serverSpec(), peers, "fnv-wg1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	line := ""
+	for _, l := range strings.Split(got, "\n") {
+		if strings.HasPrefix(l, "AllowedIPs = ") {
+			line = strings.TrimPrefix(l, "AllowedIPs = ")
+		}
+	}
+	parts := strings.Split(line, ", ")
+	if len(parts) == 0 || parts[0] != "10.181.0.9/32" {
+		t.Fatalf("first AllowedIPs entry must be the peer's own /32, got %q", line)
+	}
+	// 非法前缀不原样写出（否则 wg 拒绝整份配置）；IPv4 网段归零后再写。
+	for _, p := range parts {
+		if strings.Contains(p, "invalid") {
+			t.Fatalf("invalid prefix leaked into config: %q", line)
+		}
+	}
+	if !strings.Contains(line, "172.20.0.0/16") {
+		t.Fatalf("host bits must be masked: %q", line)
+	}
+	// 非法 CIDR 必须作为 warning 透出（不能静默消失）。
+	arts := domain.Peer{Name: "bad", Kind: domain.PeerSite, Enabled: true, PublicKey: "CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC=",
+		TunnelIP: mustAddr("10.181.0.10"), AllowedCIDRs: []netipPrefix{{}}}
+	d := New()
+	p := testProfileServer()
+	got2, err := d.Plan(p, []domain.Peer{arts})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sawWarn bool
+	for _, w := range got2.Warnings {
+		if w.Code == "PEER_CIDR_INVALID" && w.Message != "" {
+			sawWarn = true
+		}
+	}
+	if !sawWarn {
+		t.Fatalf("invalid peer CIDR must surface as a warning: %+v", got2.Warnings)
+	}
+	// 且它绝不能把 invalid 写进配置。
+	for _, f := range got2.Files {
+		if strings.HasSuffix(f.Path, ".conf") && strings.Contains(string(f.Data), "invalid") {
+			t.Fatalf("invalid prefix leaked into %s", f.Path)
+		}
+	}
+}
+
 // 站点路由必须能被**真实执行通道**接受：argv[0] 在白名单内、整条 argv 无 shell 元字符。
 //
 // 这条断言很容易被忽略：SiteRoutes 是本包直接产出 argv 的少数地方之一，路径写错
@@ -191,7 +340,7 @@ func TestPlanRejectsNoMasqueradeWithoutSitePeer(t *testing.T) {
 // 而那时 nft 可能已经换完表了。
 func TestSiteRoutesPassExecutorAllowlist(t *testing.T) {
 	ex := exec.NewDryRun(t.TempDir())
-	for _, c := range SiteRoutes(s2sPeers(), "fnv-wg1") {
+	for _, c := range SiteRoutes(s2sPeers(), "fnv-wg1", nil) {
 		if _, err := ex.Run(context.Background(), c); err != nil {
 			t.Fatalf("executor rejected %v: %v", c.Argv, err)
 		}

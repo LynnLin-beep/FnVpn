@@ -82,6 +82,9 @@ func (d *wgDriver) Plan(p domain.Profile, peers []domain.Peer) (driver.Artifacts
 
 	var rendered string
 	var err error
+	// siteRoutes 只在**服务端**分支被填充（M1）：客户端不转发别人的网段，给它铺主表
+	// 站点路由等于把 LAN 流量吸进一条不通的隧道。空切片 ⇒ 不追加任何命令。
+	var siteRoutes []exec.Command
 	switch spec := p.Spec.(type) {
 	case domain.WGServerSpec:
 		if p.Role != "" && p.Role != domain.RoleServer {
@@ -99,6 +102,12 @@ func (d *wgDriver) Plan(p domain.Profile, peers []domain.Peer) (driver.Artifacts
 		if spec.NoMasquerade && !anySitePeer(peers) {
 			return arts, fmt.Errorf("wireguard: no_masquerade 需要至少一个带远端网段（非 /32）的站点对端")
 		}
+		// 非法 CIDR 不会被写进配置（见 allowedForPeer），但也不能静默消失：
+		// 用户会以为"这个网段已经下发了"，而实际什么都没发生。
+		arts.Warnings = append(arts.Warnings, peerCIDRIssues(peers)...)
+		// 站点到站点的主表路由（M1：仅服务端）。prev = 上一代已生效的集合，
+		// 用来撤掉"上一代有、本代没有"的网段（删对端/改网段后的残留就是黑洞）。
+		siteRoutes = SiteRoutes(peers, iface, spec.PrevSiteCIDRs)
 		rendered, err = RenderServer(spec, peers, iface)
 	case domain.WGClientSpec:
 		if p.Role != "" && p.Role != domain.RoleClient {
@@ -142,42 +151,110 @@ func (d *wgDriver) Plan(p domain.Profile, peers []domain.Peer) (driver.Artifacts
 	// 站点到站点的主表路由：远端子网必须能在 main 表里找到隧道，否则 LAN 客户端与
 	// 其它对端的流量无处可去（它们没有 mark，不命中任何 fwmark 规则）。
 	//
-	// **必须追加在最后**：接口不存在时 `ip route replace … dev fnv-wgN` 直接失败，
+	// **必须追加在最后**：接口不存在时 `ip route … dev fnv-wgN` 直接失败，
 	// 而 wg-quick up 才是建接口的那一步（syncconf 分支同理依赖接口已存在）。
-	arts.Commands = append(arts.Commands, SiteRoutes(peers, iface)...)
+	// 客户端 profile 的 siteRoutes 是 nil（M1），这里不会产出任何站点路由。
+	arts.Commands = append(arts.Commands, siteRoutes...)
 	return arts, nil
 }
 
-// SiteRoutes 为每个非 /32 的对端子网生成一条幂等的主表路由。
+// peerCIDRIssues 收集对端 AllowedCIDRs 里**不会写进配置**的非法前缀（I8）。
 //
-// 归并后再下发：两个对端声明 192.168.50.0/24 与 192.168.50.128/25 时，只应有一条
-// route（否则第二条会覆盖第一条的部分前缀，回滚也无法逐条撤销）。
-// 归并算法只在 domain.MergeCIDRs 有一份（本包不能 import policy：policy 反向
-// import 了本包拿 IfaceName，环）。
+// 只报 warning（不拒绝整份配置）：一个对端填错网段不该让服务端起不来；但也绝不能
+// 静默跳过 —— 用户会以为该网段已生效。
+func peerCIDRIssues(peers []domain.Peer) []domain.Issue {
+	var iss []domain.Issue
+	for _, p := range peers {
+		if !p.Enabled || p.RevokedAt != nil {
+			continue
+		}
+		for _, c := range p.AllowedCIDRs {
+			if c.IsValid() {
+				continue
+			}
+			iss = append(iss, domain.Issue{
+				Field: "peers.allowed_cidrs", Code: "PEER_CIDR_INVALID", Severity: domain.SeverityWarning,
+				Message: "对端 " + p.Name + " 有一个非法的远端网段，已跳过（不会写进 AllowedIPs，也不会生成主表路由）",
+				Hint:    "改成合法的 CIDR，例如 192.168.50.0/24",
+			})
+		}
+	}
+	return iss
+}
+
+// SiteRoutes 生成服务端的站点主表路由命令序列：**先撤销、后铺设**。
 //
-// /32 不产生路由：那是隧道内地址，由接口自己所在的网段覆盖（wg-quick 的 Address）。
-// 用 `route replace` 而不是 `route add`：重复 apply 必须幂等（add 会 EEXIST 失败）。
-func SiteRoutes(peers []domain.Peer, iface string) []exec.Command {
+// 铺设：每个非 /32 的启用对端子网一条 `ip -4 route replace <cidr> dev <iface> table main`
+// （幂等：重复 apply 不会 EEXIST）。
+//
+// 撤销（I3）：`prev`（= 上一代已生效的集合，由 spec.PrevSiteCIDRs 持久化）里存在、
+// 而本代不再宣告的网段必须撤掉 —— 否则删对端/改网段之后，旧 `route replace` 残留在
+// main 表，把整个网段吸进一个不再有对端的隧道（黑洞，现象是"远端局域网访问超时"）。
+//
+// 为什么用 `route flush to <cidr>` 而不是 `route del <cidr>`：本项目的命令走
+// control.Applier，**非零退出码 = 整次 apply 失败**（exec.Command 上没有 ExpectAbsent
+// 这个通道）。`ip route del` 在"路由本就不存在"时返回 2（RTNETLINK: No such process），
+// 而这种情形很常见：重启后 wg-quick up 重建接口，内核已经把 dev 绑定的旧路由回收了，
+// 此时 del 会失败 ⇒ apply 永久失败（livelock）。`ip route flush to <cidr> dev <iface>
+// table main` 是 `del` 的幂等等价物：没有匹配路由时退出 0。语义上仍只碰
+// 「该目的网段 + 该接口 + main 表」，与 ExpectAbsent 想表达的完全一致。
+//
+// 顺序：先撤后铺。先撤让"不再属于本代的网段"立刻停止被吸入隧道；再铺保证当前网段
+// 一条不缺。归并使用 domain.MergeCIDRs（唯一实现，与 policy.MergePrefixes 同源）。
+func SiteRoutes(peers []domain.Peer, iface string, prev []netip.Prefix) []exec.Command {
+	cur := domain.MergeCIDRs(siteCIDRs(peers))
+	stale := make([]netip.Prefix, 0, len(prev))
+	for _, old := range domain.MergeCIDRs(prev) {
+		if old.Bits() >= 32 {
+			continue // 上一代的 /32 从来没铺成站点路由，也不需要撤
+		}
+		if containsPrefix(cur, old) {
+			continue
+		}
+		stale = append(stale, old)
+	}
+
+	out := make([]exec.Command, 0, len(stale)+len(cur))
+	for _, old := range stale {
+		out = append(out, exec.Command{
+			Argv:    []string{ipBin, "-4", "route", "flush", "to", old.String(), "dev", iface, "table", "main"},
+			Timeout: ipRouteTimeout,
+		})
+	}
+	for _, c := range cur {
+		out = append(out, exec.Command{
+			Argv:    []string{ipBin, "-4", "route", "replace", c.String(), "dev", iface, "table", "main"},
+			Timeout: ipRouteTimeout,
+		})
+	}
+	return out
+}
+
+// siteCIDRs 收集本代要铺的站点网段（启用、未吊销、合法 IPv4、非 /32），归并后返回。
+func siteCIDRs(peers []domain.Peer) []netip.Prefix {
 	var cidrs []netip.Prefix
 	for _, p := range peers {
 		if !p.Enabled || p.RevokedAt != nil {
 			continue
 		}
 		for _, c := range p.AllowedCIDRs {
-			if c.IsValid() && c.Bits() < 32 {
-				cidrs = append(cidrs, c)
+			if !c.IsValid() || !c.Addr().Is4() || c.Bits() >= 32 {
+				continue
 			}
+			cidrs = append(cidrs, c)
 		}
 	}
-	merged := domain.MergeCIDRs(cidrs)
-	out := make([]exec.Command, 0, len(merged))
-	for _, c := range merged {
-		out = append(out, exec.Command{
-			Argv:    []string{ipBin, "-4", "route", "replace", c.String(), "dev", iface},
-			Timeout: ipRouteTimeout,
-		})
+	return cidrs
+}
+
+// containsPrefix 报告 cur 里是否已有与 old 相等的前缀（归并后两者都无包含冗余）。
+func containsPrefix(cur []netip.Prefix, old netip.Prefix) bool {
+	for _, c := range cur {
+		if c == old {
+			return true
+		}
 	}
-	return out
+	return false
 }
 
 // anySitePeer 判定是否存在「站点类型且带非 /32 网段」的启用对端。

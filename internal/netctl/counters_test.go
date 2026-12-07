@@ -32,6 +32,12 @@ func TestParseNftJSONCounters(t *testing.T) {
 	if got[0].Comment != "guard:management" || got[0].Packets != 12345 || got[0].Bytes != 9876543 {
 		t.Fatalf("%+v", got[0])
 	}
+	// I2：有 counter 语句 ⇒ Present=true（否则无法与"渲染漏了 counter"区分）。
+	for _, c := range got {
+		if !c.Present {
+			t.Fatalf("every golden rule has a counter statement: %+v", c)
+		}
+	}
 	if got[1].Comment != "pol_a1b2c3d4:hop1" || got[1].Chain != "mark_out" {
 		t.Fatalf("%+v", got[1])
 	}
@@ -77,6 +83,10 @@ func TestParseNftJSONCountersMissingCounterIsZero(t *testing.T) {
 	}
 	if len(got) != 1 || got[0].Comment != "pol_no_counter:hop1" || got[0].Packets != 0 || got[0].Bytes != 0 {
 		t.Fatalf("%+v", got)
+	}
+	// I2 的核心：Present=false 才能把"漏了 counter"与"0 包数"分开。
+	if got[0].Present {
+		t.Fatalf("rule without counter must have Present=false: %+v", got[0])
 	}
 }
 
@@ -209,5 +219,80 @@ func TestLoaderCounters(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "nft json") {
 		t.Fatalf("error must name the failing source: %v", err)
+	}
+}
+
+// I1：`nft -j list table` 的权限错误**不能**被当成"表不存在"。
+//
+// 两种情况必须分开：表不存在 = 未观测（正常）；权限不足 = 环境故障（返回 error）。
+// 混为一谈时 UI 显示"没有任何流量"，而真因是能力集没给 —— 排障方向完全错了。
+func TestLoaderCountersPermissionIsError(t *testing.T) {
+	root := t.TempDir()
+	ex := exec.NewDryRun(root)
+	l := NewLoader(ex, filepath.Join(root, "run"))
+	argv := []string{nftBin, "-j", "list", "table", "inet", tableName}
+
+	// ① 表不存在：未观测，但不是错误。
+	ex.SetRunOutput(argv, exec.Result{ExitCode: 1,
+		Stderr: "Error: Could not process rule: No such file or directory"})
+	if got, observed, err := l.Counters(context.Background()); err != nil || observed || got != nil {
+		t.Fatalf("absent table must be unobserved, not an error: got=%+v obs=%v err=%v", got, observed, err)
+	}
+	// ② 权限不足：必须是错误（且不是"未观测"）。
+	for _, stderr := range []string{
+		"Error: Could not process rule: Operation not permitted",
+		"Error: Permission denied (you must be root)",
+	} {
+		ex.SetRunOutput(argv, exec.Result{ExitCode: 1, Stderr: stderr})
+		got, observed, err := l.Counters(context.Background())
+		if err == nil || observed || got != nil {
+			t.Fatalf("permission error must fail loudly (%q): got=%+v obs=%v err=%v", stderr, got, observed, err)
+		}
+		if !strings.Contains(err.Error(), "权限") && !strings.Contains(err.Error(), "permission") {
+			t.Fatalf("error must name the cause: %v", err)
+		}
+	}
+	// ③ 其它非零退出码同样不许被吞成"没有计数器"。
+	ex.SetRunOutput(argv, exec.Result{ExitCode: 1, Stderr: "Error: syntax error, unexpected newline"})
+	if _, observed, err := l.Counters(context.Background()); err == nil || observed {
+		t.Fatalf("unexpected non-zero exit must fail: obs=%v err=%v", observed, err)
+	}
+}
+
+// I7：站点网段铺在 main 表，必须能被观测到（只取 dev 属于 fnv-* 的条目）。
+func TestLoaderMainRoutes(t *testing.T) {
+	root := t.TempDir()
+	ex := exec.NewDryRun(root)
+	l := NewLoader(ex, filepath.Join(root, "run"))
+	argv := []string{ipBin, "-4", "-j", "route", "show", "table", "main"}
+
+	// 未注入 ⇒ 未观测（不是"没有路由"）。
+	if got, obs, err := l.MainRoutes(context.Background()); err != nil || obs || len(got) != 0 {
+		t.Fatalf("uninjected: %+v %v %v", got, obs, err)
+	}
+	ex.SetRunOutput(argv, exec.Result{Stdout: `[
+	 {"dst":"default","gateway":"192.168.10.1","dev":"eth0","protocol":"dhcp"},
+	 {"dst":"192.168.50.0/24","dev":"fnv-wg3","protocol":"boot"},
+	 {"dst":"172.20.0.0/24","dev":"fnv-wg4","protocol":"boot"}
+	]`})
+	got, obs, err := l.MainRoutes(context.Background())
+	if err != nil || !obs {
+		t.Fatalf("obs=%v err=%v", obs, err)
+	}
+	if len(got) != 2 {
+		t.Fatalf("only fnv-* routes are ours: %+v", got)
+	}
+	if got[0].Dst != "192.168.50.0/24" || got[0].Dev != "fnv-wg3" || got[0].Table != tableMainNumber {
+		t.Fatalf("%+v", got[0])
+	}
+	// 权限不足必须报错（I1 同一条裁定）。
+	ex.SetRunOutput(argv, exec.Result{ExitCode: 1, Stderr: "RTNETLINK answers: Operation not permitted"})
+	if _, _, err := l.MainRoutes(context.Background()); err == nil {
+		t.Fatal("permission error must not be swallowed")
+	}
+	// 畸形 JSON 显式失败。
+	ex.SetRunOutput(argv, exec.Result{Stdout: `[{"dst":`})
+	if _, _, err := l.MainRoutes(context.Background()); err == nil {
+		t.Fatal("malformed json must fail explicitly")
 	}
 }

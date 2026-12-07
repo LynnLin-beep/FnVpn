@@ -23,7 +23,17 @@ type WGServerSpec struct {
 	MTU          int          `json:"mtu"`
 	DNS          []netip.Addr `json:"dns,omitempty"`
 	PrivateKey   string       `json:"private_key"`
-	NoMasquerade bool         `json:"no_masquerade,omitempty"` // P2 site-to-site 使用，P1 仅存储
+	NoMasquerade bool         `json:"no_masquerade,omitempty"` // 站点到站点：对端自己知道回程路由
+	// PrevSiteCIDRs 是**上一代已生效**的站点主表路由集合（装配层在 apply 成功后回写）。
+	//
+	// 为什么存在：删对端 / 把某网段从 AllowedCIDRs 里去掉之后，上一代铺在 main 表的
+	// `route replace <cidr> dev fnv-*` 不会自己消失 —— 它会把整个网段吸进一个不再有
+	// 对端的隧道（黑洞，且现象是"远端局域网访问超时"，极难归因）。Plan 用这份历史
+	// 算出「上一代有、本代没有」的网段并生成撤销命令，因此它必须**随 profile 持久化**
+	// （spec 本身就是加密落库的 JSON blob，不需要额外的表结构）。
+	//
+	// 空值 = 没有历史（首次 apply / 老版本升级）：此时不产生任何撤销命令。
+	PrevSiteCIDRs []netip.Prefix `json:"prev_site_cidrs,omitempty"`
 }
 
 func (WGServerSpec) Protocol() Protocol { return ProtoWireGuard }
@@ -166,81 +176,139 @@ func hostOK(host string) bool {
 
 // ---------- 站点到站点（P2 T14） ----------
 
+// 站点到站点的冲突码（对外契约）。
+//
+//   - CIDR_OVERLAP：本机 LAN ⟷ 远端站点子网（会把局域网含管理面打进站点）。
+//   - S2S_CIDR_CONFLICT：远端 ⟷ 远端（两个站点/两条隧道宣告同一网段，双向冲突）。
+//
+// 一个冲突**只发一个码**（I5）：早期实现给远端⟷远端同时发两个码，UI 上一条冲突显示两遍，
+// 且"哪个码才是判据"说不清。现在按冲突的两侧归类，消费方按码分支即可。
+const (
+	CodeCIDROverlap     = "CIDR_OVERLAP"
+	CodeS2SCIDRConflict = "S2S_CIDR_CONFLICT"
+)
+
+// maxSiteConflicts 是一次校验最多返回多少条冲突（I5 的噪声上界）。
+//
+// 20 条足够让人看清"哪几段撞了"，又不会让一个 200 对端的 profile 把 API 响应/事件表
+// 冲爆。超出后被截断的冲突不再逐条列出（消息里带"已截断"，不假装只有 20 条）。
+const maxSiteConflicts = 20
+
+// peerIdentity 返回对端的身份键（I4：用 PublicKey，而不是 Name）。
+//
+// 为什么不能用 Name：不同 profile 下同名对端（运维常写 "bj-office"）会被误判成
+// "同一个对端"，于是两个站点抢同一网段这种真冲突被静默放过。公钥在 WireGuard 里
+// 全局唯一，才是"这是哪个对端"的正确答案。
+// 退化顺序（老数据/测试可能没填公钥）：PublicKey → ID → Name|ProfileID。
+func peerIdentity(p Peer) string {
+	switch {
+	case p.PublicKey != "":
+		return "key:" + p.PublicKey
+	case p.ID != "":
+		return "id:" + p.ID
+	default:
+		return "name:" + p.Name + "|profile:" + p.ProfileID
+	}
+}
+
 // SiteConflict 做站点到站点的**双向**网段冲突检查：本地 LAN ⟷ 对端子网、对端 ⟷ 对端。
 //
 // 为什么必须在 apply 前拦：主表路由一旦把 192.168.10.0/24 指向隧道，整个局域网
 // （含管理面）会被打进站点，且现象是「突然全断」而不是「这条不通」—— 事后极难归因。
 //
-// 两个 Issue code：
-//   - CIDR_OVERLAP：通用冲突（本机 LAN 撞对端子网、两个对端抢同一网段）。brief 冻结的码。
-//   - S2S_CIDR_CONFLICT：只在**双向**（两个站点对端都宣告同一网段/其子段）时额外附加。
-//     两端都宣告同一段意味着「谁先到谁通」，后到的那条是黑洞，必须让 S2S 流水线能按
-//     自己的码单独识别（批量 Requirement 的语义），因此两个码都发：一个条件、两种契约。
+// 语义（I5）：
+//   - 本机 LAN ⟷ 远端 ⇒ 一个 CIDR_OVERLAP；
+//   - 远端 ⟷ 远端（不同身份）⇒ 一个 S2S_CIDR_CONFLICT；
+//   - **按冲突网段去重**：3 个对端都宣告 192.168.50.0/24 只报 1 条（不是 3 条）；
+//   - 最多 maxSiteConflicts 条，超出截断并明说。
 //
 // 只检查**启用且未吊销**的对端：停用/吊销的对端不参与渲染，也不该拦住 apply。
-// 同一对端自己内部的包含关系（192.168.50.0/24 与 .128/25）不算冲突（校验的是"谁宣告"，
-// 不是"宣告得是否啰嗦"）；重复宣告同一网段的对端由 Planner 归并。
+// 同一对端自己内部的父/子段（.0/24 与 .128/25）不算冲突（校验的是"谁宣告"，不是
+// "宣告得是否啰嗦"）。
 func SiteConflict(localCIDRs []netip.Prefix, peers []Peer) []Issue {
 	type claim struct {
-		name    string
-		profile string
-		p       netip.Prefix
+		id, name, profile string
+		p                 netip.Prefix
 	}
 	var claims []claim
 	for _, p := range peers {
 		if !p.Enabled || p.RevokedAt != nil {
 			continue
 		}
+		id := peerIdentity(p)
 		for _, c := range p.AllowedCIDRs {
 			if !c.IsValid() {
 				continue
 			}
-			claims = append(claims, claim{name: p.Name, profile: p.ProfileID, p: c})
+			claims = append(claims, claim{id: id, name: p.Name, profile: p.ProfileID, p: c})
 		}
 	}
 
 	var iss []Issue
-	// ① 本机 LAN ⟷ 对端子网：最危险的一类（会把管理面自己打进隧道）。
+	seen := map[string]bool{}
+	truncated := false
+	add := func(code, subnet, msg, hint string) {
+		key := code + "|" + subnet
+		if seen[key] {
+			return // 同一网段的多对冲突只报一次
+		}
+		if len(iss) >= maxSiteConflicts {
+			truncated = true
+			return
+		}
+		seen[key] = true
+		iss = append(iss, Issue{Field: "peers.allowed_cidrs", Code: code, Severity: SeverityError,
+			Message: msg, Hint: hint})
+	}
+
+	// ① 本机 LAN ⟷ 远端：最危险的一类（会把管理面自己打进隧道）。
 	for _, c := range claims {
 		for _, l := range localCIDRs {
 			if !PrefixesOverlap(l, c.p) {
 				continue
 			}
-			iss = append(iss, Issue{
-				Field: "peers.allowed_cidrs", Code: "CIDR_OVERLAP", Severity: SeverityError,
-				Message: "站点 " + c.name + " 的子网 " + c.p.String() + " 与本机 LAN " + l.String() + " 冲突，会切断局域网访问",
-				Hint:    "把该站点远端网段改成不重叠的地址段，或先调整本机 LAN",
-			})
+			add(CodeCIDROverlap, c.p.String(),
+				"站点 "+c.name+" 的子网 "+c.p.String()+" 与本机 LAN "+l.String()+" 冲突，会切断局域网访问",
+				"把该站点远端网段改成不重叠的地址段，或先调整本机 LAN")
 		}
 	}
-	// ② 对端 ⟷ 对端：两个站点（可能是两个 profile / 两条 tunnel）抢同一远端网段。
-	// 同名的两条 claim 是同一个对端自己的两个网段，不参与这一维（见上面的说明）。
+	// ② 远端 ⟷ 远端：两个站点（可能是两个 profile / 两条 tunnel）抢同一远端网段。
+	// 同身份的两条 claim 是同一个对端自己的两个网段，不参与这一维。
 	for i := 0; i < len(claims); i++ {
 		for j := i + 1; j < len(claims); j++ {
-			if claims[i].name == claims[j].name {
+			if claims[i].id == claims[j].id {
 				continue
 			}
 			if !PrefixesOverlap(claims[i].p, claims[j].p) {
 				continue
 			}
-			iss = append(iss, Issue{
-				Field: "peers.allowed_cidrs", Code: "CIDR_OVERLAP", Severity: SeverityError,
-				Message: "站点 " + claims[i].name + " 的 " + claims[i].p.String() +
-					" 与 " + claims[j].name + " 的 " + claims[j].p.String() + " 重叠",
-				Hint: "两个站点的远端网段必须互不重叠",
-			})
-			// 双向冲突（两侧都宣告同一网段）额外用一个 S2S 专属码标记：主表路由只能
-			// 指向一条隧道，先下发的那条会把另一条变成黑洞。
-			iss = append(iss, Issue{
-				Field: "peers.allowed_cidrs", Code: "S2S_CIDR_CONFLICT", Severity: SeverityError,
-				Message: "站点到站点双向网段冲突：站点 " + claims[i].name + "（" + claims[i].profile +
-					"）与 " + claims[j].name + "（" + claims[j].profile + "）都宣告了 " +
-					claims[i].p.String() + " / " + claims[j].p.String(),
-				Hint: "两端各自宣告的远端子网必须互不重叠，否则只有先下发的那条能通",
-			})
+			add(CodeS2SCIDRConflict, conflictSubnet(claims[i].p, claims[j].p),
+				"站点到站点双向网段冲突：站点 "+claims[i].name+"（"+claims[i].profile+"）的 "+
+					claims[i].p.String()+" 与 "+claims[j].name+"（"+claims[j].profile+"）的 "+
+					claims[j].p.String()+" 重叠，主表路由只能指向一条隧道",
+				"两端各自宣告的远端子网必须互不重叠，否则只有先下发的那条能通")
 		}
 	}
+	if truncated {
+		iss = append(iss, Issue{Field: "peers.allowed_cidrs", Code: CodeS2SCIDRConflict,
+			Severity: SeverityError,
+			Message:  "还有更多网段冲突未逐条列出（展示上限 20 条），请先修掉上面的冲突",
+			Hint:     "两个站点的远端网段必须互不重叠"})
+	}
 	return iss
+}
+
+// conflictSubnet 返回一处远端⟷远端冲突的**去重键**：重叠里更具体的那个前缀。
+//
+// 用更具体的一侧（例如 /24 与 /25 重叠时取 /25）作为键，才能让"同一段被多方宣告"
+// 收敛成一条；返回具体一侧也让消息里的网段最短、最容易定位。
+func conflictSubnet(a, b netip.Prefix) string {
+	switch {
+	case a.Bits() >= b.Bits():
+		return a.String()
+	default:
+		return b.String()
+	}
 }
 
 // PrefixesOverlap 报告两前缀是否相交（互为包含即相交）。

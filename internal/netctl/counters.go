@@ -21,6 +21,12 @@ type RuleCounter struct {
 	Comment string
 	Packets int64
 	Bytes   int64
+	// Present 表示这条规则**真的有 counter 语句**（I2）。
+	//
+	// 为什么不能只看 Packets==0：0 包数是一条真实的观测（规则命中过但为 0，或刚装载），
+	// 而"渲染漏了 counter"是**我们的缺陷**。两者在数据上完全一样，只有这个布尔能把它们
+	// 分开：Present=false ⇒ 观测面必须报"counter missing"，而不是显示成"流量为 0"。
+	Present bool
 }
 
 // nftJSON 是 `nft -j list table inet fnosvpn` 的最小形状。
@@ -79,7 +85,7 @@ func ParseNftJSONCounters(raw []byte) ([]RuleCounter, error) {
 		}
 		for _, e := range item.Rule.Expr {
 			if e.Counter != nil {
-				rc.Packets, rc.Bytes = e.Counter.Packets, e.Counter.Bytes
+				rc.Packets, rc.Bytes, rc.Present = e.Counter.Packets, e.Counter.Bytes, true
 			}
 		}
 		out = append(out, rc)
@@ -89,19 +95,34 @@ func ParseNftJSONCounters(raw []byte) ([]RuleCounter, error) {
 
 // Counters 采集当前规则集的每条规则计数器。第二个返回值 = observed。
 //
-// 三种"没有数据"的情形刻意区分开：
-//   - 表还不存在（rc≠0）→ (nil,false,nil)：首次 apply 前的正常状态，**不是错误**；
+// 四种"没有数据"的情形刻意区分开（I1）：
+//   - **表不存在**（rc≠0 且 stderr 命中 `No such`/`does not exist`，且不是权限类）
+//     → (nil,false,nil)：首次 apply 前的正常状态，**不是错误**；
+//   - **权限不足**（rc≠0 且 stderr 命中 `Permission denied`/`Operation not permitted`）
+//     → (nil,false,err)：我们看不到计数器，这是一次**环境故障**，绝不能被折算成
+//     "表不存在"（否则 UI 会显示"没有流量"，而真因是能力集没给）；
 //   - DryRun 未注入输出（空 stdout + rc=0）→ (nil,false,nil)：我们没看，不是"零流量"；
 //   - 拿到了输出但解析不了 → (nil,false,err)：显式失败，调用方必须把原因透出去。
 //
-// 绝不把任何一种折算成"计数器全 0 且成功"。
+// 其余非零退出码同样返回 error（fail-closed）：除了"表不存在"以外，任何失败都意味着
+// 我们没能完成这次观测，不该被当成"没有计数器"。
 func (l *Loader) Counters(ctx context.Context) ([]RuleCounter, bool, error) {
-	res, err := l.runRaw(ctx, []string{nftBin, "-j", "list", "table", "inet", tableName}, nftTimeout)
+	argv := []string{nftBin, "-j", "list", "table", "inet", tableName}
+	res, err := l.runRaw(ctx, argv, nftTimeout)
 	if err != nil {
 		return nil, false, fmt.Errorf("netctl: counters: %w", err)
 	}
 	if res.ExitCode != 0 {
-		return nil, false, nil // 表还不存在：不是错误（与 Snapshot 的"表不存在"同一判据）
+		switch {
+		case absentStderr(res.Stderr):
+			return nil, false, nil // 表还不存在：不是错误
+		case deniedStderr(res.Stderr):
+			return nil, false, fmt.Errorf("netctl: counters: nft list table inet %s: 权限不足: %s",
+				tableName, stderrOrNone(res.Stderr))
+		default:
+			return nil, false, fmt.Errorf("netctl: counters: nft list table inet %s: exit %d: stderr: %s",
+				tableName, res.ExitCode, stderrOrNone(res.Stderr))
+		}
 	}
 	if strings.TrimSpace(res.Stdout) == "" {
 		return nil, false, nil // DryRun 未注入：未观测
@@ -111,6 +132,59 @@ func (l *Loader) Counters(ctx context.Context) ([]RuleCounter, bool, error) {
 		return nil, false, err
 	}
 	return got, true, nil
+}
+
+// MainRoute 是主表（main）里的一条路由，只用于**站点到站点**的观测（I7）。
+//
+// 站点网段不进任何自有路由表：它们是 `ip -4 route replace <cidr> dev fnv-*` 铺在 main 里的。
+// 因此"远端网段到底有没有被指向隧道"只能从 main 表观测 —— 只看自有表 1001.. 会得到
+// "站点路由不存在"的假象。
+type MainRoute struct {
+	Dst   string // "default" 或前缀
+	Dev   string
+	Table int
+}
+
+// MainRoutes 采集 main 表里**属于我们接口**的路由（dev 以 fnv- 开头）。
+//
+// 只过滤 dev 前缀、不改写任何东西：别人的 main 路由不是我们的观测面（也不该进 UI）。
+// observed=false 的三种情形与 Counters 同构（表不存在/DryRun 未注入/权限不足），
+// 其中权限不足返回 error（I1 同一条裁定：环境故障不许被吞成"没有路由"）。
+func (l *Loader) MainRoutes(ctx context.Context) ([]MainRoute, bool, error) {
+	argv := []string{ipBin, "-4", "-j", "route", "show", "table", "main"}
+	res, err := l.runRaw(ctx, argv, ipTimeout)
+	if err != nil {
+		return nil, false, fmt.Errorf("netctl: main routes: %w", err)
+	}
+	if res.ExitCode != 0 {
+		if deniedStderr(res.Stderr) {
+			return nil, false, fmt.Errorf("netctl: main routes: 权限不足: %s", stderrOrNone(res.Stderr))
+		}
+		return nil, false, nil
+	}
+	if strings.TrimSpace(res.Stdout) == "" {
+		return nil, false, nil
+	}
+	recs, perr := parseRouteJSON(res.Stdout, tableMainNumber)
+	if perr != nil {
+		return nil, false, fmt.Errorf("netctl: main routes: parse: %w", perr)
+	}
+	out := make([]MainRoute, 0, len(recs))
+	for _, r := range recs {
+		if !strings.HasPrefix(r.Dev, tunnelIfacePrefix) {
+			continue
+		}
+		dst := r.Dst
+		if dst == "" {
+			dst = "default"
+		}
+		table := r.Table
+		if table == 0 {
+			table = tableMainNumber
+		}
+		out = append(out, MainRoute{Dst: dst, Dev: r.Dev, Table: table})
+	}
+	return out, true, nil
 }
 
 // IfaceCounters 是一个网络接口的累计字节数。

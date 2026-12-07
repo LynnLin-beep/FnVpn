@@ -2,6 +2,7 @@ package domain_test
 
 import (
 	"net/netip"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -58,24 +59,24 @@ func TestSiteConflictDetectsPeerPeerCollision(t *testing.T) {
 		sitePeer("sh", "prof_bbbbbbbb", "192.168.50.128/25"),
 	}
 	iss := domain.SiteConflict(nil, peers)
-	if !domain.HasErrors(iss) || iss[0].Code != "CIDR_OVERLAP" {
+	if !domain.HasErrors(iss) {
 		t.Fatalf("%+v", iss)
 	}
-	// 双向冲突（两侧都宣告同一网段/其子段）必须能按 S2S 专属码单独识别。
-	var sawS2S bool
-	for _, i := range iss {
-		if i.Code == "S2S_CIDR_CONFLICT" {
-			sawS2S = true
-			if !strings.Contains(i.Message, "192.168.50.0/24") && !strings.Contains(i.Message, "192.168.50.128/25") {
-				t.Fatalf("%+v", i)
-			}
-			if !strings.Contains(i.Message, "prof_aaaaaaaa") || !strings.Contains(i.Message, "prof_bbbbbbbb") {
-				t.Fatalf("S2S issue must name both sides' profiles: %+v", i)
-			}
+	// I5：远端⟷远端**只发一个码**（S2S_CIDR_CONFLICT），不再额外附 CIDR_OVERLAP。
+	if len(iss) != 1 {
+		t.Fatalf("one conflict must yield exactly one issue, got %d: %+v", len(iss), iss)
+	}
+	if iss[0].Code != "S2S_CIDR_CONFLICT" {
+		t.Fatalf("%+v", iss[0])
+	}
+	// 消息里必须点名两侧归属（站点名 + profileID）与被撞的网段。
+	for _, want := range []string{"bj", "sh", "prof_aaaaaaaa", "prof_bbbbbbbb"} {
+		if !strings.Contains(iss[0].Message, want) {
+			t.Fatalf("message must name %q: %+v", want, iss[0])
 		}
 	}
-	if !sawS2S {
-		t.Fatalf("bidirectional conflict must carry S2S_CIDR_CONFLICT: %+v", iss)
+	if !strings.Contains(iss[0].Message, "192.168.50") {
+		t.Fatalf("%+v", iss[0])
 	}
 }
 
@@ -90,19 +91,87 @@ func TestSiteConflictDetectsCrossProfileDuplicate(t *testing.T) {
 	if !domain.HasErrors(iss) {
 		t.Fatalf("duplicate remote subnet across two profiles must be rejected: %+v", iss)
 	}
-	if got := codesOf(iss); len(got) < 2 {
-		t.Fatalf("want both CIDR_OVERLAP and S2S_CIDR_CONFLICT, got %v", got)
+	// I5：一个冲突一个码。
+	if got := codesOf(iss); len(got) != 1 || got[0] != "S2S_CIDR_CONFLICT" {
+		t.Fatalf("want exactly one S2S_CIDR_CONFLICT, got %v", got)
 	}
-	var msg string
-	for _, i := range iss {
-		if i.Code == "S2S_CIDR_CONFLICT" {
-			msg = i.Message
-		}
+	if !strings.Contains(iss[0].Message, "172.20.0.0/16") {
+		t.Fatalf("conflict must name the duplicated subnet: %+v", iss[0])
 	}
-	if !strings.Contains(msg, "172.20.0.0/16") {
-		t.Fatalf("conflict must name the duplicated subnet: %q", msg)
+	if !strings.Contains(iss[0].Message, "prof_cccccccc") {
+		t.Fatalf("conflict must name the peer's profile: %+v", iss[0])
 	}
 }
+
+// I4：对端身份用 PublicKey 而不是 Name —— 跨 profile 同名对端不许被当成同一个。
+func TestSiteConflictIdentityIsPublicKeyNotName(t *testing.T) {
+	const keyA = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+	const keyB = "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB="
+	// 同名、不同公钥、不同 profile：两个真对端抢同一网段 → 必须报冲突。
+	same := []domain.Peer{
+		{Name: "bj-office", ProfileID: "prof_aaaaaaaa", Kind: domain.PeerSite, Enabled: true,
+			PublicKey: keyA, AllowedCIDRs: []netip.Prefix{pfx("192.168.50.0/24")}},
+		{Name: "bj-office", ProfileID: "prof_cccccccc", Kind: domain.PeerSite, Enabled: true,
+			PublicKey: keyB, AllowedCIDRs: []netip.Prefix{pfx("192.168.50.0/24")}},
+	}
+	if iss := domain.SiteConflict(nil, same); !domain.HasErrors(iss) {
+		t.Fatalf("same name + different public key must still be a conflict: %+v", iss)
+	}
+	// 同一公钥（同一个对端）在两个 profile 下重复登记：不是"两个站点抢网段"。
+	sameKey := []domain.Peer{
+		{Name: "bj-a", ProfileID: "prof_aaaaaaaa", Kind: domain.PeerSite, Enabled: true,
+			PublicKey: keyA, AllowedCIDRs: []netip.Prefix{pfx("192.168.50.0/24")}},
+		{Name: "bj-b", ProfileID: "prof_cccccccc", Kind: domain.PeerSite, Enabled: true,
+			PublicKey: keyA, AllowedCIDRs: []netip.Prefix{pfx("192.168.50.128/25")}},
+	}
+	if iss := domain.SiteConflict(nil, sameKey); domain.HasErrors(iss) {
+		t.Fatalf("same public key = same peer, not a conflict: %+v", iss)
+	}
+}
+
+// I5：同一网段被 3 个对端宣告 → 只报 1 条（按网段去重，不是 O(n²) 堆叠）。
+func TestSiteConflictDedupesBySubnet(t *testing.T) {
+	peers := []domain.Peer{
+		sitePeer("a", "prof_a", "192.168.50.0/24"),
+		sitePeer("b", "prof_b", "192.168.50.0/24"),
+		sitePeer("c", "prof_c", "192.168.50.0/24"),
+	}
+	for i := range peers {
+		peers[i].PublicKey = "KEY" + peers[i].Name + "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+	}
+	iss := domain.SiteConflict(nil, peers)
+	if len(iss) != 1 || iss[0].Code != "S2S_CIDR_CONFLICT" {
+		t.Fatalf("3 peers announcing the same subnet must yield exactly 1 issue: %+v", iss)
+	}
+	// 本机 LAN 维度的去重同理：同一远端网段撞多个 local 前缀只报一次。
+	local := []netip.Prefix{pfx("10.0.0.0/8"), pfx("10.20.0.0/16")}
+	one := []domain.Peer{sitePeer("a", "prof_a", "10.20.30.0/24")}
+	if iss := domain.SiteConflict(local, one); len(iss) != 1 || iss[0].Code != "CIDR_OVERLAP" {
+		t.Fatalf("local-side dedupe: %+v", iss)
+	}
+}
+
+// I5：条数上界 20（超出截断并明说，不假装只有 20 条）。
+func TestSiteConflictCapsIssueCount(t *testing.T) {
+	var peers []domain.Peer
+	for i := 0; i < 30; i++ {
+		p := sitePeer("p", "prof_"+string(rune('a'+i%26)), "10."+itoa(i)+".0.0/16")
+		p.PublicKey = "KEY" + itoa(i) + "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+		peers = append(peers, p)
+	}
+	iss := domain.SiteConflict([]netip.Prefix{pfx("10.0.0.0/8")}, peers)
+	if len(iss) > 21 { // 20 条冲突 + 1 条截断说明
+		t.Fatalf("too many issues: %d", len(iss))
+	}
+	if len(iss) != 21 {
+		t.Fatalf("want 20 conflicts + 1 truncation note, got %d", len(iss))
+	}
+	if !strings.Contains(iss[len(iss)-1].Message, "未逐条列出") {
+		t.Fatalf("truncation must be explicit: %+v", iss[len(iss)-1])
+	}
+}
+
+func itoa(i int) string { return strconv.Itoa(i) }
 
 // 隧道网段（10.181.0.0/24）与站点网段不冲突时必须放行。
 func TestSiteConflictAllowsDisjoint(t *testing.T) {
