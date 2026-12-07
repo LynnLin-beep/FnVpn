@@ -312,3 +312,35 @@ func extractPrintedPassword(t *testing.T, out string) string {
 	}
 	return ""
 }
+
+// TrustProxy 必须真的接到 API 层：开启后 X-Forwarded-For 才成为限流/锁定的键。
+//
+// 判据是"换了 XFF 就换了身份"：同一个伪造 XFF 连续失败 5 次会被锁；
+// 换一个 XFF 用正确口令能登录。若 cfg.TrustProxy 没传下去，两次都会以
+// RemoteAddr 为键 —— 第二个请求就会收到 429。
+func TestBuildWiresTrustProxyToAPI(t *testing.T) {
+	cfg := testConfig(t)
+	cfg.DevAdminPassword = "pw-123456"
+	cfg.TrustProxy = true
+	a, err := build(context.Background(), cfg, quietLogger(), io.Discard)
+	if err != nil {
+		t.Fatalf("build: %v", err)
+	}
+	defer func() { _ = a.Close() }()
+
+	attempt := func(xff, pw string) int {
+		return doJSON(t, a.Handler, "POST", "/api/v1/auth/login",
+			map[string]string{"password": pw}, map[string]string{"X-Forwarded-For": xff}).Code
+	}
+	for i := 0; i < 5; i++ {
+		if code := attempt("9.9.9.9", "bad"); code != http.StatusUnauthorized {
+			t.Fatalf("attempt %d: want 401, got %d", i, code)
+		}
+	}
+	if code := attempt("9.9.9.9", "pw-123456"); code != http.StatusTooManyRequests {
+		t.Fatalf("lock key must be the XFF address, got %d", code)
+	}
+	if code := attempt("8.8.8.8", "pw-123456"); code != http.StatusOK {
+		t.Fatalf("another XFF must not be locked (TrustProxy not wired?), got %d", code)
+	}
+}

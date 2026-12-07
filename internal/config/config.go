@@ -18,6 +18,13 @@ type Config struct {
 	LogLevel         string `toml:"log_level"`
 	MasterKeyPath    string `toml:"master_key_path"`
 	DevAdminPassword string `toml:"dev_admin_password"`
+
+	// TrustProxy 表示管理服务是否部署在可信反向代理之后（决定是否采信 X-Forwarded-For）。
+	//
+	// 默认 false：XFF 是客户端完全可控的头，直连场景下采信它等于让攻击者每次请求
+	// 换一个源 IP —— "5 次失败锁定"与"20 次/分钟限流"会同时失效。
+	// 只有确认前面是自己可控的代理时才开。
+	TrustProxy bool `toml:"trust_proxy"`
 }
 
 func Default() Config {
@@ -42,6 +49,7 @@ func Load(args []string) (Config, error) {
 	fs.StringVar(&cfg.ExecRoot, "exec-root", cfg.ExecRoot, "dry-run shadow root")
 	fs.StringVar(&cfg.LogLevel, "log-level", cfg.LogLevel, "debug|info|warn|error")
 	fs.StringVar(&cfg.MasterKeyPath, "master-key", cfg.MasterKeyPath, "master key path")
+	fs.BoolVar(&cfg.TrustProxy, "trust-proxy", cfg.TrustProxy, "trust X-Forwarded-For (behind your own proxy)")
 	if err := fs.Parse(args); err != nil {
 		return Config{}, err
 	}
@@ -94,5 +102,10 @@ func merge(dst *Config, file Config, fs *flag.FlagSet) {
 	}
 	if file.DevAdminPassword != "" && dst.DevAdminPassword == "" {
 		dst.DevAdminPassword = file.DevAdminPassword
+	}
+	// bool 没有"未给出"这个状态：默认 false，所以只需要处理"toml 里明确是 true"。
+	// 命令行显式给了 -trust-proxy（含 -trust-proxy=false）时以它为准。
+	if !set["trust-proxy"] && file.TrustProxy {
+		dst.TrustProxy = true
 	}
 }

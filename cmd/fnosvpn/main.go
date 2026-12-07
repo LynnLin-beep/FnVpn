@@ -28,6 +28,7 @@ serve flags:
   -exec-root <path>     dry-run 影子根
   -log-level <level>    debug|info|warn|error
   -master-key <path>    主密钥路径
+  -trust-proxy          采信 X-Forwarded-For（仅在自有反向代理之后开启）
 `
 
 func usage(w io.Writer) { fmt.Fprint(w, usageText) }

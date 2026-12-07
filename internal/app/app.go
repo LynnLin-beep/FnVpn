@@ -125,15 +125,16 @@ func build(ctx context.Context, cfg config.Config, logger *slog.Logger, stderr i
 	applier := control.NewApplier(ex, filepath.Join(cfg.DataDir, "snapshots")).WithLogger(logger)
 
 	handler := api.NewServer(api.Deps{
-		Store:     st,
-		Auth:      auth.NewManager(st, pwHash),
-		Exec:      ex,
-		Applier:   applier,
-		Sealer:    sealer,
-		Logger:    logger,
-		Version:   Version,
-		DryRun:    cfg.ExecMode == string(exec.ModeDryRun),
-		DoctorEnv: DoctorEnv(cfg),
+		Store:      st,
+		Auth:       auth.NewManager(st, pwHash),
+		Exec:       ex,
+		Applier:    applier,
+		Sealer:     sealer,
+		Logger:     logger,
+		Version:    Version,
+		DryRun:     cfg.ExecMode == string(exec.ModeDryRun),
+		TrustProxy: cfg.TrustProxy,
+		DoctorEnv:  DoctorEnv(cfg),
 	}).Handler()
 
 	logger.Info("app: 装配完成",

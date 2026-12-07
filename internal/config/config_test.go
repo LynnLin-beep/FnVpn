@@ -213,3 +213,63 @@ func TestLoadRejectsPositionalWithResolvedConfig(t *testing.T) {
 		t.Fatalf("错误信息应点名 offending token，实际: %v", err)
 	}
 }
+
+// TestTrustProxyPrecedence 锁定 trust_proxy 的三档合并：flag > toml > 默认(false)。
+//
+// 为什么单独测：bool 没有"未给出"这个状态，默认值又是 false（最安全的那个），
+// 合并逻辑一旦写反（例如"toml 一定覆盖 dst"），就会出现"配置文件里一句
+// trust_proxy = false 也压不掉 --trust-proxy"这种难查的行为。
+func TestTrustProxyPrecedence(t *testing.T) {
+	t.Run("默认false", func(t *testing.T) {
+		cfg, err := Load(nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if cfg.TrustProxy {
+			t.Fatal("trust_proxy 默认必须是 false（直连场景采信 XFF 会让锁定与限流失效）")
+		}
+	})
+
+	t.Run("toml开启", func(t *testing.T) {
+		cfg, err := Load([]string{"--config", writeTOML(t, "trust_proxy = true\n")})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !cfg.TrustProxy {
+			t.Fatal("toml 里的 trust_proxy = true 必须生效")
+		}
+	})
+
+	t.Run("flag覆盖toml为false", func(t *testing.T) {
+		cfg, err := Load([]string{
+			"--config", writeTOML(t, "trust_proxy = true\n"),
+			"--trust-proxy=false",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if cfg.TrustProxy {
+			t.Fatal("命令行显式 --trust-proxy=false 必须压过 toml")
+		}
+	})
+
+	t.Run("flag开启", func(t *testing.T) {
+		cfg, err := Load([]string{"--trust-proxy"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !cfg.TrustProxy {
+			t.Fatal("--trust-proxy 必须生效")
+		}
+	})
+
+	t.Run("toml为false时不被默认值污染", func(t *testing.T) {
+		cfg, err := Load([]string{"--config", writeTOML(t, "trust_proxy = false\n")})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if cfg.TrustProxy {
+			t.Fatal("toml false 必须保持 false")
+		}
+	})
+}
