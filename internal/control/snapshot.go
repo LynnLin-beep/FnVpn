@@ -29,7 +29,10 @@ var (
 	ErrSnapshotCorrupt = errors.New("snapshot is corrupt")
 )
 
-const metaFile = "meta.json"
+const (
+	metaFile    = "meta.json"
+	currentFile = "current.json"
+)
 
 // snapshotIDRe 限定 profileID 可以安全地作为单一目录分量。
 //
@@ -65,6 +68,39 @@ type snapshotCommand struct {
 	Argv    []string `json:"argv"`
 	Timeout int64    `json:"timeout_ns"`
 	Stdin   []byte   `json:"stdin,omitempty"`
+}
+
+// currentMeta 是"当前已应用的计划"（`current.json`）的落盘结构。
+//
+// 为什么需要它：Applier 的 applied/last/seq 是进程内状态，进程重启就没了。没有
+// 这份文件时，重启后的第一次 Apply **不知道"上一代"是什么**，于是不取快照，
+// Rollback 只能跳到更早一代、甚至 ErrNoSnapshot —— "上一代"语义在重启后失效。
+//
+// 它必须连同**完整产物**（Files/Commands）一起落盘：重启后要能把这一代固化进
+// 快照目录（SnapshotStore.Save 需要 Files/Commands），否则回滚出来的只是哈希。
+//
+// Applied 记录"最后一次操作后接口是否处于已应用状态"：Stop 会把同一个计划写成
+// applied=false（接口已 down，磁盘配置仍在）。少了这个标记，重启后 applied 会被
+// 复活成"仍已应用"，下一次 Apply 就变成静默 no-op——以为起了，其实没起。
+type currentMeta struct {
+	ProfileID string            `json:"profile_id"`
+	Hash      string            `json:"hash"`
+	Seq       int64             `json:"seq"`
+	Applied   bool              `json:"applied"`
+	Files     []driver.File     `json:"files"`
+	Commands  []snapshotCommand `json:"commands"`
+	UpdatedAt time.Time         `json:"updated_at"`
+}
+
+// AppliedPlan 是 LoadCurrent 的读取结果。
+//
+// 导出它，是为了让 T15/T16 能直接回答"这个实例当前应用的是哪一代"——**不要**从
+// Applier 的内存态读（那是进程内的，重启后就没了）。
+type AppliedPlan struct {
+	Plan      Plan
+	Seq       int64
+	Applied   bool
+	UpdatedAt time.Time
 }
 
 // SnapshotStore 是快照目录的读写器。root 之下按 <profileID>/<gen>/ 分层。
@@ -110,21 +146,122 @@ func (s *SnapshotStore) Save(profileID string, gen int64, plan Plan) error {
 	if err != nil {
 		return err
 	}
-	return writeMeta(d, raw)
+	return writeMetaFile(d, metaFile, raw)
 }
 
-// writeMeta 以"临时文件 → fsync → rename → 目录 fsync"落盘。
+// SaveCurrent 把"当前已应用的计划"写到 <root>/<profileID>/current.json。
 //
-// 快照是回滚的唯一数据源：掉电留下半份 meta.json 等于把回滚能力打掉一半。
-// 这里直接写盘而不是走 exec.Executor，是因为快照元数据属于 Executor 契约明确
-// 豁免的一类 I/O（见本任务硬约束 1）。
-func writeMeta(dir string, raw []byte) error {
+// applied 表示接口此刻是否处于已应用状态（Stop 会写 false）；seq 是该实例已固化过的
+// 最高快照代数，供重启后接着往下编号（不覆盖既有快照）。
+func (s *SnapshotStore) SaveCurrent(profileID string, plan Plan, seq int64, applied bool) error {
+	if !validSnapshotID(profileID) {
+		return fmt.Errorf("control: profile id %q is not a safe path component", profileID)
+	}
+	if seq < 0 {
+		return fmt.Errorf("control: snapshot seq %d out of range (want >= 0)", seq)
+	}
+	dir := filepath.Join(s.root, profileID)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	meta := currentMeta{
+		ProfileID: profileID,
+		Hash:      plan.Hash,
+		Seq:       seq,
+		Applied:   applied,
+		Files:     append([]driver.File(nil), plan.Artifacts.Files...),
+		UpdatedAt: time.Now().UTC(),
+	}
+	for _, c := range plan.Artifacts.Commands {
+		meta.Commands = append(meta.Commands, snapshotCommand{
+			Argv:    append([]string(nil), c.Argv...),
+			Timeout: int64(c.Timeout),
+			Stdin:   append([]byte(nil), c.Stdin...),
+		})
+	}
+	raw, err := json.MarshalIndent(meta, "", "  ")
+	if err != nil {
+		return err
+	}
+	return writeMetaFile(dir, currentFile, raw)
+}
+
+// RemoveCurrent 删除 current.json（"从未应用过"的状态）。目标不存在视为成功。
+func (s *SnapshotStore) RemoveCurrent(profileID string) error {
+	if !validSnapshotID(profileID) {
+		return fmt.Errorf("control: profile id %q is not a safe path component", profileID)
+	}
+	if err := os.Remove(s.currentPath(profileID)); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	return nil
+}
+
+// LoadCurrent 读取"当前已应用的计划"。
+//
+// 三种出口：
+//   - 没有 current.json（从未应用过 / 已删除）→ ErrNoSnapshot，调用方视为"无历史状态"；
+//   - 文件存在但坏掉（截断、身份不符、哈希与内容不符）→ ErrSnapshotCorrupt。
+//     **不**当成"没有"，否则损坏会被静默忽略：调用方会以为"从没应用过"而重新取一代，
+//     回滚历史就此错位；
+//   - 正常 → AppliedPlan。
+func (s *SnapshotStore) LoadCurrent(profileID string) (AppliedPlan, error) {
+	if !validSnapshotID(profileID) {
+		return AppliedPlan{}, fmt.Errorf("%w: profile id %q is not a safe path component", ErrNoSnapshot, profileID)
+	}
+	raw, err := os.ReadFile(s.currentPath(profileID))
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return AppliedPlan{}, ErrNoSnapshot
+		}
+		return AppliedPlan{}, fmt.Errorf("%w: reading %s: %v", ErrSnapshotCorrupt, currentFile, err)
+	}
+	var meta currentMeta
+	if err := json.Unmarshal(raw, &meta); err != nil {
+		return AppliedPlan{}, fmt.Errorf("%w: %s: %v", ErrSnapshotCorrupt, currentFile, err)
+	}
+	if meta.ProfileID != profileID {
+		return AppliedPlan{}, fmt.Errorf("%w: %s identity mismatch (claims %q)", ErrSnapshotCorrupt, currentFile, meta.ProfileID)
+	}
+	plan := Plan{
+		ProfileID: meta.ProfileID,
+		Hash:      meta.Hash,
+		Artifacts: driver.Artifacts{Files: meta.Files},
+	}
+	for _, c := range meta.Commands {
+		plan.Artifacts.Commands = append(plan.Artifacts.Commands, exec.Command{
+			Argv:    c.Argv,
+			Timeout: time.Duration(c.Timeout),
+			Stdin:   c.Stdin,
+		})
+	}
+	// 与快照同一套完整性校验：哈希必须能从内容重算出来。
+	h, err := artifactsHash(plan.Artifacts)
+	if err != nil {
+		return AppliedPlan{}, fmt.Errorf("%w: %s: %v", ErrSnapshotCorrupt, currentFile, err)
+	}
+	if meta.Hash == "" || h != meta.Hash {
+		return AppliedPlan{}, fmt.Errorf("%w: %s content hashes to %s but claims %s", ErrSnapshotCorrupt, currentFile, h, meta.Hash)
+	}
+	return AppliedPlan{Plan: plan, Seq: meta.Seq, Applied: meta.Applied, UpdatedAt: meta.UpdatedAt}, nil
+}
+
+func (s *SnapshotStore) currentPath(profileID string) string {
+	return filepath.Join(s.root, profileID, currentFile)
+}
+
+// writeMetaFile 以"临时文件 → fsync → rename → 目录 fsync"落盘一份元数据。
+//
+// 快照是回滚的唯一数据源，current.json 是"上一代"的唯一数据源：掉电留下半份
+// JSON 等于把其中一半能力打掉。这里直接写盘而不是走 exec.Executor，是因为
+// 快照元数据属于 Executor 契约明确豁免的一类 I/O（见本任务硬约束 1）。
+func writeMetaFile(dir, name string, raw []byte) error {
 	tmp, err := os.CreateTemp(dir, ".meta-*")
 	if err != nil {
 		return err
 	}
-	name := tmp.Name()
-	defer os.Remove(name) // rename 成功后是 no-op
+	tmpName := tmp.Name()
+	defer os.Remove(tmpName) // rename 成功后是 no-op
 	if _, err := tmp.Write(raw); err != nil {
 		tmp.Close()
 		return err
@@ -136,10 +273,10 @@ func writeMeta(dir string, raw []byte) error {
 	if err := tmp.Close(); err != nil {
 		return err
 	}
-	if err := os.Chmod(name, 0o600); err != nil {
+	if err := os.Chmod(tmpName, 0o600); err != nil {
 		return err
 	}
-	if err := os.Rename(name, filepath.Join(dir, metaFile)); err != nil {
+	if err := os.Rename(tmpName, filepath.Join(dir, name)); err != nil {
 		return err
 	}
 	return syncDir(dir)

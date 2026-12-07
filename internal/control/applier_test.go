@@ -357,7 +357,8 @@ func TestSnapshotHoldsPreviousGeneration(t *testing.T) {
 func TestApplyCommandFailureDoesNotCommitState(t *testing.T) {
 	ctx := context.Background()
 	ex := exec.NewDryRun(t.TempDir())
-	a := NewApplier(ex, t.TempDir())
+	snapRoot := t.TempDir()
+	a := NewApplier(ex, snapRoot)
 	p := serverProfile()
 
 	plan1 := planFor(t, a, p, nil)
@@ -378,6 +379,18 @@ func TestApplyCommandFailureDoesNotCommitState(t *testing.T) {
 		if !strings.Contains(err.Error(), want) {
 			t.Fatalf("error %q must contain %q", err.Error(), want)
 		}
+	}
+	// F3：还必须明确标注"文件已写、运行时命令失败"，T15 据此提示"已写入但未生效"。
+	for _, want := range []string{"files written", "runtime command failed"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Fatalf("error %q must contain %q", err.Error(), want)
+		}
+	}
+	// 持久化的"当前已应用计划"也必须仍是 plan1（否则重启后会跳代）。
+	if cur, err := NewSnapshotStore(snapRoot).LoadCurrent(p.ID); err != nil {
+		t.Fatalf("current.json must stay readable after a failed apply: %v", err)
+	} else if cur.Plan.Hash != plan1.Hash || !cur.Applied {
+		t.Fatalf("current.json must stay on plan1/applied, got %s applied=%v", cur.Plan.Hash, cur.Applied)
 	}
 	// applied/last 必须仍是 plan1（未提交）。
 	if got := a.applied[p.ID]; got != plan1.Hash {
@@ -833,10 +846,20 @@ func TestSnapshotRejectsUnsafeProfileID(t *testing.T) {
 		if _, err := st.LoadLatest(id); !errors.Is(err, ErrNoSnapshot) {
 			t.Fatalf("LoadLatest(%q) = %v, want ErrNoSnapshot", id, err)
 		}
+		if _, err := st.LoadCurrent(id); !errors.Is(err, ErrNoSnapshot) {
+			t.Fatalf("LoadCurrent(%q) = %v, want ErrNoSnapshot", id, err)
+		}
 		arts := driver.Artifacts{}
 		h, _ := artifactsHash(arts)
-		if err := st.Save(id, 1, Plan{ProfileID: id, Hash: h, Artifacts: arts}); err == nil {
+		plan := Plan{ProfileID: id, Hash: h, Artifacts: arts}
+		if err := st.Save(id, 1, plan); err == nil {
 			t.Fatalf("Save(%q) must be rejected", id)
+		}
+		if err := st.SaveCurrent(id, plan, 0, true); err == nil {
+			t.Fatalf("SaveCurrent(%q) must be rejected", id)
+		}
+		if err := st.RemoveCurrent(id); err == nil {
+			t.Fatalf("RemoveCurrent(%q) must be rejected", id)
 		}
 	}
 	for _, gen := range []int64{0, -1} {
@@ -845,5 +868,374 @@ func TestSnapshotRejectsUnsafeProfileID(t *testing.T) {
 		if err := st.Save("prof_aaaaaaaa", gen, Plan{ProfileID: "prof_aaaaaaaa", Hash: h, Artifacts: arts}); err == nil {
 			t.Fatalf("Save(gen=%d) must be rejected", gen)
 		}
+	}
+	arts := driver.Artifacts{}
+	h, _ := artifactsHash(arts)
+	if err := st.SaveCurrent("prof_aaaaaaaa", Plan{ProfileID: "prof_aaaaaaaa", Hash: h, Artifacts: arts}, -1, true); err == nil {
+		t.Fatal("SaveCurrent(seq=-1) must be rejected")
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Fix round 1/5：F1（current.json 持久化「当前已应用计划」）、
+// F2（Rollback 的读盘进临界区）、F3（错误标注「文件已写、命令失败」）。
+// ---------------------------------------------------------------------------
+
+// keyOf 造一个形状合法的 44 字符 base64 公钥（重复字符即可，driver 只校验形状）。
+func keyOf(letter string, n int) string {
+	return strings.Repeat(letter, 43) + "="
+}
+
+// peersOf 返回"第 n 代"的对端集合：含手机，另加 n 个不同对端（名/IP/公钥都不同）。
+func peersOf(n int) []domain.Peer {
+	out := []domain.Peer{phonePeer()}
+	names := []string{"笔记本", "平板", "电视", "备用机", "路由器", "测试机"}
+	letters := []string{"C", "D", "E", "F", "G", "H"}
+	for i := 0; i < n && i < len(names); i++ {
+		out = append(out, domain.Peer{
+			Name:      names[i],
+			PublicKey: keyOf(letters[i], 43),
+			TunnelIP:  netip.AddrFrom4([4]byte{10, 181, 0, byte(i + 3)}),
+			Enabled:   true,
+		})
+	}
+	return out
+}
+
+// F1②：重启（新 Applier 指向同一 snapRoot）后"上一代"语义必须仍然成立。
+// 无 current.json 时，重启后 last 为空 → 首次 Apply 不取快照 → Rollback 会跳代或
+// 直接 ErrNoSnapshot（这正是 F1 指出的缺陷）。
+func TestCurrentPlanSurvivesRestart(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	ex := exec.NewDryRun(root)
+	snapRoot := t.TempDir()
+	p := serverProfile()
+	conf := wireguard.ConfPath(p.ID, p.TableID)
+
+	a1 := NewApplier(ex, snapRoot)
+	plan0 := planFor(t, a1, p, nil)
+	if err := a1.Apply(ctx, plan0); err != nil {
+		t.Fatal(err)
+	}
+	p.Generation = 1
+	plan1 := planFor(t, a1, p, peersOf(0))
+	if err := a1.Apply(ctx, plan1); err != nil {
+		t.Fatal(err)
+	}
+	gen1Conf := planFile(t, plan1, conf).Data
+
+	// ---- 重启 ----
+	a2 := NewApplier(ex, snapRoot)
+	p.Generation = 2
+	plan2 := planFor(t, a2, p, peersOf(2))
+	if err := a2.Apply(ctx, plan2); err != nil {
+		t.Fatalf("apply after restart: %v", err)
+	}
+
+	prev, err := a2.Rollback(ctx, p.ID)
+	if err != nil {
+		t.Fatalf("rollback after restart must not fail: %v (F1: 重启后应回到重启前那一代)", err)
+	}
+	if prev.Hash != plan1.Hash {
+		t.Fatalf("rollback after restart = %s, want 重启前那一代 %s（got plan0=%v）", prev.Hash, plan1.Hash, prev.Hash == plan0.Hash)
+	}
+	// 内容级验证：磁盘必须回到重启前那一代，而不只是哈希相等。
+	got, err := os.ReadFile(shadowPath(root, conf))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, gen1Conf) {
+		t.Fatalf("rollback after restart must restore the pre-restart bytes:\n%s", got)
+	}
+}
+
+// F1：Rollback 成功后也必须更新 current.json——否则"回滚后再重启"又会跳代。
+func TestRollbackPersistsCurrentState(t *testing.T) {
+	ctx := context.Background()
+	ex := exec.NewDryRun(t.TempDir())
+	snapRoot := t.TempDir()
+	p := serverProfile()
+
+	a1 := NewApplier(ex, snapRoot)
+	plan0 := planFor(t, a1, p, nil)
+	if err := a1.Apply(ctx, plan0); err != nil {
+		t.Fatal(err)
+	}
+	p.Generation = 1
+	plan1 := planFor(t, a1, p, peersOf(0))
+	if err := a1.Apply(ctx, plan1); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a1.Rollback(ctx, p.ID); err != nil {
+		t.Fatal(err)
+	}
+	cur, err := NewSnapshotStore(snapRoot).LoadCurrent(p.ID)
+	if err != nil {
+		t.Fatalf("current.json after rollback: %v", err)
+	}
+	if cur.Plan.Hash != plan0.Hash {
+		t.Fatalf("current.json after rollback = %s, want %s", cur.Plan.Hash, plan0.Hash)
+	}
+
+	// 重启后：上一代必须是 plan0（而不是被回滚掉的 plan1），否则又跳一代。
+	a2 := NewApplier(ex, snapRoot)
+	p.Generation = 2
+	plan2 := planFor(t, a2, p, peersOf(1))
+	if err := a2.Apply(ctx, plan2); err != nil {
+		t.Fatalf("apply after restart: %v", err)
+	}
+	prev, err := a2.Rollback(ctx, p.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if prev.Hash != plan0.Hash {
+		t.Fatalf("rollback after restart+rollback = %s, want %s", prev.Hash, plan0.Hash)
+	}
+}
+
+// F1③：current.json 损坏不得静默忽略 —— 必须 ErrSnapshotCorrupt，且不产生任何写入；
+// 同时"回滚"这条逃生路径仍必须可用，并且回滚后把 current.json 修好。
+func TestCurrentCorruptIsNotSilentlyIgnored(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	ex := exec.NewDryRun(root)
+	snapRoot := t.TempDir()
+	p := serverProfile()
+
+	a1 := NewApplier(ex, snapRoot)
+	plan0 := planFor(t, a1, p, nil)
+	if err := a1.Apply(ctx, plan0); err != nil {
+		t.Fatal(err)
+	}
+	p.Generation = 1
+	plan1 := planFor(t, a1, p, peersOf(0))
+	if err := a1.Apply(ctx, plan1); err != nil {
+		t.Fatal(err)
+	}
+	// 截断成半份 JSON（掉电/磁盘满的典型形态）。
+	curPath := filepath.Join(snapRoot, p.ID, "current.json")
+	if err := os.WriteFile(curPath, []byte(`{"profile_id":"`+p.ID+`","hash":"`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	a2 := NewApplier(ex, snapRoot)
+	p.Generation = 2
+	plan2 := planFor(t, a2, p, peersOf(1))
+	before := len(ex.Records())
+	err := a2.Apply(ctx, plan2)
+	if !errors.Is(err, ErrSnapshotCorrupt) {
+		t.Fatalf("corrupt current.json must yield ErrSnapshotCorrupt, got %v", err)
+	}
+	if errors.Is(err, ErrNoSnapshot) {
+		t.Fatal("损坏不得被当成「从未应用过」静默处理")
+	}
+	if n := len(ex.Records()); n != before {
+		t.Fatalf("corrupt current.json must not produce side effects, got %d records", n-before)
+	}
+	// 第二次调用必须复现同一个错误（不能"错一次就忘了"）。
+	if err := a2.Apply(ctx, plan2); !errors.Is(err, ErrSnapshotCorrupt) {
+		t.Fatalf("corrupt state must stay reported, got %v", err)
+	}
+
+	// 逃生路径：Rollback 不依赖 current.json，必须仍能把实例拉回一个自洽状态。
+	prev, err := a2.Rollback(ctx, p.ID)
+	if err != nil {
+		t.Fatalf("rollback must still work when current.json is corrupt: %v", err)
+	}
+	if prev.Hash != plan0.Hash {
+		t.Fatalf("rollback = %s, want newest snapshot %s", prev.Hash, plan0.Hash)
+	}
+	// 回滚成功后 current.json 已被修好，Apply 恢复正常。
+	if _, err := NewSnapshotStore(snapRoot).LoadCurrent(p.ID); err != nil {
+		t.Fatalf("rollback must repair current.json: %v", err)
+	}
+	if err := a2.Apply(ctx, plan2); err != nil {
+		t.Fatalf("apply after repair: %v", err)
+	}
+}
+
+// F1 延伸：Stop 必须把"已停止"也持久化，否则重启后 applied 会被 current.json
+// 复活成"仍已应用"，于是 Apply 变成静默 no-op（接口没起、以为起了）。
+func TestStopPersistsStoppedStateAcrossRestart(t *testing.T) {
+	ctx := context.Background()
+	ex := exec.NewDryRun(t.TempDir())
+	snapRoot := t.TempDir()
+	p := serverProfile()
+
+	a1 := NewApplier(ex, snapRoot)
+	plan0 := planFor(t, a1, p, nil)
+	if err := a1.Apply(ctx, plan0); err != nil {
+		t.Fatal(err)
+	}
+	if err := a1.Stop(ctx, p); err != nil {
+		t.Fatal(err)
+	}
+
+	a2 := NewApplier(ex, snapRoot)
+	ex.Reset()
+	again := planFor(t, a2, p, nil) // 与 plan0 同哈希
+	if again.Hash != plan0.Hash {
+		t.Fatal("fixture broken: rebuild must be identical")
+	}
+	if err := a2.Apply(ctx, again); err != nil {
+		t.Fatalf("apply of a stopped profile after restart: %v", err)
+	}
+	if n := len(ex.Records()); n == 0 {
+		t.Fatal("stopped profile must be re-applied after restart, not silently skipped")
+	}
+	// last 仍然被持久化（Stop 之后 Rollback 仍能回到上一代，而不是 ErrNoSnapshot）。
+	if _, err := a2.Rollback(ctx, p.ID); err != nil {
+		t.Fatalf("rollback after stop+restart must work: %v", err)
+	}
+}
+
+// current.json 的读写往返（含 applied 标记、seq、文件/命令、权限、删除）。
+func TestCurrentStoreRoundTrip(t *testing.T) {
+	id := "prof_aaaaaaaa"
+	root := t.TempDir()
+	st := NewSnapshotStore(root)
+	arts := driver.Artifacts{
+		Files:    []driver.File{{Path: "/etc/fnosvpn/profiles/prof_aaaaaaaa/fnv-wg1.conf", Data: []byte("conf\n"), Mode: 0o600}},
+		Commands: []exec.Command{{Argv: []string{"/usr/bin/wg", "syncconf", "fnv-wg1"}, Timeout: 3 * time.Second, Stdin: []byte("payload")}},
+	}
+	h, err := artifactsHash(arts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	plan := Plan{ProfileID: id, Hash: h, Artifacts: arts, CreatedAt: time.Unix(1700000000, 0).UTC()}
+	if _, err := st.LoadCurrent(id); !errors.Is(err, ErrNoSnapshot) {
+		t.Fatalf("absent current.json must be ErrNoSnapshot, got %v", err)
+	}
+	if err := st.SaveCurrent(id, plan, 3, true); err != nil {
+		t.Fatal(err)
+	}
+	cur, err := st.LoadCurrent(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cur.Plan.Hash != h || cur.Seq != 3 || !cur.Applied {
+		t.Fatalf("current round-trip: hash=%s seq=%d applied=%v", cur.Plan.Hash, cur.Seq, cur.Applied)
+	}
+	if len(cur.Plan.Artifacts.Files) != 1 || !bytes.Equal(cur.Plan.Artifacts.Files[0].Data, arts.Files[0].Data) ||
+		cur.Plan.Artifacts.Files[0].Mode != 0o600 {
+		t.Fatalf("files must round-trip: %+v", cur.Plan.Artifacts.Files)
+	}
+	if len(cur.Plan.Artifacts.Commands) != 1 || string(cur.Plan.Artifacts.Commands[0].Stdin) != "payload" {
+		t.Fatalf("commands must round-trip: %+v", cur.Plan.Artifacts.Commands)
+	}
+	// 文件必须 0600（含私钥材料），目录 0700。
+	fi, err := os.Stat(filepath.Join(root, id, "current.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if perm := fi.Mode().Perm(); perm != 0o600 {
+		t.Fatalf("current.json perm = %o, want 600", perm)
+	}
+	// applied=false 也要能往返（Stop 之后的状态）。
+	if err := st.SaveCurrent(id, plan, 5, false); err != nil {
+		t.Fatal(err)
+	}
+	if cur, err = st.LoadCurrent(id); err != nil || cur.Applied || cur.Seq != 5 {
+		t.Fatalf("applied=false round-trip: %+v %v", cur, err)
+	}
+	// 删除：再读回 ErrNoSnapshot，重复删除也不报错。
+	if err := st.RemoveCurrent(id); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.RemoveCurrent(id); err != nil {
+		t.Fatalf("removing an absent current.json must be a no-op: %v", err)
+	}
+	if _, err := st.LoadCurrent(id); !errors.Is(err, ErrNoSnapshot) {
+		t.Fatalf("after remove must be ErrNoSnapshot, got %v", err)
+	}
+}
+
+// F2：并发 Apply + Rollback 的竞态冒烟（不依赖 -race）。
+// 不变式：任何时刻"内存态的 applied/last"与"磁盘上的 current.json"必须指向同一份计划，
+// 且磁盘上的配置内容必须就是 current.json 声明的那一代。
+func TestConcurrentApplyAndRollbackStayConsistent(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	ex := exec.NewDryRun(root)
+	snapRoot := t.TempDir()
+	a := NewApplier(ex, snapRoot)
+	p := serverProfile()
+	conf := wireguard.ConfPath(p.ID, p.TableID)
+	if err := a.Apply(ctx, planFor(t, a, p, nil)); err != nil {
+		t.Fatal(err)
+	}
+
+	var (
+		mu           sync.Mutex
+		applyErrs    []error
+		rollbackErrs []error
+		wg           sync.WaitGroup
+	)
+	// 单个 goroutine 推进计划：pending 是 per-profile 的单槽，多 goroutine 同时
+	// BuildPlan 会互相覆盖（那是 T15 的调用约定，不是这里的竞态）。
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := 1; i <= 6; i++ {
+			pp := p
+			pp.Generation = int64(i)
+			plan, err := a.BuildPlan(pp, peersOf(i%3))
+			if err != nil {
+				mu.Lock()
+				applyErrs = append(applyErrs, err)
+				mu.Unlock()
+				continue
+			}
+			if err := a.Apply(ctx, plan); err != nil {
+				mu.Lock()
+				applyErrs = append(applyErrs, err)
+				mu.Unlock()
+			}
+		}
+	}()
+	for g := 0; g < 3; g++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < 20; i++ {
+				if _, err := a.Rollback(ctx, p.ID); err != nil && !errors.Is(err, ErrNoSnapshot) {
+					mu.Lock()
+					rollbackErrs = append(rollbackErrs, err)
+					mu.Unlock()
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	if len(applyErrs) != 0 {
+		t.Fatalf("apply errors under concurrency: %v", applyErrs)
+	}
+	if len(rollbackErrs) != 0 {
+		t.Fatalf("rollback errors under concurrency: %v", rollbackErrs)
+	}
+
+	// 终态：内存态与磁盘态一致。
+	a.mu.Lock()
+	appliedHash := a.applied[p.ID]
+	lastHash := a.last[p.ID].Hash
+	a.mu.Unlock()
+	cur, err := NewSnapshotStore(snapRoot).LoadCurrent(p.ID)
+	if err != nil {
+		t.Fatalf("current.json: %v", err)
+	}
+	if appliedHash != cur.Plan.Hash || lastHash != cur.Plan.Hash {
+		t.Fatalf("in-memory applied=%s last=%s but current.json=%s", appliedHash, lastHash, cur.Plan.Hash)
+	}
+	if !cur.Applied {
+		t.Fatal("current.json must record applied=true")
+	}
+	want := planFile(t, cur.Plan, conf).Data
+	got, err := os.ReadFile(shadowPath(root, conf))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, want) {
+		t.Fatalf("disk config does not match current.json (说一套做一套):\n%s\n--- want ---\n%s", got, want)
 	}
 }

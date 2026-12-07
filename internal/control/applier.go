@@ -10,11 +10,13 @@
 //	Stop      → 下发 down 命令（P1 无条件；P2 改为状态感知）
 //
 // 不变式：
-//   - 一切副作用经 exec.Executor；本包唯一的直接文件 I/O 是快照元数据（见硬约束 1）。
+//   - 一切副作用经 exec.Executor；本包唯一的直接文件 I/O 是快照与 current.json 元数据（见硬约束 1）。
 //   - Apply 幂等：同一 plan.Hash 连续调用不产生任何写入或命令。
 //   - plan_hash 与本计划内容不符 → ErrPlanStale（T15 映射成 409）。
-//   - 回滚不得静默成功：没有快照 → ErrNoSnapshot；快照损坏 → ErrSnapshotCorrupt。
+//   - 回滚不得静默成功：没有快照 → ErrNoSnapshot；快照/状态损坏 → ErrSnapshotCorrupt。
 //   - 命令以非零退出码结束时**不**提交 applied/last：状态必须停留在上一次成功的那一代。
+//   - "当前已应用计划"持久化在 <snapRoot>/<profileID>/current.json（0600），
+//     进程重启后据此还原"上一代"（否则回滚会跳代或 ErrNoSnapshot）。
 package control
 
 import (
@@ -66,6 +68,10 @@ type Applier struct {
 	applied map[string]string // profileID -> 最近一次**成功**应用的哈希
 	last    map[string]Plan   // profileID -> 最近一次成功应用的计划（回滚源的来源）
 	seq     map[string]int64  // profileID -> 已固化过的最高快照代数
+	// loaded 记录"该 profile 的持久化状态是否已回填过"：key 存在即已回填，
+	// value 为当时的错误（nil = 回填成功）。损坏必须**每次**复现同一个错误，
+	// 不能"错一次就忘"——那正是静默忽略的另一种写法。
+	loaded map[string]error
 }
 
 func NewApplier(ex exec.Executor, snapRoot string) *Applier {
@@ -76,6 +82,7 @@ func NewApplier(ex exec.Executor, snapRoot string) *Applier {
 		applied: map[string]string{},
 		last:    map[string]Plan{},
 		seq:     map[string]int64{},
+		loaded:  map[string]error{},
 	}
 }
 
@@ -171,11 +178,15 @@ func artifactsHash(arts driver.Artifacts) (string, error) {
 
 // Apply 执行一次计划。
 //
-// 三步，顺序不可换：
+// 五步，顺序不可换：
 //  1. **校验**：plan.Hash 必须等于"从 plan.Artifacts 重算出来的哈希"，并且等于最近一次
 //     BuildPlan 的 pending。前者挡"哈希没变、内容被换"，后者挡"拿了别的实例/旧轮次的 plan"。
-//  2. **幂等**：applied 已是同一哈希 → 直接返回 nil，不写文件、不跑命令。
-//  3. **快照上一代**：若 last 存在，先把它固化为 seq+1 代快照，再落地新计划。
+//  2. **回填**：`ensureState` 读 current.json 还原 last/applied/seq（见 ensureState）。
+//     重启后内存态全空，没有这一步"上一代"就凭空消失（F1）。
+//  3. **幂等**：applied 已是同一哈希 → 直接返回 nil，不写文件、不跑命令。
+//  4. **快照上一代**：若 last 存在，先把它固化为 seq+1 代快照，再落地新计划。
+//  5. **持久化当前代**：落地成功后写 current.json（hash/files/commands/seq），
+//     使"上一代"跨进程可恢复。
 //
 // 代数语义（T15 的回滚依赖，改这里必须同步改注释与测试）：
 //
@@ -188,6 +199,7 @@ func artifactsHash(arts driver.Artifacts) (string, error) {
 // 失败语义：命令以非零退出码结束（或 ctx 取消、写盘失败）时**不**写 applied/last，
 // 状态停在上一代；快照已在写文件之前取好，因此半成品也能被 Rollback 换回去。
 // 失败会留下那一代快照，这是刻意的：下一次尝试会再取一份"尝试前"的快照。
+// 命令阶段失败时，磁盘上的配置已经是新的（错误串里会标明），只是运行时没跟上。
 func (a *Applier) Apply(ctx context.Context, plan Plan) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -205,6 +217,11 @@ func (a *Applier) Apply(ctx context.Context, plan Plan) error {
 	if !ok || pending.Hash != plan.Hash {
 		return ErrPlanStale
 	}
+	// 回填持久化的"当前已应用计划"：重启后 last/applied/seq 都空，必须先读盘，
+	// 否则既会误判幂等，也会漏掉"上一代"这个快照源（F1）。
+	if err := a.ensureState(plan.ProfileID); err != nil {
+		return err // ErrSnapshotCorrupt：不降级成"从没应用过"，交给上层决定
+	}
 	if a.applied[plan.ProfileID] == plan.Hash {
 		return nil // 幂等：磁盘与内核已经是这一代
 	}
@@ -220,18 +237,74 @@ func (a *Applier) Apply(ctx context.Context, plan Plan) error {
 	}
 	a.applied[plan.ProfileID] = plan.Hash
 	a.last[plan.ProfileID] = plan
+	// 落地成功后立刻持久化"当前已应用计划"，这样进程重启也认得"上一代"。
+	// 写盘失败不回滚已生效的变更（那会让状态更糟），但必须大声报告：
+	// 否则下一次重启会以为磁盘上还是上一代，回滚随即跳代。
+	if err := a.persistCurrent(plan.ProfileID, plan, true); err != nil {
+		return fmt.Errorf("apply %s: applied on disk but persisting current state failed: %w", plan.ProfileID, err)
+	}
 	return nil
+}
+
+// ensureState 懒加载 `<snapRoot>/<profileID>/current.json`，回填 applied/last/seq。
+//
+// 这是 F1 的核心：重启后内存态全空，若不回填，"上一代"就凭空消失了 —— 第一次 Apply
+// 不会取快照，Rollback 只能跳到更早一代或 ErrNoSnapshot。
+//
+// 调用方必须持有 a.mu（读取会写这三张表）。三种出口：
+//   - 没有 current.json（从未应用过）→ 视为无历史状态，返回 nil；
+//   - 损坏 → 返回 ErrSnapshotCorrupt，并把它记住（后续调用一律复现，不静默忽略）；
+//   - 正常 → 回填 last/applied/seq（seq 与磁盘上的最高代数取大，防"内存比磁盘旧"）。
+func (a *Applier) ensureState(profileID string) error {
+	if err, ok := a.loaded[profileID]; ok {
+		return err
+	}
+	cur, err := a.snap.LoadCurrent(profileID)
+	switch {
+	case err == nil:
+		// applied 只在"磁盘上仍然处于已应用状态"时才回填：Stop 之后是 false，
+		// 否则重启后的 Apply 会以为已经起来了而静默跳过（接口其实没起）。
+		if cur.Applied {
+			a.applied[profileID] = cur.Plan.Hash
+		}
+		a.last[profileID] = cur.Plan
+		seq := cur.Seq
+		if m := a.snap.MaxGen(profileID); m > seq {
+			seq = m
+		}
+		a.seq[profileID] = seq
+		a.loaded[profileID] = nil
+		return nil
+	case errors.Is(err, ErrNoSnapshot):
+		a.loaded[profileID] = nil
+		return nil
+	default:
+		a.loaded[profileID] = err
+		return err
+	}
 }
 
 // genFor 返回下一次固化应使用的代数（调用方必须持有 a.mu）。
 //
 // seq 惰性从磁盘播种：进程重启后 seq 为空，直接从 1 开始会覆盖上一轮进程留下的
 // 第 1 代快照——那样"上一代"就悄悄变成了更新的内容（见 SnapshotStore.MaxGen）。
+// 这里再与磁盘的最高代数取大：即便 seq 因故落后于磁盘，也绝不覆盖既有快照。
 func (a *Applier) genFor(profileID string) int64 {
 	if _, ok := a.seq[profileID]; !ok {
 		a.seq[profileID] = a.snap.MaxGen(profileID)
 	}
-	return a.seq[profileID] + 1
+	next := a.seq[profileID] + 1
+	if m := a.snap.MaxGen(profileID) + 1; m > next {
+		next = m
+	}
+	return next
+}
+
+// persistCurrent 把"当前已应用的计划"落盘（调用方必须持有 a.mu）。
+//
+// 每次成功 Apply / Rollback / Stop 之后都要写：它是重启后唯一能恢复"上一代"的来源。
+func (a *Applier) persistCurrent(profileID string, plan Plan, applied bool) error {
+	return a.snap.SaveCurrent(profileID, plan, a.seq[profileID], applied)
 }
 
 // writeAndRun 落地一份计划的全部副作用：先写文件，再按声明顺序跑命令。
@@ -239,6 +312,10 @@ func (a *Applier) genFor(profileID string) int64 {
 // 顺序是刻意的：配置文件必须先到位，命令（wg-quick up / wg syncconf）才有东西可读。
 // 命令非零退出码不算 Go error（见 exec.Live.Run 的契约），这里把它翻译成业务错误，
 // 并且**回显 argv 与退出码**——排障时"apply 失败"这一句毫无信息量。
+//
+// 错误串统一带 `files written; runtime command failed` 前缀（F3）：走到这一步时磁盘
+// 上的配置**已经换成了新的一份**，只是内核/接口没跟上。上层据此区分"什么都没发生"
+// 与"已写入但未生效"（提示用户、触发回滚、或标记 degraded）。
 func (a *Applier) writeAndRun(ctx context.Context, plan Plan) error {
 	for _, f := range plan.Artifacts.Files {
 		if _, err := a.ex.WriteFile(ctx, f.Path, f.Data, f.Mode); err != nil {
@@ -248,10 +325,11 @@ func (a *Applier) writeAndRun(ctx context.Context, plan Plan) error {
 	for _, c := range plan.Artifacts.Commands {
 		res, err := a.ex.Run(ctx, c)
 		if err != nil {
-			return fmt.Errorf("run %v: %w", c.Argv, err)
+			return fmt.Errorf("files written; runtime command failed: run %v: %w", c.Argv, err)
 		}
 		if res.ExitCode != 0 {
-			return fmt.Errorf("run %v: exit %d: %s", c.Argv, res.ExitCode, summarizeStderr(res.Stderr))
+			return fmt.Errorf("files written; runtime command failed: run %v: exit %d: %s",
+				c.Argv, res.ExitCode, summarizeStderr(res.Stderr))
 		}
 	}
 	return nil
@@ -285,9 +363,7 @@ func summarizeStderr(s string) string {
 //   - 不清 applied：什么都没做，就不能声称"已停止"——否则下一次 Apply 会对着
 //     还在跑的接口再 up 一次。
 func (a *Applier) Stop(ctx context.Context, p domain.Profile) error {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-
+	// DownCommands 是纯函数（不读盘、不跑命令）：先算出来，好在锁外打日志。
 	cmds := wireguard.DownCommands(p.ID, p.TableID)
 	if len(cmds) == 0 {
 		a.logger().Warn("stop: no down command produced; nothing was stopped",
@@ -298,34 +374,72 @@ func (a *Applier) Stop(ctx context.Context, p domain.Profile) error {
 		)
 		return nil
 	}
-	for _, c := range cmds {
-		res, err := a.ex.Run(ctx, c)
-		if err != nil {
-			return fmt.Errorf("down %v: %w", c.Argv, err)
+
+	// 锁内只做状态与命令；日志（I/O）一律留在锁外。
+	var stateErr, runErr error
+	func() {
+		a.mu.Lock()
+		defer a.mu.Unlock()
+
+		// 回填持久化状态：Stop 也要知道 last/seq，才能把"已停止"持久化正确，
+		// 否则重启后 applied 会被 current.json 复活成"仍已应用"。
+		stateErr = a.ensureState(p.ID)
+		if stateErr != nil {
+			// current.json 损坏不该阻止"停止"这条逃生路径，但要让后续操作重新尝试回填，
+			// 而不是永久沿用这个失败结论。
+			delete(a.loaded, p.ID)
 		}
-		if res.ExitCode != 0 {
-			return fmt.Errorf("down %v: exit %d: %s", c.Argv, res.ExitCode, summarizeStderr(res.Stderr))
+		for _, c := range cmds {
+			res, err := a.ex.Run(ctx, c)
+			if err != nil {
+				runErr = fmt.Errorf("down %v: %w", c.Argv, err)
+				return
+			}
+			if res.ExitCode != 0 {
+				runErr = fmt.Errorf("down %v: exit %d: %s", c.Argv, res.ExitCode, summarizeStderr(res.Stderr))
+				return
+			}
 		}
+		// 接口已 down：磁盘上的配置还在，但"已应用"这件事不再成立。
+		delete(a.applied, p.ID)
+		// 持久化"已停止"：last 保留（它仍是磁盘上那份配置，Rollback 理应还能回到上一代），
+		// applied=false 让重启后的 Apply 不会误判幂等而静默跳过。
+		if prev, ok := a.last[p.ID]; ok {
+			if err := a.persistCurrent(p.ID, prev, false); err != nil {
+				runErr = fmt.Errorf("stop %s: interface down but persisting current state failed: %w", p.ID, err)
+			}
+		} else if err := a.snap.RemoveCurrent(p.ID); err != nil {
+			// 没有任何已知计划：truthful 的状态就是"没有当前计划"。
+			runErr = fmt.Errorf("stop %s: interface down but clearing current state failed: %w", p.ID, err)
+		}
+	}()
+	if stateErr != nil {
+		a.logger().Warn("stop: persisted current state is unusable; the down command was still issued",
+			"profile_id", p.ID, "error", stateErr.Error())
 	}
-	// 接口已 down：磁盘上的配置还在，但"已应用"这件事不再成立，下次 Apply 必须重落地。
-	delete(a.applied, p.ID)
-	return nil
+	return runErr
 }
 
 // Rollback 恢复到最近一代快照，并把它作为新的"已应用状态"。
 //
-// 恢复后 applied 与 last 都指向被恢复的那一代：否则紧接着的 Apply 会把"当前状态"
-// 误判成"已经应用过"，或者在取快照时把更新的内容当成"上一代"。
+// 恢复后 applied 与 last 都指向被恢复的那一代（否则紧接着的 Apply 会把"当前状态"
+// 误判成"已经应用过"，或者在取快照时把更新的内容当成"上一代"），并把结果写回
+// current.json —— 重启后仍必须认得这一代（F1）。
+//
+// 读盘与提交在同一个临界区里（F2）：LoadLatest 与"写 applied/last/current.json"
+// 若是分开的，并发 Apply 可以在两者之间落新一代，回滚就会停在非最新代。
 func (a *Applier) Rollback(ctx context.Context, profileID string) (Plan, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+
+	if err := ctx.Err(); err != nil {
+		return Plan{}, err
+	}
+	// 刻意不调 ensureState：回滚是 current.json 损坏时的逃生路径，
+	// 它不依赖那份文件（真相在快照目录里），成功后会把 current.json 修好。
 	prev, err := a.snap.LoadLatest(profileID)
 	if err != nil {
 		// ErrNoSnapshot / ErrSnapshotCorrupt 原样上抛（T15 分别映射 409 / 502）。
-		return Plan{}, err
-	}
-
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	if err := ctx.Err(); err != nil {
 		return Plan{}, err
 	}
 	if err := a.writeAndRun(ctx, prev); err != nil {
@@ -333,5 +447,12 @@ func (a *Applier) Rollback(ctx context.Context, profileID string) (Plan, error) 
 	}
 	a.applied[profileID] = prev.Hash
 	a.last[profileID] = prev
+	if m := a.snap.MaxGen(profileID); m > a.seq[profileID] {
+		a.seq[profileID] = m
+	}
+	a.loaded[profileID] = nil // 回滚成功即修复了 current.json，丢掉"损坏"的记忆
+	if err := a.persistCurrent(profileID, prev, true); err != nil {
+		return Plan{}, fmt.Errorf("rollback %s: restored on disk but persisting current state failed: %w", profileID, err)
+	}
 	return prev, nil
 }
