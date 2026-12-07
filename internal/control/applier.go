@@ -1,0 +1,337 @@
+// Package control 是变更执行的**事务层**：把驱动渲染出的文件与命令安全地
+// 应用、快照、回滚。T15 的 API 与 T16 的 UI 都建立在这套语义之上。
+//
+// 事务模型：
+//
+//	BuildPlan → 调用驱动渲染 + 计算确定性哈希（纯计算，无副作用）
+//	Apply     → 校验 plan_hash（防"看着 A 实际执行 B"）→ 幂等短路
+//	            → 把"上一代"固化为快照 → 写文件 → 跑命令
+//	Rollback  → 取最近一份快照（= 上一次成功计划）→ 重放 → 成为新的已应用状态
+//	Stop      → 下发 down 命令（P1 无条件；P2 改为状态感知）
+//
+// 不变式：
+//   - 一切副作用经 exec.Executor；本包唯一的直接文件 I/O 是快照元数据（见硬约束 1）。
+//   - Apply 幂等：同一 plan.Hash 连续调用不产生任何写入或命令。
+//   - plan_hash 与本计划内容不符 → ErrPlanStale（T15 映射成 409）。
+//   - 回滚不得静默成功：没有快照 → ErrNoSnapshot；快照损坏 → ErrSnapshotCorrupt。
+//   - 命令以非零退出码结束时**不**提交 applied/last：状态必须停留在上一次成功的那一代。
+package control
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/fnosvpn/fnosvpn/internal/domain"
+	"github.com/fnosvpn/fnosvpn/internal/driver"
+	"github.com/fnosvpn/fnosvpn/internal/driver/wireguard"
+	"github.com/fnosvpn/fnosvpn/internal/exec"
+)
+
+// ErrPlanStale 表示调用方手里的 plan 不是"刚由 BuildPlan 产出、内容与哈希自洽"的那一份。
+// T15 把它映射成 409 PLAN_STALE（用户需要重新预览）。
+var ErrPlanStale = errors.New("plan is stale; re-plan before applying")
+
+// Plan 是一次待执行的变更：驱动产物 + 内容哈希。
+//
+// Artifacts 被 `json:"-"` 排除在序列化之外：它含配置私钥，且体量随对端数增长，
+// 对外只暴露 Hash 就够了（T15 的响应里就是 `{"plan": {"hash": ...}}`）。
+type Plan struct {
+	ProfileID string           `json:"profile_id"`
+	Hash      string           `json:"hash"`
+	Artifacts driver.Artifacts `json:"-"`
+	CreatedAt time.Time        `json:"created_at"`
+}
+
+// Applier 负责"渲染 → 写文件 → 跑命令"的事务化执行与回滚。
+//
+// 并发模型：进程内全串行（文件与内核规则集都是全局资源）。mu 覆盖写入与命令执行，
+// 所以两个并发的 Apply 不会交错写同一份配置；代价是一条命令（wg-quick 最长 30s）
+// 执行期间其它 Apply/Stop 会等待——这是刻意的。
+type Applier struct {
+	ex   exec.Executor
+	snap *SnapshotStore
+	log  *slog.Logger
+
+	mu      sync.Mutex
+	pending map[string]Plan
+	applied map[string]string // profileID -> 最近一次**成功**应用的哈希
+	last    map[string]Plan   // profileID -> 最近一次成功应用的计划（回滚源的来源）
+	seq     map[string]int64  // profileID -> 已固化过的最高快照代数
+}
+
+func NewApplier(ex exec.Executor, snapRoot string) *Applier {
+	return &Applier{
+		ex:      ex,
+		snap:    NewSnapshotStore(snapRoot),
+		pending: map[string]Plan{},
+		applied: map[string]string{},
+		last:    map[string]Plan{},
+		seq:     map[string]int64{},
+	}
+}
+
+// WithLogger 注入排障用 logger（返回自身以便链式调用）。
+//
+// 返回自身而不是新实例：Applier 内含 sync.Mutex，按值复制会被 go vet 的 copylocks
+// 拦下，也会让两个"实例"共享同一份加锁状态而看不出问题。请在并发使用前注入。
+func (a *Applier) WithLogger(l *slog.Logger) *Applier {
+	if l == nil {
+		l = slog.Default()
+	}
+	a.log = l
+	return a
+}
+
+// logger 返回注入的 logger；未注入时用进程默认 logger（绝不静默丢弃告警）。
+func (a *Applier) logger() *slog.Logger {
+	if a.log != nil {
+		return a.log
+	}
+	return slog.Default()
+}
+
+// BuildPlan 调用驱动渲染并计算确定性哈希；纯计算，无副作用。
+//
+// 产出的 plan 记在 pending 里，Apply 只接受与之一致的那一份（见 Apply 的注释）。
+func (a *Applier) BuildPlan(p domain.Profile, peers []domain.Peer) (Plan, error) {
+	d, ok := driver.Get(p.Protocol)
+	if !ok {
+		return Plan{}, fmt.Errorf("driver for %s not registered", p.Protocol)
+	}
+	arts, err := d.Plan(p, peers)
+	if err != nil {
+		return Plan{}, err
+	}
+	h, err := artifactsHash(arts)
+	if err != nil {
+		return Plan{}, err
+	}
+	arts.Hash = h
+	plan := Plan{ProfileID: p.ID, Hash: h, Artifacts: arts, CreatedAt: time.Now().UTC()}
+	a.mu.Lock()
+	a.pending[p.ID] = plan
+	a.mu.Unlock()
+	return plan, nil
+}
+
+// artifactsHash 计算"这份计划会做什么"的确定性指纹。
+//
+// 覆盖范围刻意包含**执行语义**而不仅是文件内容：
+//   - 文件按 Path 排序后取 (path, sha256(data), mode)：同一组文件与顺序无关；
+//   - 命令保持声明顺序并取 (argv, timeout, stdin 摘要)：命令顺序与超时都会改变
+//     实际行为，因此必须进哈希；stdin 可能就是 `wg setconf` 的载荷。
+//
+// 不进哈希的：Artifacts.Hash（本函数的结果，防止自指）、Warnings（不是副作用）、
+// Plan.CreatedAt（每次 BuildPlan 都会变，进哈希就没有幂等了）。
+func artifactsHash(arts driver.Artifacts) (string, error) {
+	type fileDigest struct {
+		Path string `json:"path"`
+		SHA  string `json:"sha256"`
+		Mode uint32 `json:"mode"`
+	}
+	type commandDigest struct {
+		Argv      []string `json:"argv"`
+		TimeoutNS int64    `json:"timeout_ns"`
+		StdinSHA  string   `json:"stdin_sha256,omitempty"`
+	}
+	digests := make([]fileDigest, 0, len(arts.Files))
+	for _, f := range arts.Files {
+		sum := sha256.Sum256(f.Data)
+		digests = append(digests, fileDigest{Path: f.Path, SHA: hex.EncodeToString(sum[:]), Mode: uint32(f.Mode)})
+	}
+	sort.Slice(digests, func(i, j int) bool { return digests[i].Path < digests[j].Path })
+	cmds := make([]commandDigest, 0, len(arts.Commands))
+	for _, c := range arts.Commands {
+		cd := commandDigest{Argv: c.Argv, TimeoutNS: int64(c.Timeout)}
+		if len(c.Stdin) > 0 {
+			sum := sha256.Sum256(c.Stdin)
+			cd.StdinSHA = hex.EncodeToString(sum[:])
+		}
+		cmds = append(cmds, cd)
+	}
+	payload, err := json.Marshal(struct {
+		Files    []fileDigest    `json:"files"`
+		Commands []commandDigest `json:"commands"`
+	}{digests, cmds})
+	if err != nil {
+		return "", err
+	}
+	sum := sha256.Sum256(payload)
+	return hex.EncodeToString(sum[:]), nil
+}
+
+// Apply 执行一次计划。
+//
+// 三步，顺序不可换：
+//  1. **校验**：plan.Hash 必须等于"从 plan.Artifacts 重算出来的哈希"，并且等于最近一次
+//     BuildPlan 的 pending。前者挡"哈希没变、内容被换"，后者挡"拿了别的实例/旧轮次的 plan"。
+//  2. **幂等**：applied 已是同一哈希 → 直接返回 nil，不写文件、不跑命令。
+//  3. **快照上一代**：若 last 存在，先把它固化为 seq+1 代快照，再落地新计划。
+//
+// 代数语义（T15 的回滚依赖，改这里必须同步改注释与测试）：
+//
+//	seq[profile] 是"已固化过的最高代数"，第 1 代是**第一次覆盖前**的那一代。
+//	每次成功 Apply 之前，last（= 上一次成功计划）被存成 seq+1 代；于是第 k 代快照的
+//	内容 = 第 k-1 次成功 Apply 的计划，Rollback 取最近一份快照，回到的是"上一代"
+//	而不是"当前代"。第一次成功 Apply 之前没有上一代，因此不产生快照 —— 此时
+//	Rollback 返回 ErrNoSnapshot（"回到从未应用"不是回滚，是另一件事）。
+//
+// 失败语义：命令以非零退出码结束（或 ctx 取消、写盘失败）时**不**写 applied/last，
+// 状态停在上一代；快照已在写文件之前取好，因此半成品也能被 Rollback 换回去。
+// 失败会留下那一代快照，这是刻意的：下一次尝试会再取一份"尝试前"的快照。
+func (a *Applier) Apply(ctx context.Context, plan Plan) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if h, err := artifactsHash(plan.Artifacts); err != nil {
+		return fmt.Errorf("hash plan artifacts: %w", err)
+	} else if h != plan.Hash {
+		// 哈希与内容不自洽：要么调用方改了内容，要么把两个 plan 拼在了一起。
+		return ErrPlanStale
+	}
+	pending, ok := a.pending[plan.ProfileID]
+	if !ok || pending.Hash != plan.Hash {
+		return ErrPlanStale
+	}
+	if a.applied[plan.ProfileID] == plan.Hash {
+		return nil // 幂等：磁盘与内核已经是这一代
+	}
+	if prev, exists := a.last[plan.ProfileID]; exists {
+		gen := a.genFor(plan.ProfileID)
+		if err := a.snap.Save(plan.ProfileID, gen, prev); err != nil {
+			return fmt.Errorf("snapshot %s gen %d: %w", plan.ProfileID, gen, err)
+		}
+		a.seq[plan.ProfileID] = gen
+	}
+	if err := a.writeAndRun(ctx, plan); err != nil {
+		return err
+	}
+	a.applied[plan.ProfileID] = plan.Hash
+	a.last[plan.ProfileID] = plan
+	return nil
+}
+
+// genFor 返回下一次固化应使用的代数（调用方必须持有 a.mu）。
+//
+// seq 惰性从磁盘播种：进程重启后 seq 为空，直接从 1 开始会覆盖上一轮进程留下的
+// 第 1 代快照——那样"上一代"就悄悄变成了更新的内容（见 SnapshotStore.MaxGen）。
+func (a *Applier) genFor(profileID string) int64 {
+	if _, ok := a.seq[profileID]; !ok {
+		a.seq[profileID] = a.snap.MaxGen(profileID)
+	}
+	return a.seq[profileID] + 1
+}
+
+// writeAndRun 落地一份计划的全部副作用：先写文件，再按声明顺序跑命令。
+//
+// 顺序是刻意的：配置文件必须先到位，命令（wg-quick up / wg syncconf）才有东西可读。
+// 命令非零退出码不算 Go error（见 exec.Live.Run 的契约），这里把它翻译成业务错误，
+// 并且**回显 argv 与退出码**——排障时"apply 失败"这一句毫无信息量。
+func (a *Applier) writeAndRun(ctx context.Context, plan Plan) error {
+	for _, f := range plan.Artifacts.Files {
+		if _, err := a.ex.WriteFile(ctx, f.Path, f.Data, f.Mode); err != nil {
+			return fmt.Errorf("write %s: %w", f.Path, err)
+		}
+	}
+	for _, c := range plan.Artifacts.Commands {
+		res, err := a.ex.Run(ctx, c)
+		if err != nil {
+			return fmt.Errorf("run %v: %w", c.Argv, err)
+		}
+		if res.ExitCode != 0 {
+			return fmt.Errorf("run %v: exit %d: %s", c.Argv, res.ExitCode, summarizeStderr(res.Stderr))
+		}
+	}
+	return nil
+}
+
+// maxStderrSummary 是错误信息里 stderr 的上限（字符数，非字节数）。
+//
+// 两个理由：它会进 T15 的事件表与 API 响应；某些命令的 stdout 可能含密钥材料，
+// 因此只取 stderr，并且截断。
+const maxStderrSummary = 200
+
+// summarizeStderr 把子进程 stderr 压成单行限长摘要（空则返回 "<no stderr>"）。
+func summarizeStderr(s string) string {
+	s = strings.Join(strings.Fields(s), " ")
+	if s == "" {
+		return "<no stderr>"
+	}
+	if r := []rune(s); len(r) > maxStderrSummary {
+		s = string(r[:maxStderrSummary]) + "…"
+	}
+	return s
+}
+
+// Stop 停止该实例（P1 无条件下发 down）。
+//
+// DownCommands 是 fail-safe 的：profileID 非法或接口序号越界时返回**空切片**，
+// 因为拼不出一条可信的 wg-quick 路径。此时 Stop 既不报错也不静默：
+//   - 不报错：非法 ID 下"没有可停的东西"不是错误，拿它去 500 会让 UI 卡在中间态；
+//   - 不静默：留一条 warn 日志（带 profile_id / table_id / 具体哪一项非法），
+//     否则这条路径在生产里等于"点了停止、什么都没发生、也没有任何痕迹"；
+//   - 不清 applied：什么都没做，就不能声称"已停止"——否则下一次 Apply 会对着
+//     还在跑的接口再 up 一次。
+func (a *Applier) Stop(ctx context.Context, p domain.Profile) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+
+	cmds := wireguard.DownCommands(p.ID, p.TableID)
+	if len(cmds) == 0 {
+		a.logger().Warn("stop: no down command produced; nothing was stopped",
+			"profile_id", p.ID,
+			"table_id", p.TableID,
+			"profile_id_valid", wireguard.ValidateProfileID(p.ID) == nil,
+			"iface_idx_valid", wireguard.ValidateIfaceIdx(p.TableID) == nil,
+		)
+		return nil
+	}
+	for _, c := range cmds {
+		res, err := a.ex.Run(ctx, c)
+		if err != nil {
+			return fmt.Errorf("down %v: %w", c.Argv, err)
+		}
+		if res.ExitCode != 0 {
+			return fmt.Errorf("down %v: exit %d: %s", c.Argv, res.ExitCode, summarizeStderr(res.Stderr))
+		}
+	}
+	// 接口已 down：磁盘上的配置还在，但"已应用"这件事不再成立，下次 Apply 必须重落地。
+	delete(a.applied, p.ID)
+	return nil
+}
+
+// Rollback 恢复到最近一代快照，并把它作为新的"已应用状态"。
+//
+// 恢复后 applied 与 last 都指向被恢复的那一代：否则紧接着的 Apply 会把"当前状态"
+// 误判成"已经应用过"，或者在取快照时把更新的内容当成"上一代"。
+func (a *Applier) Rollback(ctx context.Context, profileID string) (Plan, error) {
+	prev, err := a.snap.LoadLatest(profileID)
+	if err != nil {
+		// ErrNoSnapshot / ErrSnapshotCorrupt 原样上抛（T15 分别映射 409 / 502）。
+		return Plan{}, err
+	}
+
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return Plan{}, err
+	}
+	if err := a.writeAndRun(ctx, prev); err != nil {
+		return Plan{}, fmt.Errorf("rollback %s: %w", profileID, err)
+	}
+	a.applied[profileID] = prev.Hash
+	a.last[profileID] = prev
+	return prev, nil
+}
