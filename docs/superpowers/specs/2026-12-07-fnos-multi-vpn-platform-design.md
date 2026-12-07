@@ -493,11 +493,33 @@ type EgressHop struct {
 
 ### 8.5 DNS 策略
 
-- 每 Profile 可带 `DNS []string`；
-- Policy 可指定 `DNSGroup`：v1 支持两档
-  1. **系统解析器接管**：备份 `/etc/resolv.conf`（或 fnOS 实际使用的解析配置路径，Doctor 探测），写入并记录"由我们接管"，停用/卸载时还原；
-  2. **dnsmasq 分流**（可选组件，未安装则禁用该档）：按域名后缀 → `server=/corp.example/10.181.0.1`，其余走上行。
-- 明确不做的：让不同策略组使用不同 DNS 且依赖 cgroup（DNS 解析发生在解析器进程 cgroup，语义会误导用户）→ UI 里说明，不做。
+#### 8.5.1 为什么"按策略分 DNS"不能简单实现（影响分析）
+
+DNS 解析的归属不在"发起的应用"，而在**解析器进程**：应用把查询发给 `127.0.0.1:53`，真正发往上游的包由 `systemd-resolved`/`dnsmasq` 发出。nft 的 `socket cgroupv2` 只能给"应用到本机解析器"的那个包打标（目的地是回环，打标无意义），而解析器发往上游的包属于解析器自己的 cgroup。所以"qBittorrent 走 A 隧道的 DNS、浏览器走 B 隧道的 DNS"这种**按进程分 DNS** 在纯 netfilter 层不可达。
+
+若不处理，具体会产生 4 类影响：
+
+| # | 场景 | 影响 | 严重度 |
+|---|---|---|---|
+| I1 | 应用流量走 VPN，DNS 走直连 | **DNS 泄露真实出口**（BT/PT 场景等于白挂 VPN）；解析结果可能指向直连才可达的 CDN 边缘，造成"能解析连不上" | 高 |
+| I2 | 接管全局 DNS 后隧道故障 | 整机域名解析瘫痪，**包括管理面**（`*.local`/DDNS 都挂）；必须由 boot_guard 的 DNS 活性检查兜住 | 高 |
+| I3 | 企业内网 split-horizon 域名 | 走公网 DNS 得到 NXDOMAIN 或错误 IP；只能把整机 DNS 切到该隧道，又导致其余域名被企业 DNS 看到 | 中 |
+| I4 | 两条隧道各带内部 DNS | 只能选一边，另一边的内部域名解析不了 | 中 |
+
+#### 8.5.2 v1 采用的三档（可组合，默认"不接管"）
+
+1. **不接管（默认，零风险）**：不碰系统解析配置；若检测到"流量走隧道但 DNS 走直连"的泄露组合，Doctor 报 `DNS_LEAK_RISK` 并给出建议。
+2. **系统解析器接管**：备份原配置（Doctor 探测 fnOS 实际路径）→ 写入指定上游 → 记录"由我们接管"→ 停用/卸载还原。适用于"全量出海"这种单一出口场景。接管前必须通过 boot_guard 的 DNS 活性检查。
+3. **域名分流（dnsmasq，可选组件）**：按域名后缀映射上游 —— `server=/corp.example/10.181.0.1`、`server=/lan/192.168.10.1`、其余走上行。**这是真正能覆盖多数需求的一档**（内网/企业域名走对应隧道，其余走本地），且实现上只依赖域名，不依赖请求者身份。
+   - 增强：每个上游可**绑定到指定隧道**（上游查询经对应路由表发出，`:上游 → 隧道` 一一对应），从而做到"**按域名选隧道 DNS**"，避免 I3/I4 中"整机 DNS 被迫倾向一边"的问题。
+
+#### 8.5.3 明确不做与残留缺口
+
+- **不做**：按应用/按策略组的 DNS 归属。想做到需要 eBPF 在 socket 层取 `cgroup_id` 再选上游（依赖 `bpf_get_current_cgroup_id` + CO-RE/BTF），而 fnOS 的 `-trim` 内核是否带 BTF 无法离线断言；这类实现一旦 BTF 缺失会静默退化，比"没有这个功能"更危险。**在 UI 上直说缺口**，而不是给一个看起来能选、实际不生效的开关。
+- **残留缺口（必须写进 UI 与文档）**：同一台 NAS 上，"某进程走 A 隧道且其 DNS 也走 A" 无法只靠策略达成；可行替代是 ① 用域名分流让该进程访问的域名指向 A 的上游，或 ② 在该进程自己的配置里指定 DNS 服务器，或 ③ 给该进程单独的网络命名空间（v1 不做）。
+- **能覆盖的替代**：对**局域网客户端**（转发流量），解析请求的来源 IP 可见，可按源分组给出不同上游（`dnsmasq --interface/--listen-address` + 源地址策略路由），这部分是可做的，纳入域名分流档的附属能力。
+
+> 决策待确认：接受"域名分流（含上游绑隧道）+ 明示残留缺口"，还是要求 v2 上 eBPF 方案？
 
 ---
 
@@ -653,7 +675,8 @@ CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at INTEGER)
 | GET | `/events?since=&kind=` | 事件流（分页） |
 | GET | `/events/sse` | SSE 实时流（事件 + 状态 + 指标增量） |
 | GET/POST | `/settings` | 全局设置（监听地址、探测目标、DNS 模式、日志级别） |
-| POST | `/backup` / `/restore` | 加密备份/恢复 |
+| POST | `/backup` / `/restore` | 加密备份/恢复（默认不含主密钥，仅本机可恢复） |
+| POST | `/backup/migration` | 迁移包导出（含主密钥；需二次确认 + 独立强口令 + 审计） |
 | POST | `/system/dns-apply` / `/system/dns-restore` | 解析器接管/还原 |
 
 **横切约定**
@@ -690,7 +713,8 @@ CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at INTEGER)
 - **指标**：60s 采样（rx/tx/peers/up），24h 原始 + 7d 5m 聚合；UI 三档曲线（5m/1h/24h）。
 - **事件**：状态迁移、策略切换、探测翻转、证书到期（30/7/1 天提醒）、配额接近/超限、apply 失败。
 - **体检项（Doctor）**：内核版本/发行版、`wireguard` 模块可加载、`/dev/net/tun`、`ip_forward`、`nft` 后端与 `iptables-legacy` 混用、`openvpn`/`swanctl` 二进制与版本、端口占用（500/4500/1194/51820/8099）、fnOS 自身端口占用、既有 `fnv-*` 接口残留、磁盘空间、systemd unit 状态、`dnsmasq` 可用性、cgroup v2 挂载与 `socket cgroupv2` 支持。
-- **备份**：全量 bundle（profiles + peers + policies + 设置 + 证书，**不含**主密钥或用口令重新封装），AES-GCM 口令加密，`.fnvbak` 文件；恢复时校验版本 + 冲突策略（覆盖/合并/新建）。
+- **备份（默认不含主密钥）**：全量 bundle（profiles + peers + policies + 设置 + 证书），`spec_enc`/私钥等字段**保持加密原样**，AES-GCM 口令加密为 `.fnvbak`；恢复时校验版本 + 冲突策略（覆盖/合并/新建）。由于主密钥不在包内，**默认备份只能恢复到本机**（或恢复到持有同一 `master.key` 的机器）——这是有意的安全取舍。
+- **迁移模式（跨机恢复的唯一正规路径）**：显式导出「迁移包」= 备份包 + `master.key`，要求 ① 二次确认弹窗逐条列出将要泄露的内容，② 独立强口令（≥16 位）+ 二次校验，③ 落审计事件 `backup.migration_exported`，④ UI 永久提示"迁移完成后必须轮换所有对端密钥"。恢复方导入后自动生成 `key-rotation` 待办清单。
 - **升级**：`upgrade_init` 做 DB 迁移（`schema_migrations`）+ 配置兼容转换；迁移失败即回滚到备份 DB。
 - **卸载**：停服务 → 停所有隧道 → 还原 `ip_forward`/DNS/`nft` 表 → 删除自身规则与接口 → 询问保留/删除数据。
 
@@ -868,11 +892,19 @@ WantedBy=multi-user.target
 | fpk 壳的执行身份/`extra-groups` 未验证 | 壳可能起不来 | 标注"需真机验收"；壳失败不影响主路径（Web 仍可直连） |
 | 无特权环境无法验证真隧道 | 交付可信度 | 明确分层声明 + L4 清单 + DryRun 全链路证明控制面正确 |
 
-**未决（需用户拍板或后续确认）**
-1. 证书默认算法：ECDSA P-384（现代、快）还是 RSA-2048（最大兼容）？→ 建议默认 ECDSA，提供切换。
-2. 是否默认启用 TOTP 2FA？（建议默认关闭、引导开启）
-3. 管理端口默认 `8099` 是否与你的 fnOS 环境冲突？
-4. 备份是否包含主密钥（决定"跨机恢复是否可行"与"泄露风险"的取舍）。
+**已决（2026-12-07 用户拍板）**
+
+| # | 问题 | 决定 | 落地要求 |
+|---|---|---|---|
+| F1 | 证书默认算法 | **ECDSA P-384** 为默认，UI 提供切 RSA-2048 | OpenVPN/IKEv2 新实例默认 P-384；已有实例不自动迁移，仅在"重建 PKI"时提示 |
+| F2 | TOTP 2FA | **默认关闭**，首次登录后引导开启 | 概览页一次性提示卡（可关闭）；开启时展示恢复码并要求保存 |
+| F3 | 管理端口 | 默认 `8099`，用户确认无冲突 | Doctor 启动时查占用；冲突则拒绝启动并提示改 `config.toml` |
+| F4 | 备份是否含主密钥 | **默认不含** | 见 §13 迁移模式：跨机迁移需显式「迁移包」（含主密钥，二次确认 + 独立强口令） |
+| F5 | fpk 特权方式 | **窄授权 sudoers**（四条 systemctl 命令），不做 setuid | 见 §15.2；`sudoers.d` 文件 0440 root:root，安装时按 `visudo -c` 校验 |
+
+**仍待确认**
+1. §8.5 DNS：接受"域名分流 + 上游绑隧道 + 明示残留缺口"，还是要求 eBPF 方案？
+2. 是否需要在 P1 就提供"站点到站点（site-to-site）"向导，还是先只做"设备接入"？
 
 ---
 
@@ -888,6 +920,11 @@ WantedBy=multi-user.target
 | D6 | 变更必须 Plan→Apply（plan_hash 校验） | 防"看到 A 执行 B"，让破坏性操作可审计 | 直接应用（NAS 上事故成本高） |
 | D7 | 开机不阻塞 + boot_guard 自动回滚 | fnOS 已有开机卡死前车之鉴 | 常规 `Requires=` 强依赖（失败即卡 boot） |
 | D8 | 密钥静态加密，主密钥落盘而非口令派生 | 无人值守自启是 NAS 的核心场景 | 口令派生（重启后隧道全挂，需人解锁） |
+| D9 | 默认备份不含主密钥，跨机迁移走显式「迁移包」 | 备份文件泄露≠全部密钥泄露；迁移仍可行但有强门槛 | 备份含主密钥（一次文件泄露=全部身份被接管） |
+| D10 | fpk 用窄授权 sudoers，不用 setuid helper | 权限面最小、可 `visudo -c` 校验、无需 root 发布身份 | setuid（fnOS 安全策略更易拦，SUID 本体是攻击面） |
+| D11 | 证书默认 ECDSA P-384，可切 RSA-2048 | 现代默认、握手更快；老客户端可切 | 默认 RSA（体积大、握手慢，但零兼容问题） |
+| D12 | DNS 不做按进程归属，只做域名分流+上游绑隧道，并明示缺口 | 纯 netfilter 层无法归属请求者；eBPF 依赖 BTF，fnOS trim 内核不可断言，静默退化更危险 | 假开关（看起来能设、实际不生效） |
+| D13 | 状态机建模 `degraded` | 隧道活着但出不去是最常见真实态，糊成 `up` 会误导排障 | 只有 up/down（用户看到绿点却上不了网） |
 
 ---
 
@@ -904,7 +941,7 @@ WantedBy=multi-user.target
 
 ### B. 事件类型（`events.kind`）
 
-`profile.created/updated/deleted`、`profile.state_changed`、`profile.apply_failed_rolled_back`、`peer.added/removed/revoked`、`peer.quota_exceeded`、`policy.created/updated/deleted`、`policy.switched`、`tunnel.degraded/recovered`、`drift.detected`、`cert.expiring`、`dns.taken_over/restored`、`auth.login/login_failed/password_changed/totp_enabled`、`backup.created/restored`、`system.doctor_ran`、`system.upgrade_migrated`、`boot_guard.tripped`、`autostart.disabled`、`boot.completed`
+`profile.created/updated/deleted`、`profile.state_changed`、`profile.apply_failed_rolled_back`、`peer.added/removed/revoked`、`peer.quota_exceeded`、`policy.created/updated/deleted`、`policy.switched`、`tunnel.degraded/recovered`、`drift.detected`、`cert.expiring`、`dns.taken_over/restored`、`auth.login/login_failed/password_changed/totp_enabled`、`backup.created/restored/migration_exported`、`key.rotation_required`、`system.doctor_ran`、`system.upgrade_migrated`、`boot_guard.tripped`、`autostart.disabled`、`boot.completed`
 
 ### C. 错误码（稳定标识）
 
