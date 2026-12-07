@@ -31,6 +31,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/netip"
+	"strconv"
 	"sync"
 	"time"
 
@@ -92,6 +93,9 @@ type EngineDeps struct {
 	// Budget 覆盖 SwitchBudget（0 = 用 SwitchBudget）。存在的唯一理由：
 	// 让"超预算"能被**确定性**测出来（注入时钟 + 小预算），而不是靠真的跑 5 秒。
 	Budget time.Duration
+	// SysRoot 是 sysfs 根（空 = "/sys"）。接口计数从 <root>/class/net/<iface>/statistics
+	// 读，因此单测可以注入临时目录 —— 与 ReadIfaceCounters 的 root 参数同源。
+	SysRoot string
 }
 
 // Result 是一次收敛的结果（成功与"跳过"都返回，便于上层如实汇报）。
@@ -126,7 +130,44 @@ type Result struct {
 	Budget  time.Duration
 }
 
+// TunnelState 是观测面看到的单条隧道（index/mark/table/prio 是同一个 idx 的四个投影）。
+type TunnelState struct {
+	ProfileID string
+	Iface     string
+	Idx       int
+	Mark      uint32
+	Table     int
+	Prio      int
+	Health    policy.Health
+	// Active 表示这条隧道是**某条策略当前选中的出口**（不是"接口在"）。
+	Active bool
+}
+
+// PolicyState 是观测面看到的单条策略（纯投影，不含健康策略细节）。
+type PolicyState struct {
+	ID         string
+	Name       string
+	ActiveHop  string
+	Hops       []policy.EgressHop
+	Enabled    bool
+	Switchback policy.SwitchbackMode
+}
+
+// RouteEntry 是我方期望路由里的一条（来自 policy.RuleOps 的 `route replace`）。
+//
+// 它是**算出来的期望值**，不是观测值 —— 与 Counters/Iface 的 observed 语义刻意不同：
+// 期望值在未观测时依然可用（这也是它能进 State 的理由）。
+type RouteEntry struct {
+	Table int
+	Dst   string
+	Dev   string
+}
+
 // State 是引擎的只读快照（Task 13 的观测采集与 UI 都读它）。
+//
+// 观测聚合规则（硬约束 1）：每个来源带自己的 observability，**不合并成一句**。
+// 任一来源 observed ⇒ Observed=true 只是"至少有一项是真采集"，绝不代表全部可信；
+// 未观测的来源逐条进 Problems（必须给出原因，不许只说"没数据"）。
 type State struct {
 	Health     map[string]policy.Health
 	Active     map[string]policy.ActiveHop
@@ -139,6 +180,30 @@ type State struct {
 	// 会把"流量被丢弃"显示成"走直连"（M1.2）。
 	HopKinds     map[string]policy.HopKind
 	LastLoadedAt time.Time
+
+	// Mark 是我方 mark 空间的基值（0x5600）。随观测面透出，是为了让 UI/排障不必
+	// 自己写死魔数：MarkFor(idx) = Mark|idx、TableFor(idx) = 1000+idx。
+	Mark  int64
+	Guard policy.Guard
+
+	Tunnels  []TunnelState
+	Policies []PolicyState
+	// Rules 是现行 `ip rule`（observed 时才有内容）。
+	Rules  []policy.ExistingRule
+	Routes []RouteEntry
+	// Counters 是 nft 规则计数器（observed 时才有内容）。
+	Counters []netctl.RuleCounter
+	Iface    map[string]netctl.IfaceCounters
+	// Checks 是**上一次成功装载**的自检结果（未装载过则为空：没测过，不是"通过"）。
+	Checks []netctl.Check
+
+	// Observed 是各来源的 OR（"至少有一项真采集"）。
+	Observed bool
+	// RulesObserved / CountersObserved 是本项自己的观测标记（逐项，不合并）。
+	RulesObserved    bool
+	CountersObserved bool
+	// Problems 逐条记录**为什么**某项未观测（含解析失败原因）。
+	Problems []string
 }
 
 // Engine 是收敛循环的持有者。
@@ -160,6 +225,9 @@ type Engine struct {
 	gen          int64
 	reloads      int
 	lastLoadedAt time.Time
+	// lastChecks 是上一次成功装载的自检结果（Task 13 的 State 透出它）。
+	// 只有成功装载才更新：失败/回滚时的自检结果是"没测成"，不该冒充观测。
+	lastChecks []netctl.Check
 }
 
 // NewEngine 构造引擎。nil 的 Now/Logger 用默认实现（Now=time.Now 只用于生产装配；
@@ -303,7 +371,19 @@ func (e *Engine) Reconcile(ctx context.Context, reason string) (Result, error) {
 	return e.reconcile(ctx, active, time.Time{}, reason)
 }
 
-// State 返回引擎的只读快照（健康表 + 活动出口 + 出口语义 + 代数）。
+// State 返回引擎的只读快照（任务 13：观测采集 + 期望值 + 决策投影）。
+//
+// 采集来源与各自的失败语义（硬约束 1：真采集，失败显式）：
+//
+//	nft -j list table inet fnosvpn   → Counters（按 comment 归因；解析失败 = 显式 error 条目）
+//	<sysfs>/class/net/<iface>/statistics → Iface（接口不在 = Observed=false，不是零流量）
+//	ip -4 -j rule show                → Rules（未观测 ≠ 没有规则）
+//	policy.RuleOps(Ruleset)           → Routes（**期望值**，不依赖观测）
+//	policy.Compile + 决策表            → Tunnels / Policies / HopKinds
+//	上一次装载的 netctl.Check          → Checks
+//
+// 只有 store 读失败才返回 error：观测项失败进 Problems，因为它们不是"这次查询失败"，
+// 而是"这台机器现在看不到现状"—— 那是要被显示出来的事实，不是把整个 State 打掉。
 func (e *Engine) State(ctx context.Context) (State, error) {
 	active, err := e.d.Store.ActiveHops(ctx)
 	if err != nil {
@@ -313,8 +393,28 @@ func (e *Engine) State(ctx context.Context) (State, error) {
 	if err != nil {
 		return State{}, err
 	}
+	var tunnels []policy.Tunnel
+	if e.d.TunnelSource != nil {
+		if tunnels, err = e.d.TunnelSource(ctx); err != nil {
+			return State{}, err
+		}
+	}
+
+	st := State{
+		Active:   active,
+		Mark:     int64(policy.MarkBase),
+		Guard:    e.d.Guard,
+		Tunnels:  []TunnelState{},
+		Policies: []PolicyState{},
+		Rules:    []policy.ExistingRule{},
+		Routes:   []RouteEntry{},
+		Counters: []netctl.RuleCounter{},
+		Checks:   []netctl.Check{},
+		Iface:    map[string]netctl.IfaceCounters{},
+	}
+
+	// ① 决策投影 + 健康表（内存态，在锁内拷贝）。
 	e.mu.Lock()
-	defer e.mu.Unlock()
 	health := make(map[string]policy.Health, len(e.health))
 	for k, v := range e.health {
 		health[k] = v
@@ -326,8 +426,131 @@ func (e *Engine) State(ctx context.Context) (State, error) {
 		}
 		kinds[p.ID] = p.HopKind(active[p.ID])
 	}
-	return State{Health: health, Active: active, HopKinds: kinds, Generation: e.gen,
-		Reloads: e.reloads, LastHash: e.lastHash, LastLoadedAt: e.lastLoadedAt}, nil
+	st.Health, st.HopKinds = health, kinds
+	st.Generation, st.Reloads, st.LastHash, st.LastLoadedAt = e.gen, e.reloads, e.lastHash, e.lastLoadedAt
+	st.Checks = append([]netctl.Check(nil), e.lastChecks...)
+	e.mu.Unlock()
+
+	// ② 隧道投影。Active 的语义是"某条策略当前选中的出口"，不是"接口在"。
+	chosen := map[string]bool{}
+	for _, h := range active {
+		if h.ProfileID != "" {
+			chosen[h.ProfileID] = true
+		}
+	}
+	for _, t := range tunnels {
+		h := health[t.ProfileID]
+		if h.State == "" {
+			h.State = policy.HealthUnknown // 零值不是第五种状态：归一成"还没观测过"
+		}
+		st.Tunnels = append(st.Tunnels, TunnelState{
+			ProfileID: t.ProfileID, Iface: t.Iface, Idx: t.Idx,
+			Mark: t.Mark, Table: t.Table, Prio: t.Prio,
+			Health: h, Active: chosen[t.ProfileID],
+		})
+	}
+
+	// ③ 策略投影（候选按优先级升序，直连以 ProfileID=="" 表达）。
+	for _, p := range policies {
+		if p == nil {
+			continue
+		}
+		st.Policies = append(st.Policies, PolicyState{
+			ID: p.ID, Name: p.Name, ActiveHop: active[p.ID].ProfileID,
+			Hops: p.HopsSorted(), Enabled: p.Enabled, Switchback: p.Switchback,
+		})
+	}
+
+	// ④ 现行 ip 规则 + nft 计数器（两个独立的观测来源，各自标记）。
+	if e.d.Loader == nil {
+		st.Problems = append(st.Problems, "rules: 未观测（没有注入 Loader）")
+		st.Problems = append(st.Problems, "counters: 未观测（没有注入 Loader）")
+	} else {
+		if rules, obs, rerr := e.d.Loader.ListRules(ctx); rerr != nil {
+			st.Problems = append(st.Problems, "rules: "+rerr.Error())
+		} else if !obs {
+			st.Problems = append(st.Problems, "rules: 未观测（`ip -4 -j rule show` 没有输出）")
+		} else {
+			st.Rules, st.RulesObserved = rules, true
+		}
+		counters, cobs, cerr := e.d.Loader.Counters(ctx)
+		switch {
+		case cerr != nil:
+			st.Problems = append(st.Problems, "counters: "+cerr.Error())
+		case !cobs:
+			st.Problems = append(st.Problems, "counters: 未观测（`nft -j list table` 没有输出或表不存在）")
+		default:
+			st.Counters, st.CountersObserved = counters, true
+		}
+	}
+
+	// ⑤ sysfs 接口计数（直接读，不跑命令；真实路径由 SysRoot 注入）。
+	sysRoot := e.d.SysRoot
+	if sysRoot == "" {
+		sysRoot = defaultSysRoot
+	}
+	for _, t := range tunnels {
+		c := netctl.ReadIfaceCounters(sysRoot, t.Iface)
+		st.Iface[t.Iface] = c
+		if !c.Observed {
+			st.Problems = append(st.Problems, "iface "+t.Iface+": 未观测（读不到 "+sysRoot+"/class/net/"+t.Iface+"/statistics）")
+		}
+	}
+
+	// ⑥ 期望路由：从**同一份** Ruleset 的 RuleOps 推导（与原子装载同源）。
+	compiled := projectPolicies(policies, active, tunnelIndex(tunnels))
+	rs, cerr := policy.Compile(policy.CompileInput{
+		Policies:   compiled,
+		Tunnels:    tunnels,
+		Active:     flatActive(active),
+		Guard:      e.d.Guard,
+		Generation: st.Generation,
+	})
+	if cerr != nil {
+		st.Problems = append(st.Problems, "routes: 编译失败（"+cerr.Error()+"）")
+	} else {
+		st.Routes = routeEntries(policy.RuleOps(rs))
+	}
+
+	// ⑦ 聚合：OR 只说明"至少有一项是真采集"，逐项标记才是判据。
+	st.Observed = st.RulesObserved || st.CountersObserved
+	for _, c := range st.Iface {
+		st.Observed = st.Observed || c.Observed
+	}
+	for _, c := range st.Checks {
+		st.Observed = st.Observed || c.Observed
+	}
+	return st, nil
+}
+
+// defaultSysRoot 是生产环境的 sysfs 根（接口计数的唯一来源）。
+const defaultSysRoot = "/sys"
+
+// routeEntries 把 `route replace` 类 op 转成观测面的 RouteEntry（dst/dev/table）。
+//
+// 只看 Argv 不看 Kind：Kind 是 policy 包的内部语义标签，执行/观测都应以 argv 为准
+// （与 netctl.tablesFromOps 的判据一致）。
+func routeEntries(ops []policy.IPOp) []RouteEntry {
+	out := make([]RouteEntry, 0, len(ops))
+	for _, op := range ops {
+		a := op.Argv
+		if len(a) < 6 || a[2] != "route" || a[3] != "replace" {
+			continue
+		}
+		re := RouteEntry{Dst: a[4]}
+		for i := 5; i+1 < len(a); i++ {
+			switch a[i] {
+			case "dev":
+				re.Dev = a[i+1]
+			case "table":
+				if n, err := strconv.Atoi(a[i+1]); err == nil {
+					re.Table = n
+				}
+			}
+		}
+		out = append(out, re)
+	}
+	return out
 }
 
 // Run 是阻塞循环（DRY-RUN 部署下由 app 决定不启动）。
@@ -447,6 +670,8 @@ func (e *Engine) reconcile(ctx context.Context, active map[string]policy.ActiveH
 
 	e.mu.Lock()
 	e.lastHash, e.reloads, e.gen, e.lastLoadedAt = hash, e.reloads+1, gen+1, e.d.Now()
+	// 自检结果只有**成功装载**才配叫观测：失败/回滚时那些 Check 是"没测成"。
+	e.lastChecks = append([]netctl.Check(nil), rcpt.Checks...)
 	e.mu.Unlock()
 	res.Loaded, res.Generation = true, gen+1
 	if !budgetStart.IsZero() && e.elapsed(budgetStart) > e.budget() {

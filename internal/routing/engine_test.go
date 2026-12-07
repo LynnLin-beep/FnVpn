@@ -191,13 +191,14 @@ func (c *fakeClock) Step(d time.Duration) {
 // ---------- fixture ----------
 
 type fixture struct {
-	t      *testing.T
-	eng    *Engine
-	store  *fakeStore
-	ex     *exec.DryRun
-	clock  *fakeClock
-	prober *fakeProber
-	runDir string
+	t       *testing.T
+	eng     *Engine
+	store   *fakeStore
+	ex      *exec.DryRun
+	clock   *fakeClock
+	prober  *fakeProber
+	runDir  string
+	sysRoot string // 注入的 sysfs 根（生产 /sys）：接口计数的唯一来源
 
 	mu     sync.Mutex
 	events []string // "kind|policyID|message"
@@ -205,13 +206,21 @@ type fixture struct {
 
 func newFixture(t *testing.T, p *policy.Policy) *fixture {
 	t.Helper()
+	f := newBareFixture(t, p)
+	f.injectHappyState()
+	return f
+}
+
+// newBareFixture 构造**不注入任何伪输出**的 fixture（观测面用例需要"真未观测"的基线）。
+func newBareFixture(t *testing.T, p *policy.Policy) *fixture {
+	t.Helper()
 	root := t.TempDir()
 	ex := exec.NewDryRun(root)
 	runDir := filepath.Join(root, "run")
+	sysRoot := filepath.Join(root, "sys")
 	loader := netctl.NewLoader(ex, runDir).WithSnapshotDir(filepath.Join(root, "snap"))
 	f := &fixture{t: t, store: newFakeStore(p), ex: ex, clock: &fakeClock{now: t0},
-		prober: newFakeProber(), runDir: runDir}
-	f.injectHappyState()
+		prober: newFakeProber(), runDir: runDir, sysRoot: sysRoot}
 	f.eng = NewEngine(EngineDeps{
 		Store:  f.store,
 		Exec:   ex,
@@ -221,9 +230,10 @@ func newFixture(t *testing.T, p *policy.Policy) *fixture {
 		TunnelSource: func(context.Context) ([]policy.Tunnel, error) {
 			return testTunnels(), nil
 		},
-		Guard:  policy.NewGuard(nil, 0, nil),
-		Now:    f.clock.Now,
-		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+		Guard:   policy.NewGuard(nil, 0, nil),
+		Now:     f.clock.Now,
+		SysRoot: sysRoot,
+		Logger:  slog.New(slog.NewTextHandler(io.Discard, nil)),
 		Emit: func(_ context.Context, kind, severity, policyID, message, _ string) error {
 			f.mu.Lock()
 			defer f.mu.Unlock()
