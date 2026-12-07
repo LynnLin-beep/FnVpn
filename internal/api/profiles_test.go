@@ -3,8 +3,13 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -12,6 +17,7 @@ import (
 	"github.com/fnosvpn/fnosvpn/internal/domain"
 	"github.com/fnosvpn/fnosvpn/internal/driver/wireguard"
 	"github.com/fnosvpn/fnosvpn/internal/exec"
+	"github.com/fnosvpn/fnosvpn/internal/store"
 )
 
 // createResp 是 POST /profiles 的响应外形（id + 计划哈希是硬契约）。
@@ -931,5 +937,341 @@ func TestDisableNeverAppliedProfileIsNoop(t *testing.T) {
 	// 连点两次也必须成功（幂等）。
 	if rec := doJSON(t, h, "POST", "/api/v1/profiles/"+cr.ID+"/disable", nil, hdr); rec.Code != http.StatusOK {
 		t.Fatalf("second disable must also succeed, got %d %s", rec.Code, rec.Body)
+	}
+}
+
+// ---- 修复轮 1：C2（PSK 落进服务端配置）---------------------------------------
+
+// clientPSKOf 从客户端 conf 里取出 PresharedKey。
+func clientPSKOf(t *testing.T, conf string) string {
+	t.Helper()
+	for _, line := range strings.Split(conf, "\n") {
+		if v, ok := strings.CutPrefix(line, "PresharedKey = "); ok {
+			return strings.TrimSpace(v)
+		}
+	}
+	t.Fatal("client conf has no PresharedKey")
+	return ""
+}
+
+// C2①：服务端 conf **真正写出来的文件**里必须带该对端的 PresharedKey。
+//
+// 为什么要读影子文件而不是只看 plan 结构：plan 正确但驱动/写入路径丢字段同样是 bug，
+// 而且"客户端有 PSK、服务端没有"在 dry-run 下不会报错，只有落盘文本能证明。
+func TestServerConfCarriesPeerPSKOnDisk(t *testing.T) {
+	srv, _, dir := newTestServerWithDir(t, "pw-123456")
+	h := srv.Handler()
+	c, csrf := loginOK(t, h, "pw-123456")
+	hdr := authHdr(c.String(), csrf)
+	cr := mustCreateProfile(t, h, hdr, "psk-home")
+
+	prec := doJSON(t, h, "POST", "/api/v1/profiles/"+cr.ID+"/peers", map[string]any{"name": "手机"}, hdr)
+	if prec.Code != http.StatusCreated {
+		t.Fatalf("peer: %d %s", prec.Code, prec.Body)
+	}
+	var peer struct {
+		PublicKey  string `json:"public_key"`
+		ConfigText string `json:"config_text"`
+	}
+	_ = json.Unmarshal(prec.Body.Bytes(), &peer)
+	psk := clientPSKOf(t, peer.ConfigText)
+
+	// 加了对端 ⇒ 计划变了，必须重新取哈希再应用（旧的会 409 PLAN_STALE）。
+	prec = doJSON(t, h, "POST", "/api/v1/profiles/"+cr.ID+"/plan", nil, hdr)
+	if prec.Code != http.StatusOK {
+		t.Fatalf("plan: %d %s", prec.Code, prec.Body)
+	}
+	var plan struct {
+		Hash string `json:"hash"`
+	}
+	_ = json.Unmarshal(prec.Body.Bytes(), &plan)
+
+	// 应用（DryRun 会把文件真的写进影子根）。
+	if rec := doJSON(t, h, "POST", "/api/v1/profiles/"+cr.ID+"/apply",
+		map[string]string{"plan_hash": plan.Hash}, hdr); rec.Code != http.StatusOK {
+		t.Fatalf("apply: %d %s", rec.Code, rec.Body)
+	}
+
+	confPath := filepath.Join(dir, "dryroot", wireguard.ConfPath(cr.ID, cr.TableID))
+	raw, err := os.ReadFile(confPath)
+	if err != nil {
+		t.Fatalf("server conf was not written to %s: %v", confPath, err)
+	}
+	conf := string(raw)
+	if !strings.Contains(conf, "PresharedKey = "+psk) {
+		t.Fatalf("server conf must carry the peer PSK (else every handshake fails):\n%s", conf)
+	}
+	if !strings.Contains(conf, peer.PublicKey) {
+		t.Fatalf("server conf must carry the peer public key:\n%s", conf)
+	}
+}
+
+// C2②：PSK 密文坏了必须 500，绝不退化成"没有 PSK 的配置"。
+func TestCorruptPeerPSKFailsPlan(t *testing.T) {
+	srv, st := newTestServer(t, "pw-123456")
+	h := srv.Handler()
+	c, csrf := loginOK(t, h, "pw-123456")
+	hdr := authHdr(c.String(), csrf)
+	cr := mustCreateProfile(t, h, hdr, "psk-corrupt")
+
+	prec := doJSON(t, h, "POST", "/api/v1/profiles/"+cr.ID+"/peers", map[string]any{"name": "手机"}, hdr)
+	if prec.Code != http.StatusCreated {
+		t.Fatalf("peer: %d %s", prec.Code, prec.Body)
+	}
+	var peer struct {
+		ID string `json:"id"`
+	}
+	_ = json.Unmarshal(prec.Body.Bytes(), &peer)
+
+	// 把密文换成一段不可能是有效密文的字节（长度 < nonce）。
+	p, _, err := st.GetPeer(context.Background(), cr.ID, peer.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.UpdatePeer(context.Background(), p, []byte("boom")); err != nil {
+		t.Fatalf("tamper psk: %v", err)
+	}
+
+	rec := doJSON(t, h, "POST", "/api/v1/profiles/"+cr.ID+"/plan", nil, hdr)
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("corrupt psk must 500, got %d %s", rec.Code, rec.Body)
+	}
+	if code := errCode(t, rec); code != "PEER_SECRET_CORRUPT" {
+		t.Fatalf("want PEER_SECRET_CORRUPT, got %q", code)
+	}
+	// 同理：/apply 也不能给出一份"少了 PSK"的计划。
+	if rec := doJSON(t, h, "POST", "/api/v1/profiles/"+cr.ID+"/apply",
+		map[string]string{"plan_hash": cr.Plan.Hash}, hdr); rec.Code != http.StatusInternalServerError {
+		t.Fatalf("apply with corrupt psk must 500, got %d %s", rec.Code, rec.Body)
+	}
+}
+
+// ---- 修复轮 1：I1（PATCH 不接受 private_key）--------------------------------
+
+func TestPatchRejectsPrivateKey(t *testing.T) {
+	srv, _ := newTestServer(t, "pw-123456")
+	h := srv.Handler()
+	c, csrf := loginOK(t, h, "pw-123456")
+	hdr := authHdr(c.String(), csrf)
+	const origPriv = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+	const newPriv = "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB="
+
+	rec := doJSON(t, h, "POST", "/api/v1/profiles", map[string]any{
+		"name": "nokey", "protocol": "wireguard", "role": "server",
+		"spec": map[string]any{"listen_port": 51820, "address": "10.181.0.1/24", "mtu": 1420, "private_key": origPriv},
+	}, hdr)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("create: %d %s", rec.Code, rec.Body)
+	}
+	var cr createResp
+	_ = json.Unmarshal(rec.Body.Bytes(), &cr)
+
+	rec = doJSON(t, h, "PATCH", "/api/v1/profiles/"+cr.ID, map[string]any{
+		"spec": map[string]any{"listen_port": 51820, "address": "10.181.0.1/24", "mtu": 1420, "private_key": newPriv},
+	}, hdr)
+	if rec.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("patch with private_key must 422, got %d %s", rec.Code, rec.Body)
+	}
+	if code := errCode(t, rec); code != "PRIVATE_KEY_IMMUTABLE" {
+		t.Fatalf("want PRIVATE_KEY_IMMUTABLE, got %q", code)
+	}
+	// 空串也算"出现"，同样拒绝（否则会有"传空 = 不换"的歧义）。
+	rec = doJSON(t, h, "PATCH", "/api/v1/profiles/"+cr.ID, map[string]any{
+		"spec": map[string]any{"listen_port": 51820, "address": "10.181.0.1/24", "mtu": 1420, "private_key": ""},
+	}, hdr)
+	if rec.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("patch with empty private_key must 422, got %d %s", rec.Code, rec.Body)
+	}
+
+	// 规格一个字都没变。
+	p, err := loadProfileForTest(srv, cr.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sp := p.Spec.(domain.WGServerSpec)
+	if sp.PrivateKey != origPriv || sp.MTU != 1420 {
+		t.Fatalf("rejected patch must not modify the spec: %+v", sp)
+	}
+}
+
+// ---- 修复轮 1：I2（issue 正文统一脱敏）--------------------------------------
+
+func TestIssueRedactionCoversMessageAndHint(t *testing.T) {
+	key := strings.Repeat("K", 43) + "="
+	iss := []domain.Issue{
+		{Field: "spec", Code: "SPEC_INVALID", Severity: domain.SeverityError,
+			Message: "解析失败: " + key, Hint: "PrivateKey = " + key},
+		{Field: "mtu", Code: "MTU_RANGE", Severity: domain.SeverityError,
+			Message: "MTU 必须在 576-1600", Hint: "默认 1420"},
+	}
+	out := redactIssues(iss)
+	if strings.Contains(out[0].Message, key) || strings.Contains(out[0].Hint, key) {
+		t.Fatalf("issue text must be redacted: %+v", out[0])
+	}
+	if !strings.Contains(out[0].Message, "[redacted-key]") || !strings.Contains(out[0].Hint, "[redacted-key]") {
+		t.Fatalf("redaction marker missing: %+v", out[0])
+	}
+	// 稳定契约字段不许被改写。
+	if out[0].Code != "SPEC_INVALID" || out[0].Field != "spec" {
+		t.Fatalf("code/field are contract, must not change: %+v", out[0])
+	}
+	// 不含密钥的提示保持原样。
+	if out[1].Message != iss[1].Message || out[1].Hint != iss[1].Hint {
+		t.Fatalf("clean issue must be untouched: %+v", out[1])
+	}
+}
+
+// I2 端到端：解析错误会把用户输入原样回显，因此 422 的 issue 正文必须打码。
+func TestIssueRedactionEndToEnd(t *testing.T) {
+	srv, _ := newTestServer(t, "pw-123456")
+	h := srv.Handler()
+	c, csrf := loginOK(t, h, "pw-123456")
+	hdr := authHdr(c.String(), csrf)
+
+	keyLike := strings.Repeat("Q", 43) + "="
+	rec := doJSON(t, h, "POST", "/api/v1/profiles", map[string]any{
+		"name": "leaky", "protocol": "wireguard", "role": "client",
+		"spec": map[string]any{
+			"address": "10.181.0.9/24", "mtu": 1420,
+			"peer_public_key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+			"endpoint":        "vpn.example.com:51820", "mode": "split",
+			"split_cidrs": []string{keyLike}, // 非法 CIDR，错误串会回显原文
+		},
+	}, hdr)
+	if rec.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("bad split cidr must 422, got %d %s", rec.Code, rec.Body)
+	}
+	if strings.Contains(rec.Body.String(), keyLike) {
+		t.Fatalf("issue text leaks a key-shaped token: %s", rec.Body)
+	}
+	if !strings.Contains(rec.Body.String(), "[redacted-key]") {
+		t.Fatalf("issue text must show the redaction marker: %s", rec.Body)
+	}
+}
+
+// ---- 修复轮 1：I3（对端 IP 唯一索引与重试）----------------------------------
+
+// I3①②：迁移可重复执行；同一实例内重复的 tunnel_ip 由唯一索引拦下并归一成 ErrDuplicate。
+func TestPeerIPUniqueIndex(t *testing.T) {
+	srv, st := newTestServer(t, "pw-123456")
+	h := srv.Handler()
+	c, csrf := loginOK(t, h, "pw-123456")
+	hdr := authHdr(c.String(), csrf)
+	cr := mustCreateProfile(t, h, hdr, "ip-unique")
+
+	prec := doJSON(t, h, "POST", "/api/v1/profiles/"+cr.ID+"/peers", map[string]any{"name": "手机"}, hdr)
+	if prec.Code != http.StatusCreated {
+		t.Fatalf("peer: %d %s", prec.Code, prec.Body)
+	}
+	var peer struct {
+		TunnelIP string `json:"tunnel_ip"`
+	}
+	_ = json.Unmarshal(prec.Body.Bytes(), &peer)
+	ip, err := netip.ParseAddr(peer.TunnelIP)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// ① 迁移幂等：再跑一次不报错（迁移器按版本跳过，SQL 本身也是 IF NOT EXISTS）。
+	if err := st.Migrate(context.Background()); err != nil {
+		t.Fatalf("migration must be idempotent: %v", err)
+	}
+
+	// ② 直接插入一个占用同一 tunnel_ip 的对端 → ErrDuplicate（不是"静默成功"）。
+	dup := &domain.Peer{
+		ID: "peer_dupip000001", ProfileID: cr.ID, Name: "另一个", Kind: domain.PeerDevice,
+		PublicKey: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=", TunnelIP: ip,
+		Enabled: true, CreatedAt: time.Now().UTC(),
+	}
+	if err := st.CreatePeer(context.Background(), dup, nil); !errors.Is(err, store.ErrDuplicate) {
+		t.Fatalf("duplicate tunnel ip must be ErrDuplicate, got %v", err)
+	}
+	// 不同实例用同一地址不受影响（索引是 (profile_id, tunnel_ip)）。
+	other := mustCreateProfile(t, h, hdr, "ip-other")
+	ok := &domain.Peer{
+		ID: "peer_okip0000001", ProfileID: other.ID, Name: "另一个", Kind: domain.PeerDevice,
+		PublicKey: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=", TunnelIP: ip,
+		Enabled: true, CreatedAt: time.Now().UTC(),
+	}
+	if err := st.CreatePeer(context.Background(), ok, nil); err != nil {
+		t.Fatalf("same ip in another profile must be allowed: %v", err)
+	}
+}
+
+// I3③：撞车后换地址重试一次；持续撞车则把 ErrDuplicate 交回上层。
+func TestCreatePeerWithIPRetry(t *testing.T) {
+	ctx := context.Background()
+	first := netip.MustParseAddr("10.181.0.2")
+	second := netip.MustParseAddr("10.181.0.3")
+
+	var picks int
+	got, err := createPeerWithIPRetry(ctx,
+		func(attempt int) (netip.Addr, error) {
+			picks++
+			if attempt == 0 {
+				return first, nil
+			}
+			return second, nil
+		},
+		func(ip netip.Addr) error {
+			if ip == first {
+				return fmt.Errorf("%w: 隧道地址已被占用", store.ErrDuplicate)
+			}
+			return nil
+		})
+	if err != nil {
+		t.Fatalf("retry must recover: %v", err)
+	}
+	if got != second || picks != 2 {
+		t.Fatalf("want second ip after one retry, got %v (picks=%d)", got, picks)
+	}
+
+	// 持续冲突：重试一次后放弃，并把 ErrDuplicate 原样交回（上层映射 409 IP_CONFLICT）。
+	picks = 0
+	_, err = createPeerWithIPRetry(ctx,
+		func(int) (netip.Addr, error) { picks++; return first, nil },
+		func(netip.Addr) error { return fmt.Errorf("%w: 冲突", store.ErrDuplicate) })
+	if !errors.Is(err, store.ErrDuplicate) {
+		t.Fatalf("persistent conflict must surface ErrDuplicate, got %v", err)
+	}
+	if picks != peerIPAttempts {
+		t.Fatalf("want %d attempts, got %d", peerIPAttempts, picks)
+	}
+
+	// 非唯一冲突（例如数据库忙）不重试，直接上抛。
+	picks = 0
+	_, err = createPeerWithIPRetry(ctx,
+		func(int) (netip.Addr, error) { picks++; return first, nil },
+		func(netip.Addr) error { return store.ErrBusy })
+	if !errors.Is(err, store.ErrBusy) || picks != 1 {
+		t.Fatalf("non-duplicate errors must not be retried: err=%v picks=%d", err, picks)
+	}
+}
+
+// ---- 修复轮 1：M1（apply 路径上的快照损坏 → 500）----------------------------
+
+func TestApplyWithCorruptCurrentStateReturns500(t *testing.T) {
+	srv, _, dir := newTestServerWithDir(t, "pw-123456")
+	h := srv.Handler()
+	c, csrf := loginOK(t, h, "pw-123456")
+	hdr := authHdr(c.String(), csrf)
+	cr := mustCreateProfile(t, h, hdr, "corrupt-state")
+
+	// 在第一次 Apply 之前把 current.json 写成垃圾：ensureState 会撞上 ErrSnapshotCorrupt。
+	snapDir := filepath.Join(dir, "snapshots", cr.ID)
+	if err := os.MkdirAll(snapDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(snapDir, "current.json"), []byte("{not-json"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	rec := doJSON(t, h, "POST", "/api/v1/profiles/"+cr.ID+"/apply",
+		map[string]string{"plan_hash": cr.Plan.Hash}, hdr)
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("corrupt current state must 500, got %d %s", rec.Code, rec.Body)
+	}
+	if code := errCode(t, rec); code != "SNAPSHOT_CORRUPT" {
+		t.Fatalf("want SNAPSHOT_CORRUPT, got %q", code)
 	}
 }

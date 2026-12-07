@@ -11,9 +11,12 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
+	"github.com/fnosvpn/fnosvpn/internal/auth"
 	"github.com/fnosvpn/fnosvpn/internal/config"
+	"github.com/fnosvpn/fnosvpn/internal/store"
 )
 
 // testConfig 返回一份指向临时目录、可安全反复装配的配置（dry-run，不碰真实系统）。
@@ -342,5 +345,94 @@ func TestBuildWiresTrustProxyToAPI(t *testing.T) {
 	}
 	if code := attempt("8.8.8.8", "pw-123456"); code != http.StatusOK {
 		t.Fatalf("another XFF must not be locked (TrustProxy not wired?), got %d", code)
+	}
+}
+
+// 修复轮 1：I4 —— 并发首启只能有一个赢家。
+//
+// 两个进程同时首启时，若"先查后写"，双方都会生成并打印各自的口令，而库里只留一份：
+// 用户记下的那串很可能登不进去（库里只有哈希，无从找回）。这里用
+// PutSettingIfAbsent 的 INSERT ... ON CONFLICT DO NOTHING 仲裁，只有抢赢的一方打印。
+func TestBootstrapRaceHasSingleWinner(t *testing.T) {
+	cfg := testConfig(t) // DevAdminPassword 为空 ⇒ 走"生成随机口令"这条分支
+	dbPath := filepath.Join(cfg.DataDir, "state.db")
+
+	// 先把 schema 建好：并发 Migrate 会争 schema_migrations 的写入，那不是本测试的目标。
+	seed, err := store.Open(dbPath)
+	if err != nil {
+		t.Fatalf("seed open: %v", err)
+	}
+	if err := seed.Migrate(context.Background()); err != nil {
+		t.Fatalf("seed migrate: %v", err)
+	}
+	_ = seed.Close()
+
+	type result struct {
+		app    *App
+		stderr string
+		err    error
+	}
+	const racers = 2
+	results := make(chan result, racers)
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for i := 0; i < racers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			var buf bytes.Buffer
+			<-start // 尽量让两个 Build 同时进入引导
+			a, err := build(context.Background(), cfg, quietLogger(), &buf)
+			results <- result{app: a, stderr: buf.String(), err: err}
+		}()
+	}
+	close(start)
+	wg.Wait()
+	close(results)
+
+	all := make([]result, 0, racers)
+	for r := range results {
+		all = append(all, r)
+	}
+	var winners []result
+	for _, r := range all {
+		if r.err != nil {
+			t.Fatalf("build: %v", r.err)
+		}
+		if r.app != nil {
+			defer func(a *App) { _ = a.Close() }(r.app)
+		}
+		if strings.Contains(r.stderr, "只显示一次") {
+			winners = append(winners, r)
+		}
+	}
+	if len(winners) != 1 {
+		t.Fatalf("exactly one process may print a generated password, got %d", len(winners))
+	}
+
+	// 库里只有一条 hash，且打印出来的口令**确实**是它。
+	pw := extractPrintedPassword(t, winners[0].stderr)
+	if pw == "" {
+		t.Fatal("winner must print the password")
+	}
+	hash, err := winners[0].app.Store.GetSetting(context.Background(), settingAdminPasswordHash)
+	if err != nil || hash == "" {
+		t.Fatalf("hash must be stored: %v", err)
+	}
+	ok, err := auth.VerifyPassword(hash, pw)
+	if err != nil || !ok {
+		t.Fatalf("printed password must match the stored hash: ok=%v err=%v", ok, err)
+	}
+	if code := loginPassword(t, winners[0].app.Handler, pw); code != http.StatusOK {
+		t.Fatalf("printed password must log in, got %d", code)
+	}
+	// 输家的 stderr 里不能有任何口令提示（它那份既没进库，也不该被用户看到）。
+	for _, r := range all {
+		if strings.Contains(r.stderr, "管理员口令") && !strings.Contains(r.stderr, "只显示一次") {
+			t.Fatalf("loser must stay silent, got %q", r.stderr)
+		}
+		if len(r.stderr) > 0 && !strings.Contains(r.stderr, "只显示一次") {
+			t.Fatalf("loser wrote unexpected bootstrap output: %q", r.stderr)
+		}
 	}
 }

@@ -74,6 +74,24 @@ func (s *Store) SetSetting(ctx context.Context, k, v string) error {
 	return classifyErr(err)
 }
 
+// PutSettingIfAbsent 只在键不存在时写入（INSERT ... ON CONFLICT DO NOTHING）。
+//
+// 返回 won=true 表示**本次调用**完成了写入。用于"只能有一个赢家"的引导场景：
+// 两个进程同时首启时各自生成一份口令，只有一份会进库；只有抢赢的那个可以把它打印
+// 给用户 —— 否则用户记下的是登不进去的那一串（而且库里只有哈希，无从找回）。
+func (s *Store) PutSettingIfAbsent(ctx context.Context, k, v string) (bool, error) {
+	res, err := s.db.ExecContext(ctx,
+		`INSERT INTO settings(k,v) VALUES(?,?) ON CONFLICT(k) DO NOTHING`, k, v)
+	if err != nil {
+		return false, classifyErr(err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, err
+	}
+	return n > 0, nil
+}
+
 // GetSetting 读设置项；不存在返回 ErrNotFound（调用方据此用默认值）。
 func (s *Store) GetSetting(ctx context.Context, k string) (string, error) {
 	var v string

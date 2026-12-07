@@ -23,6 +23,14 @@ import (
 
 func newTestServer(t *testing.T, password string) (*Server, *store.Store) {
 	t.Helper()
+	srv, st, _ := newTestServerWithDir(t, password)
+	return srv, st
+}
+
+// newTestServerWithDir 额外返回装配用的临时目录：需要检查"真正落盘的文件/快照"
+// （DryRun 的影子根、control 的快照根都在它下面）的测试用这个。
+func newTestServerWithDir(t *testing.T, password string) (*Server, *store.Store, string) {
+	t.Helper()
 	dir := t.TempDir()
 	st, err := store.Open(filepath.Join(dir, "s.db"))
 	if err != nil {
@@ -55,7 +63,7 @@ func newTestServer(t *testing.T, password string) (*Server, *store.Store) {
 		Sealer:  sealer,
 		Logger:  logger, DryRun: true,
 	})
-	return srv, st
+	return srv, st, dir
 }
 
 func doJSON(t *testing.T, h http.Handler, method, path string, body any, hdr map[string]string) *httptest.ResponseRecorder {

@@ -29,8 +29,11 @@ const maxJSONBody = 1 << 16
 // （500 + 人工介入），后者是"没这个东西"（404）。
 var errSpecCorrupt = errors.New("profile spec is corrupt")
 
-// errPeerKeyCorrupt 标记某对端的预共享密钥密文解不开。
-var errPeerKeyCorrupt = errors.New("peer preshared key is corrupt")
+// errPeerSecretCorrupt 标记某对端的预共享密钥密文解不开。
+//
+// 绝不"解不开就当没有 PSK"：那样渲染出的服务端配置会缺 PresharedKey，
+// 而客户端那份有 —— 结果是所有握手静默失败，dry-run 还看不出来。
+var errPeerSecretCorrupt = errors.New("peer preshared key is corrupt")
 
 // errSealerMissing 标记启动时没注入主密钥（属于装配错误，不是用户输入问题）。
 var errSealerMissing = errors.New("api: sealer is not configured")
@@ -43,13 +46,48 @@ var errSealerMissing = errors.New("api: sealer is not configured")
 // 在离开本层之前，先把密钥形状的 token 打码，再交给 WriteErr / AppendEvent。
 //
 // 这是**兜底**而不是主防线：主防线是"私钥只在 0600 配置与快照里"。
-var wgKeyRe = regexp.MustCompile(`[A-Za-z0-9+/]{43}=`)
+var (
+	// 裸密钥形态：43 个 base64 字符 + `=` 填充（WireGuard 的 32 字节密钥恒为 44 字符）。
+	wgKeyRe = regexp.MustCompile(`[A-Za-z0-9+/]{43}=`)
+	// 赋值形态：`PrivateKey = <一串 base64>`（wg/wg-quick 回显配置行时的形状）。
+	// 右侧要求像密钥（≥20 个 base64 字符），否则 "private_key: 格式非法" 这类
+	// 普通提示会被误吞。
+	secretAssignRe = regexp.MustCompile(`(?i)\b(private_?key|preshared_?key|psk)\b\s*[=:]\s*[A-Za-z0-9+/]{20,}={0,2}`)
+)
 
 // redactSecrets 把字符串里疑似密钥的 token 替换成占位符。
 //
 // 占位符用方括号而不是尖括号：响应走 JSON 编码器，`<`/`>` 会被转义成 \u003c，
 // 运维在日志里搜 "[redacted-key]" 比搜转义串容易得多。
-func redactSecrets(s string) string { return wgKeyRe.ReplaceAllString(s, "[redacted-key]") }
+//
+// 先处理赋值形态，再兜住裸 token：`PrivateKey = <key>` 被第一步整段吃掉后，
+// 第二步不会留下半个 key。
+func redactSecrets(s string) string {
+	s = secretAssignRe.ReplaceAllString(s, "$1 = [redacted-key]")
+	return wgKeyRe.ReplaceAllString(s, "[redacted-key]")
+}
+
+// redactIssues 对每条 issue 的可读文本打码。
+//
+// Message/Hint 是 issue 里唯一可能"与密钥同形"的字段（例如解析错误会把用户填的
+// 原文回显出来）。Code/Field 是稳定契约，绝不改写。
+func redactIssues(iss []domain.Issue) []domain.Issue {
+	out := make([]domain.Issue, 0, len(iss))
+	for _, i := range iss {
+		i.Message = redactSecrets(i.Message)
+		i.Hint = redactSecrets(i.Hint)
+		out = append(out, i)
+	}
+	return out
+}
+
+// writeIssues 是"issue 类响应"的唯一出口：预检、校验失败、计划告警都走这里。
+//
+// 集中成一个出口是为了让脱敏不可能被漏掉——issue 正文可能回显用户输入，
+// 而用户输入可能就是一段密钥。
+func writeIssues(w http.ResponseWriter, status int, iss []domain.Issue) {
+	WriteJSON(w, status, map[string]any{"issues": redactIssues(iss)})
+}
 
 // safeErr 返回可安全外传的错误文本（nil → 空串）。
 func safeErr(err error) string {
@@ -114,8 +152,8 @@ func writeMappedErr(w http.ResponseWriter, err error, fallbackStatus int, fallba
 		WriteErr(w, http.StatusInternalServerError, "SNAPSHOT_CORRUPT", "快照状态损坏，请回滚或重建实例", "")
 	case errors.Is(err, errSpecCorrupt):
 		WriteErr(w, http.StatusInternalServerError, "SPEC_CORRUPT", "规格状态损坏，请回滚或重建实例", "")
-	case errors.Is(err, errPeerKeyCorrupt):
-		WriteErr(w, http.StatusInternalServerError, "PEER_KEY_CORRUPT", "对端密钥损坏，无法渲染配置", "删除该对端后重建")
+	case errors.Is(err, errPeerSecretCorrupt):
+		WriteErr(w, http.StatusInternalServerError, "PEER_SECRET_CORRUPT", "对端预共享密钥损坏，无法渲染配置", "删除该对端后重建")
 	case errors.Is(err, errSealerMissing):
 		WriteErr(w, http.StatusInternalServerError, "SEALER_MISSING", "服务端未配置主密钥，无法读写规格", "")
 	default:
@@ -292,10 +330,10 @@ func (s *Server) handleValidateProfile(w http.ResponseWriter, r *http.Request) {
 	}
 	spec, err := s.specFromReq(req.Protocol, req.Role, req.Spec, "")
 	if err != nil {
-		WriteJSON(w, http.StatusUnprocessableEntity, map[string]any{"issues": specIssues(err)})
+		writeIssues(w, http.StatusUnprocessableEntity, specIssues(err))
 		return
 	}
-	WriteJSON(w, http.StatusOK, map[string]any{"issues": spec.Validate()})
+	writeIssues(w, http.StatusOK, spec.Validate())
 }
 
 func (s *Server) handleCreateProfile(w http.ResponseWriter, r *http.Request) {
@@ -312,11 +350,11 @@ func (s *Server) handleCreateProfile(w http.ResponseWriter, r *http.Request) {
 	}
 	spec, err := s.specFromReq(req.Protocol, req.Role, req.Spec, "")
 	if err != nil {
-		WriteJSON(w, http.StatusUnprocessableEntity, map[string]any{"issues": specIssues(err)})
+		writeIssues(w, http.StatusUnprocessableEntity, specIssues(err))
 		return
 	}
 	if iss := spec.Validate(); domain.HasErrors(iss) {
-		WriteJSON(w, http.StatusUnprocessableEntity, map[string]any{"issues": iss})
+		writeIssues(w, http.StatusUnprocessableEntity, iss)
 		return
 	}
 	if s.d.Sealer == nil {
@@ -374,10 +412,10 @@ func (s *Server) handleCreateProfile(w http.ResponseWriter, r *http.Request) {
 	if perr != nil {
 		// 实例已经建好了：不能因为"还没法生成计划"就回 500 让用户以为没建成。
 		// 如实回 201 + 一条 warning，前端提示"该实例暂时无法生成计划"。
-		resp["issues"] = []domain.Issue{{
+		resp["issues"] = redactIssues([]domain.Issue{{
 			Field: "spec", Code: "PLAN_FAILED", Severity: domain.SeverityWarning,
 			Message: "实例已创建，但暂时无法生成变更计划", Hint: safeErr(perr),
-		}}
+		}})
 		WriteJSON(w, http.StatusCreated, resp)
 		return
 	}
@@ -460,7 +498,7 @@ func (s *Server) peersForPlan(ctx context.Context, profileID string) ([]domain.P
 		}
 		plain, err := s.d.Sealer.Open(sealed)
 		if err != nil {
-			return nil, fmt.Errorf("%w: 对端 %s: %v", errPeerKeyCorrupt, p.ID, err)
+			return nil, fmt.Errorf("%w: 对端 %s: %v", errPeerSecretCorrupt, p.ID, err)
 		}
 		cp := *p
 		cp.PresharedKey = string(plain)
@@ -592,17 +630,28 @@ func (s *Server) handleUpdateProfile(w http.ResponseWriter, r *http.Request) {
 		WriteErr(w, http.StatusBadRequest, "SPEC_REQUIRED", "请提供 spec", "")
 		return
 	}
+	// 私钥不可通过 PATCH 更换：换钥等于让所有已发出的客户端配置立刻失效
+	// （它们认的是旧服务端公钥）。这里 fail-closed，而不是"收到了就静默换上"。
+	var privProbe struct {
+		PrivateKey json.RawMessage `json:"private_key"`
+	}
+	if err := json.Unmarshal(req.Spec, &privProbe); err == nil && privProbe.PrivateKey != nil {
+		WriteErr(w, http.StatusUnprocessableEntity, "PRIVATE_KEY_IMMUTABLE",
+			"不能通过修改实例更换服务端密钥",
+			"更换服务端密钥请新建实例；密钥轮换功能在 P1.1")
+		return
+	}
 	if s.d.Sealer == nil {
 		writeMappedErr(w, errSealerMissing, http.StatusInternalServerError, "INTERNAL", "更新实例失败")
 		return
 	}
 	spec, err := s.specFromReq(string(p.Protocol), string(p.Role), req.Spec, privateKeyOf(p.Spec))
 	if err != nil {
-		WriteJSON(w, http.StatusUnprocessableEntity, map[string]any{"issues": specIssues(err)})
+		writeIssues(w, http.StatusUnprocessableEntity, specIssues(err))
 		return
 	}
 	if iss := spec.Validate(); domain.HasErrors(iss) {
-		WriteJSON(w, http.StatusUnprocessableEntity, map[string]any{"issues": iss})
+		writeIssues(w, http.StatusUnprocessableEntity, iss)
 		return
 	}
 	encoded, err := domain.EncodeSpec(p.Protocol, p.Role, spec)
@@ -631,10 +680,10 @@ func (s *Server) handleUpdateProfile(w http.ResponseWriter, r *http.Request) {
 
 	resp := map[string]any{"id": p.ID, "name": p.Name, "state": p.State, "generation": p.Generation}
 	if plan, perr := s.buildPlan(ctx, p); perr != nil {
-		resp["issues"] = []domain.Issue{{
+		resp["issues"] = redactIssues([]domain.Issue{{
 			Field: "spec", Code: "PLAN_FAILED", Severity: domain.SeverityWarning,
 			Message: "规格已保存，但暂时无法生成变更计划", Hint: safeErr(perr),
-		}}
+		}})
 	} else {
 		resp["plan"] = map[string]any{"hash": plan.Hash}
 	}
@@ -741,6 +790,10 @@ func (s *Server) handleApplyProfile(w http.ResponseWriter, r *http.Request) {
 
 // handleApplyFailure 处理"计划执行失败"这条路径：**先真的回滚**，再按回滚结果回话。
 //
+// 为什么回滚是安全的（review 过 control 的语义）：Apply **先固化上一代快照、再写新文件**，
+// 失败时不提交 applied/last，所以此时 Rollback 恢复的正是"最后一次成功的那一代"——
+// 也就是"失败即回到上一良好状态"，不会降级到更早的某一代。
+//
 // 为什么不能只把状态标成 failed：Applier 的失败契约是"磁盘可能已经是新配置、
 // 内核没跟上"（错误串带 `files written; runtime command failed`）。只改状态会让
 // 磁盘停在一份从未生效的配置上，而 UI 显示"失败"——下一次回滚/重试就更难推理。
@@ -750,6 +803,15 @@ func (s *Server) handleApplyProfile(w http.ResponseWriter, r *http.Request) {
 //	APPLY_ROLLBACK_FAILED (503) 没复原，需要人工介入（detail 里带两次错误摘要）。
 func (s *Server) handleApplyFailure(w http.ResponseWriter, r *http.Request, p *domain.Profile, applyErr error) {
 	ctx := r.Context()
+	// 快照状态损坏不是"命令失败"：回滚同样依赖那份状态，再滚一次只会把问题
+	// 说成"回滚失败"。这里如实报 500，把运维动作指向"查磁盘或重建实例"。
+	if errors.Is(applyErr, control.ErrSnapshotCorrupt) {
+		_ = s.d.Store.UpdateProfileState(ctx, p.ID, domain.StateFailed, "快照状态损坏，请回滚或重建实例", safeErr(applyErr))
+		_ = s.d.Store.AppendEvent(ctx, store.Event{Kind: "profile.apply_failed", Severity: "error",
+			ProfileID: p.ID, Message: "应用失败：快照状态损坏", Detail: safeErr(applyErr), Actor: s.clientIP(r)})
+		writeMappedErr(w, applyErr, http.StatusInternalServerError, "SNAPSHOT_CORRUPT", "快照状态损坏，请回滚或重建实例")
+		return
+	}
 	prev, rbErr := s.d.Applier.Rollback(ctx, p.ID)
 	// 两次错误都要打码后再外传：命令失败时 stderr 可能回显了配置行（含私钥）。
 	applyText, rbText := safeErr(applyErr), safeErr(rbErr)

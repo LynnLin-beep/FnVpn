@@ -16,6 +16,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"log/slog"
 	"math/big"
 	"net"
@@ -23,6 +24,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/fnosvpn/fnosvpn/internal/api"
 	"github.com/fnosvpn/fnosvpn/internal/auth"
@@ -98,7 +100,7 @@ func build(ctx context.Context, cfg config.Config, logger *slog.Logger, stderr i
 		return fail(fmt.Errorf("app: 迁移数据库失败: %w", err))
 	}
 
-	key, err := secrets.LoadOrCreateKey(cfg.MasterKeyPath)
+	key, err := loadMasterKey(cfg.MasterKeyPath)
 	if err != nil {
 		return fail(fmt.Errorf("app: 加载主密钥失败: %w", err))
 	}
@@ -142,6 +144,38 @@ func build(ctx context.Context, cfg config.Config, logger *slog.Logger, stderr i
 	return &App{Handler: handler, Store: st, Close: st.Close}, nil
 }
 
+// 首次启动竞争的有界重试参数（见 loadMasterKey）。
+const (
+	masterKeyAttempts   = 20
+	masterKeyRetryDelay = 25 * time.Millisecond
+)
+
+// loadMasterKey 读取（必要时创建）主密钥，并容忍"另一个进程正在创建"的那一瞬间。
+//
+// 为什么需要重试：LoadOrCreateKey 用 O_CREATE|O_EXCL 抢写，抢输的一方拿到 EEXIST；
+// 即使立刻重读，对方的写入也可能还没落盘（读到 0 字节 ⇒ 长度不对）。这两种都不是
+// "密钥损坏"，而是"别人正在写"，不该让首启直接失败。
+//
+// 有界重试：超过上限就把最后一个错误如实抛出 —— 真正的坏密钥（长度错/权限错）不会被
+// 无限重试掩盖，只是多等几十毫秒。
+func loadMasterKey(path string) ([]byte, error) {
+	var lastErr error
+	for attempt := 0; attempt < masterKeyAttempts; attempt++ {
+		key, err := secrets.LoadOrCreateKey(path)
+		if err == nil {
+			return key, nil
+		}
+		lastErr = err
+		// 只对"竞争"这一种情况重试：EEXIST，或"读到的长度不对"。
+		// 其余（权限、IO）立刻失败，重试没有意义。
+		if !errors.Is(err, fs.ErrExist) && !strings.Contains(err.Error(), "expected") {
+			return nil, err
+		}
+		time.Sleep(masterKeyRetryDelay)
+	}
+	return nil, lastErr
+}
+
 // newExecutor 按配置选择副作用通道。
 //
 // dry-run 必须显式给出非空的影子根：空根会让 DryRun 拒绝一切路径（ErrUnsafePath），
@@ -167,6 +201,9 @@ func newExecutor(cfg config.Config) (exec.Executor, error) {
 //  2. 没有哈希且给了 DevAdminPassword → 用它（开发/CI 场景，便于脚本登录），不打印。
 //  3. 没有哈希也没有 DevAdminPassword → 生成 16 位随机口令，**只往 stderr 打印一次**。
 //
+// 并发首启（两个进程同时起来）只会有一个赢家：写入走 PutSettingIfAbsent 的
+// INSERT ... ON CONFLICT DO NOTHING，抢输的一方什么都不打印（它那份没进库）。
+//
 // 明文只走 stderr，绝不进 logger：日志会被采集/转发/落盘，而 stderr 是运维当场看到的
 // 那一屏。打印时明确写"只显示一次"，因为库里只有哈希，丢了就只能重置库。
 func ensureAdminPassword(ctx context.Context, st *store.Store, cfg config.Config, stderr io.Writer) error {
@@ -191,8 +228,18 @@ func ensureAdminPassword(ctx context.Context, st *store.Store, cfg config.Config
 	if err != nil {
 		return fmt.Errorf("app: 计算口令哈希失败: %w", err)
 	}
-	if err := st.SetSetting(ctx, settingAdminPasswordHash, hash); err != nil {
+	// 用"插入即仲裁"的写法，而不是 GetAll-then-Set：两个进程同时首启时，
+	// 先查后写会让双方都以为自己该写、都打印各自的口令，而库里只留一份
+	// —— 用户记下的那一串很可能登不进去（库里只有哈希，无从找回）。
+	won, err := st.PutSettingIfAbsent(ctx, settingAdminPasswordHash, hash)
+	if err != nil {
 		return fmt.Errorf("app: 保存管理员口令哈希失败: %w", err)
+	}
+	if !won {
+		// 抢输了：另一个进程的口令已经进库。**绝不能**打印我们这份，
+		// 它不在库里，打印出去只会误导用户。Build 之后会重读库里的哈希，
+		// 因此本进程的登录校验仍然对着真正生效的那一份。
+		return nil
 	}
 	if generated {
 		// 只此一次、只在这里。格式固定成两行，便于运维直接复制与脚本断言。

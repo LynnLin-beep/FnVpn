@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -158,19 +159,9 @@ func (s *Server) handleCreatePeer(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	existing, err := s.d.Store.ListPeers(ctx, p.ID)
-	if err != nil {
-		writeMappedErr(w, err, http.StatusInternalServerError, "STORE_ERROR", "读取对端失败")
-		return
-	}
-	// 服务端自己的地址也要占位：把 10.181.0.1 分给客户端会让两头撞地址。
-	used := map[netip.Addr]bool{spec.Address.Addr(): true}
-	for _, e := range existing {
-		if e.TunnelIP.IsValid() {
-			used[e.TunnelIP] = true
-		}
-	}
-	ip, err := nextTunnelIP(spec.Address, used)
+	// 候选地址只用于"落库之前"的完整校验。真正的独占性由 peers(profile_id,tunnel_ip)
+	// 的唯一索引裁决：并发请求可能各自算出同一个"最小空闲地址"，落库时只有一个能成功。
+	candidate, err := s.pickPeerIP(ctx, p.ID, spec)
 	if err != nil {
 		WriteErr(w, http.StatusConflict, "IP_EXHAUSTED", "隧道网段地址已用尽", "请扩大网段或删除闲置对端")
 		return
@@ -208,25 +199,63 @@ func (s *Server) handleCreatePeer(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-
-	clientSpec := domain.WGClientSpec{
-		Address:       netip.PrefixFrom(ip, spec.Address.Bits()),
-		MTU:           spec.MTU,
-		PrivateKey:    priv,
-		PeerPublicKey: serverPub,
-		PresharedKey:  psk,
-		Endpoint:      endpoint,
-		Keepalive:     25,
-		Mode:          domain.WGFull,
-		SplitCIDRs:    []netip.Prefix{spec.Address.Masked()},
-		DNS:           spec.DNS,
-	}
-	// 先校验再落库：endpoint 写错、DNS 非法这类问题必须在建对端之前报出来。
-	if iss := clientSpec.Validate(); domain.HasErrors(iss) {
-		WriteJSON(w, http.StatusUnprocessableEntity, map[string]any{"issues": iss})
+	if !endpointClean(endpoint) {
+		WriteErr(w, http.StatusUnprocessableEntity, "ENDPOINT_INVALID", "endpoint 含非法字符",
+			"例如 vpn.example.com:51820")
 		return
 	}
-	confText, err := wireguard.RenderClient(clientSpec, p.Iface)
+
+	// 客户端配置按最终地址生成；candidate 与最终地址只差主机位，因此先用 candidate
+	// 跑一遍完整校验（key/endpoint/mode/DNS 都校验），把用户输入问题挡在落库之前。
+	clientSpecFor := func(ip netip.Addr) domain.WGClientSpec {
+		return domain.WGClientSpec{
+			Address:       netip.PrefixFrom(ip, spec.Address.Bits()),
+			MTU:           spec.MTU,
+			PrivateKey:    priv,
+			PeerPublicKey: serverPub,
+			PresharedKey:  psk,
+			Endpoint:      endpoint,
+			Keepalive:     25,
+			Mode:          domain.WGFull,
+			SplitCIDRs:    []netip.Prefix{spec.Address.Masked()},
+			DNS:           spec.DNS,
+		}
+	}
+	if iss := clientSpecFor(candidate).Validate(); domain.HasErrors(iss) {
+		writeIssues(w, http.StatusUnprocessableEntity, iss)
+		return
+	}
+
+	// AllowedCIDRs 刻意留空：服务端配置里该对端的 AllowedIPs 会退化成
+	// `<tunnel_ip>/32`。若在这里填整个服务端网段，每个对端都会写一条
+	// 10.181.0.0/24 —— 内核按最长前缀只能命中一个，其余对端直接不可达。
+	peer := &domain.Peer{
+		ID: peerID, ProfileID: p.ID, Name: req.Name, Kind: kind,
+		PublicKey: pub, Enabled: true, CreatedAt: s.d.Now().UTC(),
+	}
+	sealedPSK, err := s.d.Sealer.Seal([]byte(psk))
+	if err != nil {
+		WriteErr(w, http.StatusInternalServerError, "INTERNAL", "封存预共享密钥失败", "")
+		return
+	}
+	ip, err := createPeerWithIPRetry(ctx,
+		func(int) (netip.Addr, error) { return s.pickPeerIP(ctx, p.ID, spec) },
+		func(ip netip.Addr) error {
+			cp := *peer
+			cp.TunnelIP = ip
+			return s.d.Store.CreatePeer(ctx, &cp, sealedPSK)
+		})
+	if err != nil {
+		s.writePeerCreateErr(w, r, p.ID, peer.Name, err)
+		return
+	}
+	peer.TunnelIP = ip
+
+	_ = s.d.Store.AppendEvent(ctx, store.Event{Kind: "peer.added", ProfileID: p.ID, PeerID: peer.ID,
+		Message: "新增对端 " + peer.Name, Actor: s.clientIP(r)})
+
+	// 落库成功后才渲染：地址已定（重试可能换过），且此时没有任何用户输入能让它失败。
+	confText, err := wireguard.RenderClient(clientSpecFor(ip), p.Iface)
 	if err != nil {
 		WriteErr(w, http.StatusInternalServerError, "INTERNAL", "渲染客户端配置失败", "")
 		return
@@ -237,26 +266,6 @@ func (s *Server) handleCreatePeer(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// AllowedCIDRs 刻意留空：服务端配置里该对端的 AllowedIPs 会退化成
-	// `<tunnel_ip>/32`。若在这里填整个服务端网段，每个对端都会写一条
-	// 10.181.0.0/24 —— 内核按最长前缀只能命中一个，其余对端直接不可达。
-	peer := &domain.Peer{
-		ID: peerID, ProfileID: p.ID, Name: req.Name, Kind: kind,
-		PublicKey: pub, TunnelIP: ip, Enabled: true,
-		CreatedAt: s.d.Now().UTC(),
-	}
-	sealedPSK, err := s.d.Sealer.Seal([]byte(psk))
-	if err != nil {
-		WriteErr(w, http.StatusInternalServerError, "INTERNAL", "封存预共享密钥失败", "")
-		return
-	}
-	if err := s.d.Store.CreatePeer(ctx, peer, sealedPSK); err != nil {
-		writeMappedErr(w, err, http.StatusInternalServerError, "CREATE_FAILED", "创建对端失败")
-		return
-	}
-	_ = s.d.Store.AppendEvent(ctx, store.Event{Kind: "peer.added", ProfileID: p.ID, PeerID: peer.ID,
-		Message: "新增对端 " + peer.Name, Actor: s.clientIP(r)})
-
 	// P1 不持久化客户端私钥：配置与二维码**只在这一次响应里**给出。
 	// UI 必须强提示"立即保存，关掉就没了"。
 	WriteJSON(w, http.StatusCreated, map[string]any{
@@ -265,6 +274,94 @@ func (s *Server) handleCreatePeer(w http.ResponseWriter, r *http.Request) {
 		"config_text": confText,
 		"qr_png":      "data:image/png;base64," + base64.StdEncoding.EncodeToString(qrPNG),
 	})
+}
+
+// pickPeerIP 选中该实例下一个可用隧道地址。
+//
+// 它只做"读现有对端 + 挑一个没用的地址"：真正的独占性由
+// peers(profile_id, tunnel_ip) 的唯一索引裁决（见 migrations/0002）。
+// 服务端自己的地址也要占位 —— 把 10.181.0.1 分给客户端会让两头撞地址。
+func (s *Server) pickPeerIP(ctx context.Context, profileID string, spec domain.WGServerSpec) (netip.Addr, error) {
+	existing, err := s.d.Store.ListPeers(ctx, profileID)
+	if err != nil {
+		return netip.Addr{}, err
+	}
+	used := map[netip.Addr]bool{spec.Address.Addr(): true}
+	for _, e := range existing {
+		if e.TunnelIP.IsValid() {
+			used[e.TunnelIP] = true
+		}
+	}
+	return nextTunnelIP(spec.Address, used)
+}
+
+// peerIPAttempts 是"撞了换个地址再试"的总次数（首次 + 一次重试）。
+const peerIPAttempts = 2
+
+// createPeerWithIPRetry 选地址并落库；唯一索引冲突时换一个地址重试一次。
+//
+// 为什么重试而不是直接 409：两个并发请求各自算出同一个"最小空闲地址"是正常现象，
+// 让用户因此失败毫无意义 —— 第二次挑地址时前一个请求已经落库，used 集合自然排除
+// 那个地址，重试几乎总能成功。持续冲突（网段真满了）会以 IP_CONFLICT 暴露。
+//
+// 两个回调让它能被单测：生产路径传 pickPeerIP + store.CreatePeer，
+// 测试可以直接注入"第一次给已占用地址、第二次给另一个"。
+func createPeerWithIPRetry(
+	ctx context.Context,
+	pickIP func(attempt int) (netip.Addr, error),
+	insert func(ip netip.Addr) error,
+) (netip.Addr, error) {
+	var lastErr error
+	for attempt := 0; attempt < peerIPAttempts; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return netip.Addr{}, err
+		}
+		ip, err := pickIP(attempt)
+		if err != nil {
+			return netip.Addr{}, err
+		}
+		if err := insert(ip); err != nil {
+			if errors.Is(err, store.ErrDuplicate) && attempt < peerIPAttempts-1 {
+				lastErr = err
+				continue
+			}
+			return netip.Addr{}, err
+		}
+		return ip, nil
+	}
+	return netip.Addr{}, lastErr
+}
+
+// writePeerCreateErr 把"对端落库失败"翻译成用户能行动的错误。
+//
+// 唯一约束冲突有两个来源，动作完全不同：名字重复（改名字）与隧道地址冲突（重试/扩容）。
+// 用 ListPeers 回查一次名字来判别，而不是去匹配数据库错误字符串。
+func (s *Server) writePeerCreateErr(w http.ResponseWriter, r *http.Request, profileID, name string, err error) {
+	if !errors.Is(err, store.ErrDuplicate) {
+		writeMappedErr(w, err, http.StatusInternalServerError, "CREATE_FAILED", "创建对端失败")
+		return
+	}
+	if peers, lerr := s.d.Store.ListPeers(r.Context(), profileID); lerr == nil {
+		for _, e := range peers {
+			if e.Name == name {
+				WriteErr(w, http.StatusConflict, "DUPLICATE_NAME", "对端名称已存在", "换一个名称后重试")
+				return
+			}
+		}
+	}
+	WriteErr(w, http.StatusConflict, "IP_CONFLICT", "隧道地址冲突，请重试",
+		"并发创建时可能出现；若持续失败，请检查网段是否已用尽")
+}
+
+// endpointClean 拒绝含控制字符的 endpoint：它会被原样写进客户端配置，
+// 换行等于往配置里插指令。与驱动层的 requireClean 同一判据，只是提前到落库之前报 422。
+func endpointClean(s string) bool {
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f {
+			return false
+		}
+	}
+	return true
 }
 
 func (s *Server) handleDeletePeer(w http.ResponseWriter, r *http.Request) {
