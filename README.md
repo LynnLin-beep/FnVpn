@@ -84,9 +84,9 @@ rm -rf internal/web/dist && mkdir -p internal/web/dist && cp -r web/dist/. inter
 ```
 
 - 保存 `internal/web/dist/` 的产物是刻意的：这样 `go build` 不依赖 Node，任何人 checkout 后
-  都能直接编译出带控制台的二进制。
-- 若页面显示的是「UI 未构建（运行 make web）」，说明当前 `internal/web/dist/` 还是旧占位页，
-  重跑 `make web` 即可（`web/index.html` 里保留了一句构建说明，正确构建后它只会是一条注释）。
+  都能直接编译出带控制台的二进制。SPA 的构建产物就位于 `internal/web/dist/`，由 `npm run build`
+  生成、随二进制一起嵌入（`internal/web/embed.go` 的 `//go:embed all:dist`）；`internal/web/dist/`
+  里没有可用的 `index.html` 时，`go test ./internal/api` 的 `TestStaticSPAServed` 会直接报红。
 - 若 `$HOME` 不可写（容器/CI 常见），把 npm 缓存指到仓库内：
 
   ```bash
@@ -261,6 +261,17 @@ make test                                 # = go test -race ./...
 
 `make test` 会加 `-race`，需要 C 工具链；本机没有 gcc 时用 `go test ./...` 即可
 （本项目全程 `CGO_ENABLED=0`）。
+
+前端还有一条不依赖浏览器的检查（`web/`）：
+
+```bash
+cd web && npm run check:issues    # 断言"200 + issues"（预检）路径会被渲染、severity 着色、空态不渲染
+```
+
+它需要 **Node ≥ 22.6**：脚本用 Node 的 type stripping 直接跑 `.mts`，Node 20 会因
+`unknown file extension` 报错。降级方式：显式加 flag
+`node --experimental-strip-types scripts/check-issues.mts`，或直接跳过该脚本——
+它覆盖的判据仍由 `tsc --noEmit`（`npm run build` 必跑）与人工点开「预检」验收兜住。
 
 端到端旅程（`internal/api/e2e_test.go`，`//go:build e2e`）走的是真实 HTTP 处理器：
 
