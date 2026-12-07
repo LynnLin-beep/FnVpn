@@ -3,6 +3,7 @@ package config
 import (
 	"errors"
 	"flag"
+	"fmt"
 	"io"
 	"os"
 
@@ -43,6 +44,11 @@ func Load(args []string) (Config, error) {
 	fs.StringVar(&cfg.MasterKeyPath, "master-key", cfg.MasterKeyPath, "master key path")
 	if err := fs.Parse(args); err != nil {
 		return Config{}, err
+	}
+	// flag 包遇到首个非 flag 参数即停止解析，其余 flag 会被静默丢弃。
+	// 这里显式拒绝位置参数，避免 `serve --listen X` 这类调用悄悄退回默认值。
+	if fs.NArg() > 0 {
+		return Config{}, fmt.Errorf("unexpected positional arguments: %v", fs.Args())
 	}
 	if *tomlPath != "" {
 		raw, err := os.ReadFile(*tomlPath)
