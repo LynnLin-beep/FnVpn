@@ -42,15 +42,9 @@ var policyIDRe = regexp.MustCompile(`^pol_[a-z0-9]{8,16}$`)
 // 但 `nft_bytes` 与 `plan_hash` 让它能判断"我看到的这段是不是全部"。
 const maxPreviewNftLines = 20
 
-// settingLocalCIDRs / settingMgmtCIDRs 是配置在 settings 里的键。
-//
-// 为什么放 settings 而不是 config.toml：这些网段属于"部署环境"，改一次就要重新下发
-// 配置文件的升级流程太重；而它们又必须能被 Doctor、守卫与冲突校验**读到同一份**
-// （三处各写一遍就是三种判据）。
-const (
-	settingLocalCIDRs = "routing.local_cidrs"
-	settingMgmtCIDRs  = "routing.management_cidrs"
-)
+// 这些网段属于"部署环境"，放在 settings 而不是 config.toml：改一次不必走配置下发流程，
+// 又能被 Doctor、守卫与冲突校验读到**同一份**（键名的唯一来源是 store 里的常量）。
+const settingLocalCIDRs = store.SettingLocalCIDRs
 
 // newPolicyID 生成 12 字符的策略 ID（`pol_` + 8 个十六进制字符）。
 func newPolicyID() (string, error) {

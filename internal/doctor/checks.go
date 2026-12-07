@@ -197,15 +197,16 @@ func checkPorts(ctx context.Context, ex exec.Executor, env Env) Check {
 	return c
 }
 
-func checkCgroupV2(ctx context.Context, ex exec.Executor, _ Env) Check {
-	c := Check{ID: "cgroup-v2", Title: "cgroup v2（按进程分流用）"}
+// cgroupV2Available 是"cgroup v2 是否挂载"的**唯一**判据。
+//
+// 抽成函数是因为它有两个读者：路由组（routing-cgroup，按进程分流的前提）与
+// 将来任何需要它的人。两处各写一遍 os.Stat("/sys/fs/cgroup/cgroup.controllers")
+// 就是两套判据 —— 一处改路径另一处不改，就会出现"Doctor 说有两种结论"。
+func cgroupV2Available() (bool, string) {
 	if _, err := os.Stat("/sys/fs/cgroup/cgroup.controllers"); err != nil {
-		c.Status, c.Detail = StatusWarn, "未挂载 cgroup v2"
-		c.Hint = "无法按进程/服务分流；按源/目标/端口分流不受影响"
-		return c
+		return false, "未挂载 cgroup v2"
 	}
-	c.Status, c.Detail = StatusOK, "可用"
-	return c
+	return true, "可用（unified hierarchy）"
 }
 
 func checkDnsmasq(ctx context.Context, ex exec.Executor, _ Env) Check {

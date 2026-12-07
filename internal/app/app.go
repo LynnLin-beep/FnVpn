@@ -21,8 +21,10 @@ import (
 	"math/big"
 	"net"
 	"net/http"
+	"net/netip"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -31,7 +33,12 @@ import (
 	"github.com/fnosvpn/fnosvpn/internal/config"
 	"github.com/fnosvpn/fnosvpn/internal/control"
 	"github.com/fnosvpn/fnosvpn/internal/doctor"
+	"github.com/fnosvpn/fnosvpn/internal/domain"
 	"github.com/fnosvpn/fnosvpn/internal/exec"
+	"github.com/fnosvpn/fnosvpn/internal/netctl"
+	"github.com/fnosvpn/fnosvpn/internal/policy"
+	"github.com/fnosvpn/fnosvpn/internal/probe"
+	"github.com/fnosvpn/fnosvpn/internal/routing"
 	"github.com/fnosvpn/fnosvpn/internal/secrets"
 	"github.com/fnosvpn/fnosvpn/internal/store"
 )
@@ -58,7 +65,9 @@ const passwordAlphabet = "abcdefghijkmnopqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456
 type App struct {
 	Handler http.Handler
 	Store   *store.Store
-	Close   func() error
+	// Engine 是策略路由的收敛引擎（LoopStarted 可断言"dry-run 下没有后台循环"）。
+	Engine *routing.Engine
+	Close  func() error
 }
 
 // Stderr 是"首次启动生成的口令"的唯一出口。
@@ -126,6 +135,21 @@ func build(ctx context.Context, cfg config.Config, logger *slog.Logger, stderr i
 	}
 	applier := control.NewApplier(ex, filepath.Join(cfg.DataDir, "snapshots")).WithLogger(logger)
 
+	// 路由引擎：装载器 + 探测 + 编译。
+	//
+	// **只有 live 才起后台循环**：DryRun 下一切副作用都被拦截，一个每秒跑的空循环
+	// 除了把"未观测"刷成事件、让测试挂在那里不死之外没有任何价值；
+	// 而 API 的 `/routing/apply` 仍然可以手动触发一次装载（那是显式请求，不是后台）。
+	engine, guard, localCIDRs := newRoutingEngine(ctx, cfg, st, ex, logger)
+	if ex.Mode() == exec.ModeLive {
+		go func() { _ = engine.Run(ctx) }()
+	}
+
+	denv := DoctorEnv(cfg)
+	// 路由检查要读本机 LAN 网段（守卫源维度的前提）；它存在 settings 里，
+	// 所以只能在这里补进去（DoctorEnv 本身是纯配置推导，不碰库）。
+	denv.LocalCIDRs = localCIDRs
+
 	handler := api.NewServer(api.Deps{
 		Store:      st,
 		Auth:       auth.NewManager(st, pwHash),
@@ -136,12 +160,16 @@ func build(ctx context.Context, cfg config.Config, logger *slog.Logger, stderr i
 		Version:    Version,
 		DryRun:     cfg.ExecMode == string(exec.ModeDryRun),
 		TrustProxy: cfg.TrustProxy,
-		DoctorEnv:  DoctorEnv(cfg),
+		DoctorEnv:  denv,
+		Routing:    engine,
+		GuardAddrs: guard.Prefixes,
+		GuardPort:  guard.Port,
 	}).Handler()
 
 	logger.Info("app: 装配完成",
-		"data_dir", cfg.DataDir, "exec_mode", cfg.ExecMode, "dry_run", ex.Mode() == exec.ModeDryRun)
-	return &App{Handler: handler, Store: st, Close: st.Close}, nil
+		"data_dir", cfg.DataDir, "exec_mode", cfg.ExecMode, "dry_run", ex.Mode() == exec.ModeDryRun,
+		"routing_loop", ex.Mode() == exec.ModeLive)
+	return &App{Handler: handler, Store: st, Engine: engine, Close: st.Close}, nil
 }
 
 // 首次启动竞争的有界重试参数（见 loadMasterKey）。
@@ -261,6 +289,149 @@ func randomPassword(n int) (string, error) {
 		out[i] = passwordAlphabet[idx.Int64()]
 	}
 	return string(out), nil
+}
+
+// newRoutingEngine 装配策略路由引擎，并顺带返回守卫与 LAN 网段（API 也要用同一份）。
+//
+// 三个"必须同源"的输入：
+//   - 守卫（管理面目标前缀 + 端口）：编译期拒绝显式命中，运行期 guard 链兜底，
+//     API 保存策略时也要用**同一份**（否则库里的策略与内核的守卫会各说一套）；
+//   - 本机 LAN 网段：从 settings 读（`routing.local_cidrs`），它是守卫**源**维度的前提；
+//   - 站点网段：PeerSource 聚合**全部** profile 的对端 —— 只看单个 profile 永远看不见
+//     "两个 profile 各宣告同一远端网段"这种冲突（C1）。
+func newRoutingEngine(ctx context.Context, cfg config.Config, st *store.Store, ex exec.Executor,
+	logger *slog.Logger) (*routing.Engine, policy.Guard, []netip.Prefix) {
+	localCIDRs := settingsPrefixes(ctx, st, store.SettingLocalCIDRs)
+	mgmtAddrs := managementPrefixes(cfg, settingsPrefixes(ctx, st, store.SettingMgmtCIDRs))
+	guardPort := guardPortOf(cfg.Listen)
+	guard := policy.NewGuard(mgmtAddrs, guardPort, localCIDRs)
+
+	loader := netctl.NewLoader(ex, filepath.Join(cfg.DataDir, "run"))
+	engine := routing.NewEngine(routing.EngineDeps{
+		Store:  st,
+		Exec:   ex,
+		Loader: loader,
+		Dialer: netctl.LiveDialer{Timeout: 1200 * time.Millisecond},
+		// 探测器按健康策略的 Method 选择：tcp 用注入的 Dialer（必须能设 SO_BINDTODEVICE
+		// + SO_MARK，否则探测测的是"本机有没有网"而不是"这条隧道通不通"）。
+		Prober: func(h policy.HealthPolicy) probe.Prober {
+			if h.Normalize().Method == "tcp" {
+				return probe.NewTCP(netctl.LiveDialer{Timeout: 1200 * time.Millisecond})
+			}
+			return probe.NewICMP()
+		},
+		// ProfileSource 必须**带规格**：编译要隧道地址（探测绑定源）与 no_masquerade
+		// （站点到站点不 NAT），这两项只存在于 spec 里。读不出规格的实例被跳过并记日志 ——
+		// 少一条隧道好过编出一份指向不存在地址的规则集。
+		ProfileSource: func(ctx context.Context) ([]domain.Profile, error) {
+			return profilesWithSpecs(ctx, st, logger)
+		},
+		PeerSource: func(ctx context.Context) ([]domain.Peer, error) {
+			return allPeers(ctx, st)
+		},
+		LocalCIDRs: localCIDRs,
+		Guard:      guard,
+		// Now 留空 = time.Now（生产装配；单测必须注入自己的时钟）。
+		Logger: logger,
+		Emit: func(ctx context.Context, kind, severity, policyID, message, detail string) error {
+			return st.AppendEvent(ctx, store.Event{Kind: kind, Severity: severity,
+				PolicyID: policyID, Message: message, Detail: detail})
+		},
+	})
+	return engine, guard, localCIDRs
+}
+
+// profilesWithSpecs 取全部实例并解封规格（编译的唯一实例来源）。
+func profilesWithSpecs(ctx context.Context, st *store.Store, logger *slog.Logger) ([]domain.Profile, error) {
+	list, err := st.ListProfiles(ctx)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]domain.Profile, 0, len(list))
+	for _, p := range list {
+		spec, iss, err := st.LoadProfileSpec(ctx, p.ID)
+		if err != nil || spec == nil {
+			// 规格损坏/解不开：**不参与编译**（宁可少一条隧道，也不要编出一份指向
+			// 不存在地址的规则集），但必须留日志 —— 静默跳过等于让"这条隧道为什么
+			// 没有被分流"永远查不出来。
+			logger.Warn("app: 跳过规格不可用的实例（不参与策略路由编译）",
+				"profile_id", p.ID, "error", firstIssueOrErr(iss, err))
+			continue
+		}
+		cp := *p
+		cp.Spec = spec
+		out = append(out, cp)
+	}
+	return out, nil
+}
+
+// allPeers 聚合**全部** profile 的对端（跨 profile 冲突检查与站点路由共同需要）。
+func allPeers(ctx context.Context, st *store.Store) ([]domain.Peer, error) {
+	profiles, err := st.ListProfiles(ctx)
+	if err != nil {
+		return nil, err
+	}
+	var out []domain.Peer
+	for _, p := range profiles {
+		peers, err := st.ListPeers(ctx, p.ID)
+		if err != nil {
+			return nil, err
+		}
+		for _, e := range peers {
+			out = append(out, *e)
+		}
+	}
+	return out, nil
+}
+
+// firstIssueOrErr 把"规格损坏"的两个来源（issue 列表 / error）压成一句可读文本。
+func firstIssueOrErr(iss []domain.Issue, err error) string {
+	for _, i := range iss {
+		if i.Severity == domain.SeverityError {
+			return i.Code + ": " + i.Message
+		}
+	}
+	if err != nil {
+		return err.Error()
+	}
+	return "spec unavailable"
+}
+
+// settingsPrefixes 读一个"网段清单"类型的 settings 项（非法项由 domain 解析器丢弃）。
+//
+// 读不到（键不存在）返回 nil：这是"未配置"，不是错误 —— 守卫的源维度会因此不参与判定，
+// Doctor 的 routing-lan-cidrs 会明确提示。
+func settingsPrefixes(ctx context.Context, st *store.Store, key string) []netip.Prefix {
+	raw, err := st.GetSetting(ctx, key)
+	if err != nil {
+		return nil
+	}
+	ps, _ := domain.ParsePrefixList(raw)
+	return ps
+}
+
+// managementPrefixes 返回管理面的**目标**网段：配置里的 + 监听地址本身。
+//
+// 监听地址必须算进来：管理面默认监听 127.0.0.1（回环已在 NewGuard 里恒含），
+// 但部署成 192.168.1.10:8099 时那台机器自己的地址必须受保护 ——
+// 否则一条"全部出网"的策略会把用户锁在门外。
+func managementPrefixes(cfg config.Config, configured []netip.Prefix) []netip.Prefix {
+	out := append([]netip.Prefix(nil), configured...)
+	if host, _, err := net.SplitHostPort(strings.TrimSpace(cfg.Listen)); err == nil {
+		if a, aerr := netip.ParseAddr(host); aerr == nil && a.Is4() && !a.IsUnspecified() {
+			out = append(out, netip.PrefixFrom(a, 32))
+		}
+	}
+	return domain.MergeCIDRs(out)
+}
+
+// guardPortOf 取管理端口（取不到用 0 = policy 的默认 8099）。
+func guardPortOf(listen string) uint16 {
+	n, err := strconv.ParseUint(portOf(listen), 10, 16)
+	if err != nil {
+		return 0
+	}
+	return uint16(n)
 }
 
 // DoctorEnv 从配置派生 doctor 的检查环境。

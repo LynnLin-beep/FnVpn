@@ -436,3 +436,111 @@ func TestBootstrapRaceHasSingleWinner(t *testing.T) {
 		}
 	}
 }
+
+// DryRun 下必须能装配出 API，且**不启动**健康循环。
+//
+// 为什么这是硬约束：循环会每秒做一次探测 + 决策（DryRun 下全部是"未观测"），
+// 除了把事件表刷满、让测试挂在那里不死之外没有任何产出；更糟的是它会掩盖
+// "apply 没被调用"这类缺陷 —— 用户看到状态在变，以为是自己操作的结果。
+func TestBuildDryRunDoesNotStartHealthLoop(t *testing.T) {
+	cfg := testConfig(t)
+	cfg.DevAdminPassword = "pw-123456"
+	a, err := build(context.Background(), cfg, quietLogger(), io.Discard)
+	if err != nil {
+		t.Fatalf("build: %v", err)
+	}
+	defer func() { _ = a.Close() }()
+	if a.Handler == nil {
+		t.Fatal("handler must be built")
+	}
+	if a.Engine == nil {
+		t.Fatal("routing engine must be wired even in dry-run (api 的 apply 要能手动触发)")
+	}
+	if a.Engine.LoopStarted() {
+		t.Fatal("health loop must not run in dry-run")
+	}
+	// 装配必须把路由端点接上（nil 引擎会回 503，那是"没装好"，不是"功能不存在"）。
+	rec := doJSON(t, a.Handler, "GET", "/api/v1/routing/state", nil, nil)
+	if rec.Code == http.StatusServiceUnavailable {
+		t.Fatalf("routing endpoints must be wired: %d %s", rec.Code, rec.Body)
+	}
+}
+
+// 端到端：建实例 → 建策略 → 取 plan_hash → apply。
+//
+// DryRun 下 apply **必须** fail-closed（STATE_UNOBSERVED）：本机没有真观测
+// （nft/ip 都在影子根里返回空输出），而 netctl 拒绝在未知基线上叠加变更。
+// 这条用例同时证明：装配把 policies/路由端点接上了、plan_hash 走得通、
+// 且"装不出来"没有被粉饰成成功 —— DryRun 里最危险的事就是让 apply 假装成功。
+func TestRoutingApplyFailsClosedInDryRun(t *testing.T) {
+	cfg := testConfig(t)
+	cfg.DevAdminPassword = "pw-123456"
+	a, err := build(context.Background(), cfg, quietLogger(), io.Discard)
+	if err != nil {
+		t.Fatalf("build: %v", err)
+	}
+	defer func() { _ = a.Close() }()
+
+	rec := doJSON(t, a.Handler, "POST", "/api/v1/auth/login", map[string]string{"password": "pw-123456"}, nil)
+	var login struct {
+		CSRF string `json:"csrf"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &login)
+	cookie := ""
+	for _, c := range rec.Result().Cookies() {
+		if c.Name == "fnv_session" {
+			cookie = c.String()
+		}
+	}
+	hdr := map[string]string{"Cookie": cookie, "X-CSRF-Token": login.CSRF}
+
+	rec = doJSON(t, a.Handler, "POST", "/api/v1/profiles", map[string]any{
+		"name": "home", "protocol": "wireguard", "role": "server",
+		"spec": map[string]any{"listen_port": 51820, "address": "10.181.0.1/24", "mtu": 1420},
+	}, hdr)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("create profile: %d %s", rec.Code, rec.Body)
+	}
+	var created struct {
+		ID string `json:"id"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &created)
+
+	rec = doJSON(t, a.Handler, "POST", "/api/v1/policies", map[string]any{
+		"name": "bypass", "match": map[string]any{"fallback": true},
+		"egress": []map[string]any{{"priority": 1, "profile_id": created.ID}},
+	}, hdr)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("create policy: %d %s", rec.Code, rec.Body)
+	}
+	var pol struct {
+		PlanHash string `json:"plan_hash"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &pol)
+	if pol.PlanHash == "" {
+		t.Fatalf("policy create must return plan_hash: %s", rec.Body)
+	}
+
+	rec = doJSON(t, a.Handler, "POST", "/api/v1/routing/apply",
+		map[string]string{"plan_hash": pol.PlanHash}, hdr)
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("dry-run apply must fail closed, got %d %s", rec.Code, rec.Body)
+	}
+	var env struct {
+		Error struct {
+			Code string `json:"code"`
+		} `json:"error"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &env)
+	if env.Error.Code != "STATE_UNOBSERVED" {
+		t.Fatalf("want STATE_UNOBSERVED, got %q (%s)", env.Error.Code, rec.Body)
+	}
+	// 失败不能留下"已装载"的假象：观测面必须如实说没有装载过。
+	rec = doJSON(t, a.Handler, "GET", "/api/v1/routing/state", nil, map[string]string{"Cookie": cookie})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("state: %d %s", rec.Code, rec.Body)
+	}
+	if strings.Contains(rec.Body.String(), `"generation":1`) {
+		t.Fatalf("failed apply must not advance generation: %s", rec.Body)
+	}
+}
