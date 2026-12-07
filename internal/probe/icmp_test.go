@@ -5,9 +5,12 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"fmt"
+	"net"
 	"net/netip"
 	"os"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -227,12 +230,77 @@ func TestICMPProbeSetsBindAndMark(t *testing.T) {
 // C1②：mark=0 必须返回 ErrProbeMarkUnset（Go error），且**不建 socket、不发包**。
 func TestICMPProbeRequiresMark(t *testing.T) {
 	sock := &fakeSock{frames: []frame{{src: probeTarget}}}
-	res, err := probeWith(t, sock, Bind{Device: "fnv-wg1"})
+	opened := 0
+	p := newICMPProber(func() (icmpSocket, error) { opened++; return sock, nil },
+		tickClock(time.Unix(1700000000, 0), time.Millisecond))
+	res, err := p.Probe(context.Background(), Target{Addr: probeTarget}, Bind{Device: "fnv-wg1"})
 	if !errors.Is(err, ErrProbeMarkUnset) {
 		t.Fatalf("want ErrProbeMarkUnset, got %v (res=%+v)", err, res)
 	}
+	// mark=0 是**输入就不成立**，必须在 open() 之前拒绝：raw ICMP socket 需要 CAP_NET_RAW，
+	// 先建 socket 再判 mark 会让"没有 mark"这个纯逻辑错误在无特权环境下变成另一种错误
+	// （建 socket 失败），排障时分不清是哪一处。
+	if opened != 0 {
+		t.Fatalf("must not open a socket without a mark, open() called %d times", opened)
+	}
 	if len(sock.applied) != 0 || len(sock.sent) != 0 {
 		t.Fatalf("must not touch the socket: applied=%v sent=%d", sock.applied, len(sock.sent))
+	}
+}
+
+// 权限缺失（SO_BINDTODEVICE 的 EPERM/EACCES）是"我们没法测"，必须能进 IsFatal。
+//
+// 为什么这是一条**安全**断言而不是洁癖：上层（routing.Engine）把 IsFatal 之外的探测
+// 错误一律算作"这条隧道出不去"。一次权限/环境问题若被那样折算，就会全 down →
+// on_all_down=block → 整机断网。这类错误必须能被单独识别出来。
+func TestICMPProbeBindPermissionIsFatal(t *testing.T) {
+	for _, errno := range []syscall.Errno{syscall.EPERM, syscall.EACCES} {
+		// 与 netctl.applySocketOptions 的真实包装同形（bind 分支用 %w 保留 errno 链）。
+		sock := &fakeSock{applyErr: fmt.Errorf("netctl: SO_BINDTODEVICE fnv-wg1: %w", errno)}
+		res, err := probeWith(t, sock, Bind{Device: "fnv-wg1", Mark: 0x5601})
+		if err == nil {
+			t.Fatalf("%v: bind failure must be reported as a Go error, got res=%+v", errno, res)
+		}
+		if !IsFatal(err) {
+			t.Fatalf("%v: permission error must be fatal (else it becomes 'tunnel down'): %v", errno, err)
+		}
+		// 与"mark 没设上"区分开：前者的处置是补权限，后者是探测配置/内核问题。
+		if errors.Is(err, ErrProbeMarkUnset) {
+			t.Fatalf("%v: bind permission error must not be reported as ErrProbeMarkUnset: %v", errno, err)
+		}
+		if len(sock.sent) != 0 {
+			t.Fatalf("%v: must not send when the socket is not bound", errno)
+		}
+	}
+}
+
+// IsFatal 的判据表（含"不是 fatal"的反例：所有真实拨号失败都必须让故障切换照常触发）。
+func TestIsFatalCoversPermissionErrors(t *testing.T) {
+	fatal := []error{
+		syscall.EPERM,
+		syscall.EACCES,
+		&net.OpError{Op: "dial", Net: "tcp", Err: &os.SyscallError{Syscall: "connect", Err: syscall.EPERM}},
+		fmt.Errorf("netctl: SO_MARK: %w", syscall.EACCES),
+		ErrProbeMarkUnset,
+		ErrUnsupportedPlatform,
+		context.Canceled,
+		context.DeadlineExceeded,
+	}
+	for _, err := range fatal {
+		if !IsFatal(err) {
+			t.Fatalf("%v must be fatal", err)
+		}
+	}
+	notFatal := []error{
+		nil,
+		errors.New("no route to host"),
+		&net.OpError{Op: "dial", Net: "tcp", Err: syscall.EHOSTUNREACH},
+		timeoutErr{}, // 超时是"这条隧道此刻出不去"，必须照常进失败阈值
+	}
+	for _, err := range notFatal {
+		if IsFatal(err) {
+			t.Fatalf("%v must NOT be fatal", err)
+		}
 	}
 }
 

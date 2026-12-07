@@ -93,7 +93,10 @@ func applySocketOptions(o sockOpter, opt SocketOptions) error {
 		}
 	}
 	if err := o.SetInt(solSocket, soMark, int(opt.Mark)); err != nil {
-		return fmt.Errorf("%w: setsockopt(SO_MARK, %#x): %v", ErrProbeMarkUnset, opt.Mark, err)
+		// 两个 %w（Go 1.20+）：既要保住 ErrProbeMarkUnset 这个不变量哨兵，也要保住底层
+		// errno。用 %v 会把 EPERM/EACCES 变成纯文本，于是 probe.IsFatal 的 errors.Is
+		// 判定不到 —— 权限问题又被降级成"隧道不通"（见 Commit 0 的裁定）。
+		return fmt.Errorf("%w: setsockopt(SO_MARK, %#x): %w", ErrProbeMarkUnset, opt.Mark, err)
 	}
 	got, err := o.GetInt(solSocket, soMark)
 	if err != nil {

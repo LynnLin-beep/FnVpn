@@ -3,6 +3,7 @@ package routing
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/netip"
@@ -10,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -679,6 +681,47 @@ func TestRunOncePropagatesProbeInvariantError(t *testing.T) {
 	}
 	if got := f.store.activeOf(polID); got != profA {
 		t.Fatalf("store must be untouched, got %q", got)
+	}
+	if got := f.reloads(); got != 1 {
+		t.Fatalf("reloads=%d, want 1 (only the initial load)", got)
+	}
+	if txt := f.rulesetText(t); !strings.Contains(txt, `meta mark set 0x5601 return`) {
+		t.Fatalf("ruleset must be untouched:\n%s", txt)
+	}
+}
+
+// 环境/权限问题不得计入失败阈值（Commit 0 的核心后果断言）。
+//
+// 真机场景：NAS 上进程没有 CAP_NET_ADMIN ⇒ setsockopt(SO_BINDTODEVICE) 返回 EPERM。
+// 若把它折算成"这条隧道不通"，fail_threshold=3 三次后就 degraded → 决策层切走 →
+// 第二条隧道同样 EPERM → 全 down → on_all_down=block ⇒ **整机断网**。
+// 正确语义是"我们没法测"，因此不产生任何健康迁移、不动库、不动内核。
+func TestRunOncePermissionErrorDoesNotCountAsFailure(t *testing.T) {
+	f := newFixture(t, twoHopPolicy())
+	f.mustReconcile(t, "initial")
+	f.prober.setFatal(fmt.Errorf("netctl: SO_BINDTODEVICE fnv-wg1: %w", syscall.EPERM))
+
+	// fail_threshold 归一后是 3：跑 5 轮（>3），任何一轮都不得出现失败累计。
+	for round := 0; round < 5; round++ {
+		_, _, err := f.eng.RunOnce(context.Background())
+		if !errors.Is(err, syscall.EPERM) {
+			t.Fatalf("round %d: want EPERM propagated, got %v", round, err)
+		}
+		if !probe.IsFatal(err) {
+			t.Fatalf("round %d: EPERM must be fatal: %v", round, err)
+		}
+		st, serr := f.eng.State(context.Background())
+		if serr != nil {
+			t.Fatalf("round %d: state: %v", round, serr)
+		}
+		if h, ok := st.Health[profA]; ok {
+			if h.ConsecFail != 0 || h.State == policy.HealthDegraded || h.State == policy.HealthDown {
+				t.Fatalf("round %d: permission error counted as a tunnel failure: %+v", round, h)
+			}
+		}
+		if got := f.store.activeOf(polID); got != profA {
+			t.Fatalf("round %d: store must be untouched, got %q", round, got)
+		}
 	}
 	if got := f.reloads(); got != 1 {
 		t.Fatalf("reloads=%d, want 1 (only the initial load)", got)

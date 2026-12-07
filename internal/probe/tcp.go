@@ -11,6 +11,19 @@ import (
 	"github.com/fnosvpn/fnosvpn/internal/netctl"
 )
 
+// isInvariantDialError 判定一个拨号错误是不是"我们没法测"。
+//
+// 刻意**不复用** probe.IsFatal：IsFatal 还把 ctx 取消/超时算作 fatal，而在 TCP 探测里
+// "拨号超时"恰恰是最典型的"这条隧道出不去"（TCP_SYN_TIMEOUT）。整包复用会让超时被
+// 当成环境问题吞掉，故障切换永远不触发 —— 那正好是本次修复要防住的另一头。
+// 因此这里逐项列出真正的不变量来源，逐项都有对应处置（补能力集 / 补 mark / 换平台）。
+func isInvariantDialError(err error) bool {
+	return errors.Is(err, ErrProbeMarkUnset) ||
+		errors.Is(err, netctl.ErrUnsupportedPlatform) ||
+		errors.Is(err, syscall.EPERM) ||
+		errors.Is(err, syscall.EACCES)
+}
+
 // tcpProber 用"能不能建起 TCP 连接"判定隧道是否真的能出网。
 //
 // 与 ICMP 相比它更接近用户实际体验（很多网络会丢 ICMP 但不丢 TCP），代价是探测目标
@@ -50,9 +63,10 @@ func (p tcpProber) Probe(ctx context.Context, t Target, b Bind) (Result, error) 
 		Mark:         b.Mark,
 	})
 	if err != nil {
-		// 不变量类错误（mark 没设上 / 平台不支持）必须原样上抛：那是"我们没法测"，
-		// 不是"隧道不通"。把它读成后者会让整张策略表因环境问题被判成全网故障。
-		if errors.Is(err, ErrProbeMarkUnset) || errors.Is(err, netctl.ErrUnsupportedPlatform) {
+		// 不变量类错误（mark 没设上 / 平台不支持 / bind 与 mark 的权限不足）必须原样上抛：
+		// 那是"我们没法测"，不是"隧道不通"。把它读成后者会让整张策略表因环境问题被判成
+		// 全网故障（全 down → on_all_down=block → 断网）。
+		if isInvariantDialError(err) {
 			return Result{}, err
 		}
 		switch {

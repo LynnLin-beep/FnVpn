@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/netip"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	crand "crypto/rand"
@@ -126,18 +127,26 @@ func ParseEchoReply(b []byte, id, seq uint16) bool {
 	return binary.BigEndian.Uint16(b[4:]) == id && binary.BigEndian.Uint16(b[6:]) == seq
 }
 
-// IsFatal 报告该错误是否属于"我们没法测"（不变量违反 / 平台不支持 / ctx 取消），
+// IsFatal 报告该错误是否属于"我们没法测"（不变量违反 / 平台不支持 / 权限缺失 / ctx 取消），
 // 而不是"这条隧道此刻出不去"。
 //
 // 为什么要这个判据：探测错误有两个来源 —— 观测结果（进 Result）与不变量违反（进 error）。
 // 上层若把后者也当"隧道不通"，一次环境问题（没有 CAP_NET_RAW、mark 没设上）就会把
 // 整张策略表判成全网故障并阻断流量。这里把两类**在类型层面**分开。
+//
+// 权限类的 EPERM/EACCES 必须在此列（Commit 0 的前置小修）：SO_BINDTODEVICE 与
+// SO_MARK 都需要 CAP_NET_ADMIN/CAP_NET_RAW，权限不足时 setsockopt 返回的正是这两个
+// errno。它们若被折算成"隧道不通"，就是"每轮探测都失败 → 全 down → on_all_down=block
+// → 整机断网"，而真正的原因（能力集没给）在日志里根本看不出来。
+// 依赖 netctl 在包装时保留 %w：errno 链一旦断掉（%v），这里的 errors.Is 就永远为假。
 func IsFatal(err error) bool {
 	if err == nil {
 		return false
 	}
 	return errors.Is(err, ErrProbeMarkUnset) ||
 		errors.Is(err, ErrUnsupportedPlatform) ||
+		errors.Is(err, syscall.EPERM) ||
+		errors.Is(err, syscall.EACCES) ||
 		errors.Is(err, context.Canceled) ||
 		errors.Is(err, context.DeadlineExceeded)
 }

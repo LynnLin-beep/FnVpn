@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -25,11 +26,14 @@ func TestValidateBindDevice(t *testing.T) {
 
 // fakeSockOpts 是注入的 socket 接口：记录每条 setsockopt，并可按需模拟读回。
 type fakeSockOpts struct {
-	sets    []string
-	mark    int
-	getErr  error
-	setErr  error
-	noStore bool // true 时读回不反映写入（模拟"setsockopt 成功但 mark 没生效"）
+	sets   []string
+	mark   int
+	getErr error
+	setErr error
+	// setIntErr 只让 SO_MARK 的 setsockopt 失败（setErr 会先命中 bind 分支，
+	// 单独留一个字段才能在"bind 已成功"的前提下测 mark 分支的错误链）。
+	setIntErr error
+	noStore   bool // true 时读回不反映写入（模拟"setsockopt 成功但 mark 没生效"）
 }
 
 func (f *fakeSockOpts) SetString(level, opt int, value string) error {
@@ -41,6 +45,9 @@ func (f *fakeSockOpts) SetString(level, opt int, value string) error {
 }
 
 func (f *fakeSockOpts) SetInt(level, opt int, value int) error {
+	if f.setIntErr != nil {
+		return f.setIntErr
+	}
 	if f.setErr != nil {
 		return f.setErr
 	}
@@ -100,6 +107,32 @@ func TestApplySocketOptionsVerifiesReadback(t *testing.T) {
 	f2 := &fakeSockOpts{getErr: errors.New("ENOPROTOOPT")}
 	if err := applySocketOptions(f2, SocketOptions{Mark: 0x5602}); !errors.Is(err, ErrProbeMarkUnset) {
 		t.Fatalf("want ErrProbeMarkUnset on getsockopt failure, got %v", err)
+	}
+}
+
+// 权限类 errno（EPERM/EACCES）必须能从**错误链**里读出来。
+//
+// 为什么这条断言在 netctl 侧也要有：probe.IsFatal 是靠 errors.Is 判定的，而它看到的是
+// 本包包装后的错误。bind 分支原本就用 %w（保留链），mark 分支曾用 %v（链断在这里），
+// 于是"setsockopt(SO_MARK) 权限不足"在 probe 眼里退化成一个普通错误 ⇒ 被算成
+// "隧道不通" ⇒ 全 down ⇒ on_all_down=block ⇒ 断网。两处都必须保留 %w。
+func TestApplySocketOptionsKeepsPermissionErrno(t *testing.T) {
+	for _, errno := range []syscall.Errno{syscall.EPERM, syscall.EACCES} {
+		// bind 分支。
+		if err := applySocketOptions(&fakeSockOpts{setErr: errno},
+			SocketOptions{BindToDevice: "fnv-wg1", Mark: 0x5601}); !errors.Is(err, errno) {
+			t.Fatalf("bind %v: errno lost in error chain: %v", errno, err)
+		}
+		// mark 分支（bind 已成功）。
+		err := applySocketOptions(&fakeSockOpts{setIntErr: errno},
+			SocketOptions{BindToDevice: "fnv-wg1", Mark: 0x5601})
+		if !errors.Is(err, errno) {
+			t.Fatalf("mark %v: errno lost in error chain: %v", errno, err)
+		}
+		// 同时仍要保留 ErrProbeMarkUnset（"mark 没设上"这条不变量不能被权限错误吃掉）。
+		if !errors.Is(err, ErrProbeMarkUnset) {
+			t.Fatalf("mark %v: must still report ErrProbeMarkUnset: %v", errno, err)
+		}
 	}
 }
 

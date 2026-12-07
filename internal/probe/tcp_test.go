@@ -102,6 +102,31 @@ func TestTCPProbeUnreachableIsFailure(t *testing.T) {
 	}
 }
 
+// 权限缺失（setsockopt 的 EPERM/EACCES）必须走 **Go error**，不能被当成"隧道不通"。
+//
+// 这是 Commit 0 的第二处落点：TCP 探测把拨号错误分成"观测结果"（进 Result）与
+// "我们没法测"（进 error）两类。权限问题属于后者 —— 把它写成 Result.Err 会让
+// routing.Engine 累加失败次数，一次环境问题就把整张策略表判成全网故障。
+func TestTCPProbePermissionErrorIsFatal(t *testing.T) {
+	for _, errno := range []syscall.Errno{syscall.EPERM, syscall.EACCES} {
+		fd := netctl.NewFakeDialer()
+		// 与 LiveDialer 的真实错误链同形：Dial 包装 syscall 错误。
+		fd.Result("1.1.1.1:443", nil, &net.OpError{Op: "dial", Net: "tcp",
+			Err: &os.SyscallError{Syscall: "setsockopt", Err: errno}})
+		res, err := NewTCP(fd).Probe(context.Background(), Target{Addr: netip.MustParseAddr("1.1.1.1")},
+			Bind{Device: "fnv-wg1", Mark: 0x5601})
+		if err == nil {
+			t.Fatalf("%v: permission error must be a Go error, got res=%+v", errno, res)
+		}
+		if !IsFatal(err) {
+			t.Fatalf("%v: must be fatal: %v", errno, err)
+		}
+		if res.Err != "" || res.OK {
+			t.Fatalf("%v: must not also be a failure observation: %+v", errno, res)
+		}
+	}
+}
+
 // 端口缺省 443；连上了就 OK 且 RTT 非负。
 func TestTCPProbeSuccessAndDefaults(t *testing.T) {
 	fd := netctl.NewFakeDialer()
