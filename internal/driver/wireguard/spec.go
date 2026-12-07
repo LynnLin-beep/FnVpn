@@ -3,6 +3,7 @@ package wireguard
 import (
 	"errors"
 	"fmt"
+	"net/netip"
 	"time"
 
 	"github.com/fnosvpn/fnosvpn/internal/domain"
@@ -16,7 +17,13 @@ const (
 	upTimeout       = 30 * time.Second
 	downTimeout     = 30 * time.Second
 	syncconfTimeout = 20 * time.Second
+	// ipRouteTimeout：主表路由是本地 netlink 调用，5s 与 policy.opTimeout 同量级。
+	ipRouteTimeout = 5 * time.Second
 )
+
+// ipBin 是 /usr/sbin/ip 的绝对路径（exec allowlist 内）。站点路由由**本包**产出 argv，
+// 因此路径常量也由本包声明一份；不允许走 PATH 查找（那等于允许被同名程序劫持）。
+const ipBin = "/usr/sbin/ip"
 
 // wgDriver 是 WireGuard 协议驱动。P1 只需要 Plan；运行期探测（接口是否存在、
 // handshake 时间）属于 P2，届时会以 Probe 方法扩展同一个类型。
@@ -83,6 +90,15 @@ func (d *wgDriver) Plan(p domain.Profile, peers []domain.Peer) (driver.Artifacts
 		if iss := spec.Validate(); domain.HasErrors(iss) {
 			return arts, fmt.Errorf("wireguard: invalid server spec: %s", firstIssue(iss))
 		}
+		// no_masquerade 的语义是「让对端自己知道回程路由」，它只有在对端带了远端网段时
+		// 才成立。开着它却没有任何站点对端 = 对端会把 NAS 的私网地址当源地址收到，
+		// 回程无路由 —— 配置 100% 不通，且现象是「握手成功但访问不了」，必须提前拒。
+		//
+		// 判定放在 Plan 而不是 WGServerSpec.Validate：Validate 的签名没有 peers，
+		// 而这是一条**跨对象**（spec × peers）的一致性约束。
+		if spec.NoMasquerade && !anySitePeer(peers) {
+			return arts, fmt.Errorf("wireguard: no_masquerade 需要至少一个带远端网段（非 /32）的站点对端")
+		}
 		rendered, err = RenderServer(spec, peers, iface)
 	case domain.WGClientSpec:
 		if p.Role != "" && p.Role != domain.RoleClient {
@@ -122,7 +138,64 @@ func (d *wgDriver) Plan(p domain.Profile, peers []domain.Peer) (driver.Artifacts
 			Timeout: syncconfTimeout,
 		})
 	}
+
+	// 站点到站点的主表路由：远端子网必须能在 main 表里找到隧道，否则 LAN 客户端与
+	// 其它对端的流量无处可去（它们没有 mark，不命中任何 fwmark 规则）。
+	//
+	// **必须追加在最后**：接口不存在时 `ip route replace … dev fnv-wgN` 直接失败，
+	// 而 wg-quick up 才是建接口的那一步（syncconf 分支同理依赖接口已存在）。
+	arts.Commands = append(arts.Commands, SiteRoutes(peers, iface)...)
 	return arts, nil
+}
+
+// SiteRoutes 为每个非 /32 的对端子网生成一条幂等的主表路由。
+//
+// 归并后再下发：两个对端声明 192.168.50.0/24 与 192.168.50.128/25 时，只应有一条
+// route（否则第二条会覆盖第一条的部分前缀，回滚也无法逐条撤销）。
+// 归并算法只在 domain.MergeCIDRs 有一份（本包不能 import policy：policy 反向
+// import 了本包拿 IfaceName，环）。
+//
+// /32 不产生路由：那是隧道内地址，由接口自己所在的网段覆盖（wg-quick 的 Address）。
+// 用 `route replace` 而不是 `route add`：重复 apply 必须幂等（add 会 EEXIST 失败）。
+func SiteRoutes(peers []domain.Peer, iface string) []exec.Command {
+	var cidrs []netip.Prefix
+	for _, p := range peers {
+		if !p.Enabled || p.RevokedAt != nil {
+			continue
+		}
+		for _, c := range p.AllowedCIDRs {
+			if c.IsValid() && c.Bits() < 32 {
+				cidrs = append(cidrs, c)
+			}
+		}
+	}
+	merged := domain.MergeCIDRs(cidrs)
+	out := make([]exec.Command, 0, len(merged))
+	for _, c := range merged {
+		out = append(out, exec.Command{
+			Argv:    []string{ipBin, "-4", "route", "replace", c.String(), "dev", iface},
+			Timeout: ipRouteTimeout,
+		})
+	}
+	return out
+}
+
+// anySitePeer 判定是否存在「站点类型且带非 /32 网段」的启用对端。
+//
+// 判据要三条同时成立（启用 + 未吊销 + 真带远端网段）：只有 device 对端的服务端
+// 开 no_masquerade 是纯误配（设备接入必须 masquerade，否则对端收到私网源地址）。
+func anySitePeer(peers []domain.Peer) bool {
+	for _, p := range peers {
+		if !p.Enabled || p.RevokedAt != nil || p.Kind != domain.PeerSite {
+			continue
+		}
+		for _, c := range p.AllowedCIDRs {
+			if c.Bits() < 32 {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // firstIssue 取第一条 error 级 issue 的字段与文案。

@@ -50,36 +50,53 @@ func TestRenderNftGuardOnlyGolden(t *testing.T) {
 	}
 }
 
-// s2sInput 是 ruleset_s2s.nft 的**完整输入**（报告里逐条列出，可复现）：
+// s2sInput 是 ruleset_s2s.nft 的**完整输入**（报告里逐条列出，可复现）。
+//
+// 站点到站点是**双向**的：本机有两个远端站点（bj / sh），各一条 no_masquerade 隧道，
+// 各自一条策略把去往远端子网的流量钉到那条隧道上。第三个隧道（fnv-wg1）是普通
+// 客户端接入（masquerade），用来对照「站点互联」与「设备接入」在规则集里的差别。
 //
 //	generation = 12
 //	guard      = NewGuard([192.168.10.133/32], 0, [192.168.10.0/24])
 //	             → 端口归一为 8099；管理目标集 = {127.0.0.0/8, 192.168.10.133/32}
-//	tunnels    = idx1 prof_aaaaaaaa fnv-wg1 Masquerade=true  Up=true
-//	             idx3 prof_cccccccc fnv-wg3 Masquerade=false Up=true   (site-to-site)
+//	tunnels    = idx1 prof_aaaaaaaa fnv-wg1 Masquerade=true  Up=true  (设备接入，对照)
+//	             idx3 prof_cccccccc fnv-wg3 Masquerade=false Up=true  (站点 bj，no_masquerade)
+//	             idx4 prof_dddddddd fnv-wg4 Masquerade=false Up=true  (站点 sh，no_masquerade)
 //	policies   = pol_c0ffee01「s2s-office」SortOrder=0
 //	             match.dst_cidrs=[10.20.0.0/24] → 集合 fnv_dst_pol_c0ffee01
 //	             egress=[{1, prof_cccccccc}]
-//	active     = {pol_c0ffee01: prof_cccccccc}
+//	             pol_c0ffee02「s2s-branch」SortOrder=1
+//	             match.dst_cidrs=[10.30.0.0/24] → 集合 fnv_dst_pol_c0ffee02
+//	             egress=[{1, prof_dddddddd}]
+//	active     = {pol_c0ffee01: prof_cccccccc, pol_c0ffee02: prof_dddddddd}
 func s2sInput() CompileInput {
 	return CompileInput{
 		Policies: []Policy{
 			{ID: "pol_c0ffee01", Name: "s2s-office", Enabled: true, SortOrder: 0,
 				Match:  Classifier{DstCIDRs: []netip.Prefix{netip.MustParsePrefix("10.20.0.0/24")}},
 				Egress: []EgressHop{{Priority: 1, ProfileID: "prof_cccccccc"}}},
+			{ID: "pol_c0ffee02", Name: "s2s-branch", Enabled: true, SortOrder: 1,
+				Match:  Classifier{DstCIDRs: []netip.Prefix{netip.MustParsePrefix("10.30.0.0/24")}},
+				Egress: []EgressHop{{Priority: 1, ProfileID: "prof_dddddddd"}}},
 		},
 		Tunnels: []Tunnel{
 			tun("prof_aaaaaaaa", 1, true),
 			{ProfileID: "prof_cccccccc", Iface: "fnv-wg3", Idx: 3, Mark: TunnelMark(3),
 				Table: TunnelTable(3), Prio: TunnelPrio(3), Masquerade: false, Up: true},
+			{ProfileID: "prof_dddddddd", Iface: "fnv-wg4", Idx: 4, Mark: TunnelMark(4),
+				Table: TunnelTable(4), Prio: TunnelPrio(4), Masquerade: false, Up: true},
 		},
-		Active:     map[string]string{"pol_c0ffee01": "prof_cccccccc"},
+		Active:     map[string]string{"pol_c0ffee01": "prof_cccccccc", "pol_c0ffee02": "prof_dddddddd"},
 		Guard:      NewGuard([]netip.Prefix{netip.MustParsePrefix("192.168.10.133/32")}, 0, []netip.Prefix{netip.MustParsePrefix("192.168.10.0/24")}),
 		Generation: 12,
 	}
 }
 
-// site-to-site：对端自己知道回程路由 → 那条隧道**不许** masquerade（只留注释）。
+// site-to-site：对端自己知道回程路由 → 那些隧道**不许** masquerade（只留注释）。
+//
+// 同时锁定站点互联需要的另外两件事：
+//   - forward 链对每条 fnv-* 接口**双向**放行（iifname 与 oifname 各一条 MSS clamp）；
+//   - 两个站点各自的远端子网有各自的集合与打标规则（不是合成一条）。
 func TestRenderNftS2SGolden(t *testing.T) {
 	rs, err := Compile(s2sInput())
 	if err != nil {
@@ -92,11 +109,24 @@ func TestRenderNftS2SGolden(t *testing.T) {
 	if want := golden(t, "ruleset_s2s.nft"); got != want {
 		t.Fatalf("--- got ---\n%s\n--- want ---\n%s", got, want)
 	}
-	if strings.Contains(got, `oifname "fnv-wg3" masquerade`) {
-		t.Fatal("no_masquerade 隧道被 masquerade 了")
+	for _, iface := range []string{"fnv-wg3", "fnv-wg4"} {
+		if strings.Contains(got, `oifname "`+iface+`" masquerade`) {
+			t.Fatalf("no_masquerade 隧道 %s 被 masquerade 了", iface)
+		}
+		if !strings.Contains(got, "# no_masquerade: "+iface) {
+			t.Fatalf("no_masquerade 注释丢失（评审时需要一眼看出为什么没有 %s 的 nat 行）", iface)
+		}
+		// 站点流量是**转发**流量：forward 链必须两个方向都放行。
+		if !strings.Contains(got, `iifname "`+iface+`" tcp flags syn`) {
+			t.Fatalf("forward 链缺少 %s 的入向放行", iface)
+		}
+		if !strings.Contains(got, `oifname "`+iface+`" tcp flags syn`) {
+			t.Fatalf("forward 链缺少 %s 的出向放行", iface)
+		}
 	}
-	if !strings.Contains(got, "# no_masquerade: fnv-wg3") {
-		t.Fatal("no_masquerade 注释丢失（评审时需要一眼看出为什么没有 nat 行）")
+	// 对照：普通客户端隧道仍然 masquerade。
+	if !strings.Contains(got, `oifname "fnv-wg1" masquerade comment "tun:fnv-wg1"`) {
+		t.Fatal("设备接入隧道必须继续 masquerade")
 	}
 }
 

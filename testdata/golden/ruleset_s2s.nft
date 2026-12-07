@@ -13,6 +13,11 @@ table inet fnosvpn {
 		flags interval
 		elements = { 10.20.0.0/24 }
 	}
+	set fnv_dst_pol_c0ffee02 {
+		type ipv4_addr
+		flags interval
+		elements = { 10.30.0.0/24 }
+	}
 
 	chain mark_out {
 		type route hook output priority mangle; policy accept;
@@ -20,6 +25,7 @@ table inet fnosvpn {
 		tcp dport 8099 counter return comment "guard:mgmt-dport"
 		ip daddr @fnv_mgmt counter return comment "guard:management"
 		ip daddr @fnv_dst_pol_c0ffee01 counter meta mark set 0x5603 return comment "pol_c0ffee01:hop1"
+		ip daddr @fnv_dst_pol_c0ffee02 counter meta mark set 0x5604 return comment "pol_c0ffee02:hop1"
 	}
 
 	chain mark_pre {
@@ -28,12 +34,14 @@ table inet fnosvpn {
 		tcp dport 8099 counter return comment "guard:mgmt-dport"
 		ip daddr @fnv_mgmt counter return comment "guard:management"
 		ip daddr @fnv_dst_pol_c0ffee01 counter meta mark set 0x5603 return comment "pol_c0ffee01:hop1:fwd"
+		ip daddr @fnv_dst_pol_c0ffee02 counter meta mark set 0x5604 return comment "pol_c0ffee02:hop1:fwd"
 	}
 
 	chain postrouting {
 		type nat hook postrouting priority srcnat; policy accept;
 		oifname "fnv-wg1" masquerade comment "tun:fnv-wg1"
 		# no_masquerade: fnv-wg3
+		# no_masquerade: fnv-wg4
 	}
 
 	chain forward {
@@ -42,5 +50,7 @@ table inet fnosvpn {
 		oifname "fnv-wg1" tcp flags syn tcp option maxseg size set rt mtu
 		iifname "fnv-wg3" tcp flags syn tcp option maxseg size set rt mtu
 		oifname "fnv-wg3" tcp flags syn tcp option maxseg size set rt mtu
+		iifname "fnv-wg4" tcp flags syn tcp option maxseg size set rt mtu
+		oifname "fnv-wg4" tcp flags syn tcp option maxseg size set rt mtu
 	}
 }

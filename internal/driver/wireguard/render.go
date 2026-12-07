@@ -161,6 +161,12 @@ func RenderServer(spec domain.WGServerSpec, peers []domain.Peer, _ string) (stri
 		}
 		b.WriteString("\n[Peer]\n")
 		fmt.Fprintf(&b, "# name: %s\n", sanitizeComment(p.Name))
+		// 站点对端在配置里标出来：排障时一眼能区分「设备接入」与「站点互联」
+		// （两者的 AllowedIPs 形态不同，但都是 CIDR 列表，只看地址分不出来）。
+		// 用注释而不是新键：wg 会拒绝未知键，而 wg-quick 只把它当注释。
+		if p.Kind == domain.PeerSite {
+			b.WriteString("# kind: site\n")
+		}
 		fmt.Fprintf(&b, "PublicKey = %s\n", p.PublicKey)
 		if p.PresharedKey != "" {
 			fmt.Fprintf(&b, "PresharedKey = %s\n", p.PresharedKey)
