@@ -520,6 +520,68 @@ func (s *Server) buildPlan(ctx context.Context, p *domain.Profile) (control.Plan
 	return s.d.Applier.BuildPlan(planProfile(p), peers)
 }
 
+// syncPrevSiteCIDRs 把"本代真的铺了哪些站点网段"写回 profile 的 spec（经 Sealer 重新封存）。
+//
+// 为什么必须落库：站点主表路由的撤销依赖 `spec.PrevSiteCIDRs`（"上一代有、本代没有"的
+// 网段要 `ip route del`）。这份历史若只活在内存里，下一次进程重启/下一代 apply 就再也
+// 拿不到它 —— 陈旧路由会把整个远端网段吸进一个不再有对端的隧道（黑洞，现象是
+// "远端局域网访问超时"）。
+//
+// 三个细节（都是坑）：
+//   - 只对**服务端**规格有意义（客户端不铺站点路由，M1）；
+//   - 只在 apply **成功之后**写：失败的 apply 没有"铺过"这一事实，把它记进历史会让
+//     下一代的撤销去删一条从未存在过的路由（虽然 del 是幂等的，但历史自此撒谎）；
+//   - 内容没变就不重写（避免每次 apply 都重新封存一次 spec_enc，白白改写 updated_at）。
+func (s *Server) syncPrevSiteCIDRs(ctx context.Context, p *domain.Profile, peers []domain.Peer) {
+	srv, ok := p.Spec.(domain.WGServerSpec)
+	if !ok {
+		return
+	}
+	cur := wireguard.SiteCIDRs(peers)
+	if samePrefixes(srv.PrevSiteCIDRs, cur) {
+		return
+	}
+	srv.PrevSiteCIDRs = cur
+	if s.d.Sealer == nil {
+		// 没有主密钥：这是装配错误（前面读 spec 就会失败，正常路径不会到这里）。
+		// 回写失败**不撤销已经生效的 apply**，但必须留痕 —— 下一代撤销会因此拿不到历史。
+		_ = s.d.Store.AppendEvent(ctx, store.Event{Kind: "profile.prev_site_cidrs_failed",
+			Severity: "warn", ProfileID: p.ID, Message: "站点网段历史未能回写（无主密钥）"})
+		return
+	}
+	encoded, err := domain.EncodeSpec(p.Protocol, p.Role, srv)
+	if err != nil {
+		_ = s.d.Store.AppendEvent(ctx, store.Event{Kind: "profile.prev_site_cidrs_failed",
+			Severity: "warn", ProfileID: p.ID, Message: "站点网段历史未能回写：规格编码失败", Detail: safeErr(err)})
+		return
+	}
+	sealed, err := s.d.Sealer.Seal(encoded)
+	if err != nil {
+		_ = s.d.Store.AppendEvent(ctx, store.Event{Kind: "profile.prev_site_cidrs_failed",
+			Severity: "warn", ProfileID: p.ID, Message: "站点网段历史未能回写：封存失败", Detail: safeErr(err)})
+		return
+	}
+	// meta/idx 传空/0 = "这次不改分配结果"（store.UpdateProfileFields 的保护性语义）。
+	if err := s.d.Store.UpdateProfileFields(ctx, p.ID, sealed, "", p.Generation, "", p.TableID, 0); err != nil {
+		_ = s.d.Store.AppendEvent(ctx, store.Event{Kind: "profile.prev_site_cidrs_failed",
+			Severity: "warn", ProfileID: p.ID, Message: "站点网段历史未能回写", Detail: safeErr(err)})
+	}
+	p.Spec = srv
+}
+
+// samePrefixes 报告两组前缀是否等价（按字符串比：值相同即可，顺序无关由 MergeCIDRs 保证）。
+func samePrefixes(a, b []netip.Prefix) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
 // planProfile 返回用于生成计划的实例副本。
 //
 // 唯一的改写是 **Generation**：驱动用 `p.Generation == 0` 判断 "wg-quick up（建接口）"
@@ -655,6 +717,14 @@ func (s *Server) handleUpdateProfile(w http.ResponseWriter, r *http.Request) {
 		writeIssues(w, http.StatusUnprocessableEntity, iss)
 		return
 	}
+	// 保留上一代站点网段历史：它是"撤销陈旧主表路由"的唯一依据，一次改 MTU 不能把它抹掉
+	// （抹掉之后那些 `route replace <cidr> dev fnv-*` 就再也没人负责删了）。
+	if oldSrv, ok := p.Spec.(domain.WGServerSpec); ok {
+		if newSrv, isSrv := spec.(domain.WGServerSpec); isSrv {
+			newSrv.PrevSiteCIDRs = oldSrv.PrevSiteCIDRs
+			spec = newSrv
+		}
+	}
 	encoded, err := domain.EncodeSpec(p.Protocol, p.Role, spec)
 	if err != nil {
 		WriteErr(w, http.StatusInternalServerError, "INTERNAL", "规格编码失败", "")
@@ -777,6 +847,10 @@ func (s *Server) handleApplyProfile(w http.ResponseWriter, r *http.Request) {
 		s.handleApplyFailure(w, r, p, err)
 		return
 	}
+	// 站点网段历史（撤销陈旧路由的唯一依据）只在**成功落地之后**才更新。
+	if peers, perr := s.peersForPlan(ctx, p.ID); perr == nil {
+		s.syncPrevSiteCIDRs(ctx, p, peers)
+	}
 	gen := p.Generation + 1
 	if err := s.d.Store.BumpGeneration(ctx, p.ID, gen); err != nil {
 		// 已经生效了：如实报告"应用成功但记账失败"，不要回滚真实变更。
@@ -849,6 +923,9 @@ func (s *Server) handleEnableProfile(w http.ResponseWriter, r *http.Request) {
 	if err := s.d.Applier.Apply(ctx, plan); err != nil {
 		s.handleApplyFailure(w, r, p, err)
 		return
+	}
+	if peers, perr := s.peersForPlan(ctx, p.ID); perr == nil {
+		s.syncPrevSiteCIDRs(ctx, p, peers)
 	}
 	gen := p.Generation + 1
 	_ = s.d.Store.BumpGeneration(ctx, p.ID, gen)

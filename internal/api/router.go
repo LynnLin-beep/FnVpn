@@ -3,6 +3,7 @@ package api
 import (
 	"log/slog"
 	"net/http"
+	"net/netip"
 	"time"
 
 	"github.com/fnosvpn/fnosvpn/internal/auth"
@@ -36,6 +37,19 @@ type Deps struct {
 	// DoctorEnv 是 doctor 检查所需的环境参数（管理端口、数据目录等），
 	// 由 app.Build 按配置派生。零值表示"未注入"，此时退回 doctor.DefaultEnv()。
 	DoctorEnv doctor.Env
+	// Routing 是策略路由的控制面（观测 / 预览 / 装载 / 回滚）。
+	//
+	// nil = **路由功能未装配**：此时 `/policies*`、`/routing/*`、
+	// `/profiles/{id}/route-verify` 一律回 503 ROUTING_UNAVAILABLE（见 handlers_routing.go）。
+	// 用 nil 而不是"空实现"：空实现会让"没装好"表现成"操作成功但没有效果"，
+	// 那是本项目最不能接受的一种谎报。
+	Routing RoutingControl
+	// GuardAddrs / GuardPort 是管理面守卫的输入（策略保存时做编译期硬保护）。
+	//
+	// 必须在**落库前**判：一条命中管理端口的策略一旦进库，UI 会显示"已配置"，
+	// 而它永远 apply 不上去（编译期 ErrMgmtConflict），用户会以为是"应用按钮坏了"。
+	GuardAddrs []netip.Prefix
+	GuardPort  uint16
 }
 
 type Server struct {
@@ -99,6 +113,24 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /api/v1/profiles/{id}/peers", s.requireSession(s.requireCSRF(s.requireWritable(s.handleCreatePeer))))
 	s.mux.HandleFunc("DELETE /api/v1/profiles/{id}/peers/{pid}", s.requireSession(s.requireCSRF(s.requireWritable(s.handleDeletePeer))))
 	s.mux.HandleFunc("GET /api/v1/profiles/{id}/peers/{pid}/bundle", s.requireSession(s.handlePeerBundle))
+	// 策略路由（P2）。写方法一律 会话 → CSRF → 只读；预览/观测/自检只经会话。
+	//
+	// 这里**没有**"逐策略 apply"：规则集是全局单一产物（R3），所以变更分两步 ——
+	// 写接口只改库并返回 plan_hash（pending），`POST /routing/apply {plan_hash}`
+	// 一次性装载全量规则集。plan_hash 防 TOCTOU：用户看到的是 A，执行的必须是 A。
+	s.mux.HandleFunc("GET /api/v1/policies", s.requireSession(s.handleListPolicies))
+	s.mux.HandleFunc("POST /api/v1/policies", s.requireSession(s.requireCSRF(s.requireWritable(s.handleCreatePolicy))))
+	// 预览刻意不套 CSRF/只读：与 /profiles/{id}/plan 同理，它只做纯计算
+	// （不写盘、不跑命令、不改库），真正的写是随后的 apply。
+	s.mux.HandleFunc("POST /api/v1/policies/preview", s.requireSession(s.handlePreviewNewPolicy))
+	s.mux.HandleFunc("PATCH /api/v1/policies/{id}", s.requireSession(s.requireCSRF(s.requireWritable(s.handleUpdatePolicy))))
+	s.mux.HandleFunc("DELETE /api/v1/policies/{id}", s.requireSession(s.requireCSRF(s.requireWritable(s.handleDeletePolicy))))
+	s.mux.HandleFunc("POST /api/v1/policies/{id}/preview", s.requireSession(s.handlePreviewPolicy))
+	// 观测面：只读接口只需会话（排障时只读账号最需要它）。观测 ≠ 通过，见 handlers_routing.go。
+	s.mux.HandleFunc("GET /api/v1/routing/state", s.requireSession(s.handleRoutingState))
+	s.mux.HandleFunc("POST /api/v1/routing/apply", s.requireSession(s.requireCSRF(s.requireWritable(s.handleRoutingApply))))
+	s.mux.HandleFunc("POST /api/v1/routing/rollback", s.requireSession(s.requireCSRF(s.requireWritable(s.handleRoutingRollback))))
+	s.mux.HandleFunc("GET /api/v1/profiles/{id}/route-verify", s.requireSession(s.handleRouteVerify))
 	// 事件
 	s.mux.HandleFunc("GET /api/v1/events", s.requireSession(s.handleEvents))
 	s.mux.HandleFunc("GET /api/v1/events/sse", s.requireSession(s.handleSSE))

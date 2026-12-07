@@ -369,6 +369,30 @@ func MergeCIDRs(in []netip.Prefix) []netip.Prefix {
 	return ps
 }
 
+// ParsePrefixList 解析配置里的"网段清单"：逗号/空白分隔的 CIDR 字符串。
+//
+// 项目里只有配置与 settings 会给出这种形状（`routing.local_cidrs`、
+// `routing.management_cidrs`），而 api 与 app 两侧都要读同一份字符串 ——
+// 各写一个解析器就是两套"非法项怎么处理"的判据。这里只做一件事：
+// **不合法或非 IPv4 的项被丢弃**（返回的第二个值给出被丢的原始串，调用方负责提示，
+// 例如 doctor 的"本地 LAN 网段未配置"检查）。
+//
+// 刻意不报错：一个填错的网段不该让整个服务起不来；但它也绝不能被静默当成合法网段
+// （那样守卫的源维度会静默失效），所以调用方必须能拿到 dropped 列表。
+func ParsePrefixList(s string) (out []netip.Prefix, dropped []string) {
+	for _, tok := range strings.FieldsFunc(s, func(r rune) bool {
+		return r == ',' || r == ';' || r == ' ' || r == '\t' || r == '\n' || r == '\r'
+	}) {
+		p, err := netip.ParsePrefix(tok)
+		if err != nil || !p.Addr().Is4() {
+			dropped = append(dropped, tok)
+			continue
+		}
+		out = append(out, p.Masked())
+	}
+	return MergeCIDRs(out), dropped
+}
+
 func sortPrefixes(ps []netip.Prefix) {
 	sort.Slice(ps, func(i, j int) bool {
 		ai, aj := ps[i].Addr(), ps[j].Addr()

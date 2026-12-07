@@ -33,6 +33,7 @@ import (
 	"net/netip"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/fnosvpn/fnosvpn/internal/domain"
@@ -143,6 +144,13 @@ type Result struct {
 	Ops int
 	// Slow 表示这一次切换超出了预算（Result 仍然有效：如果 Loaded，内核已经一致）。
 	Slow bool
+	// Notes 是"结果说明"（既不是告警也不是错误）：例如回滚同时把库里的生效出口带回了
+	// 那一代。它与 Warnings 分开，是因为 Warnings 会被 UI 渲染成黄色问题项，
+	// 而一条"回滚只能回退一代"的语义说明不该被当成故障。
+	Notes []string
+	// PlanHash 是本次装载所用规则集的计划哈希（不含代数）。UI 用它判断"库里现在的
+	// 待应用计划还是不是我刚应用的那一份"；跳过（零抖动）时同样是这一份。
+	PlanHash string
 	// Elapsed / Budget 是本轮切换的预算口径（裁定 I2）：
 	// Elapsed 从**首次失败判定**起算（不是从本轮 tick 开始），Budget 是本轮生效的预算。
 	// 两者只在"发生了切换"或"超预算"时有意义；其它情况为 0。
@@ -218,6 +226,12 @@ type State struct {
 	Iface    map[string]netctl.IfaceCounters
 	// Checks 是**上一次成功装载**的自检结果（未装载过则为空：没测过，不是"通过"）。
 	Checks []netctl.Check
+	// Risks 是**最近一次装载前快照**里已知不完整的部分（文本回退等）。
+	//
+	// 有值 ⇒ Apply 已 fail-closed 拒绝装载（netctl 的风险门禁）。它与 Checks 同样
+	// 不撒谎：RisksObserved=false 表示"还没有装载过、因此不知道"，**不是**"没有风险"。
+	Risks         []string
+	RisksObserved bool
 
 	// Observed 是各来源的 OR（"至少有一项真采集"）。
 	Observed bool
@@ -252,6 +266,17 @@ type Engine struct {
 	// lastChecks 是上一次成功装载的自检结果（Task 13 的 State 透出它）。
 	// 只有成功装载才更新：失败/回滚时的自检结果是"没测成"，不该冒充观测。
 	lastChecks []netctl.Check
+	// lastRisks / risksObserved 是最近一次装载前快照的已知缺口（State.Risks 的来源）。
+	// 装载成功与失败都更新：Risks 描述"现状读不全"，不因装载失败而消失。
+	lastRisks     []string
+	risksObserved bool
+	// cur / prev 是"已装载代"的两级历史（rollback 的唯一依据，见 plan.go 的 generation）。
+	// 只在内存里：规则集是可重建产物，持久化真相是库里的策略与规格。
+	cur  *generation
+	prev *generation
+	// loop 记录收敛循环是否在跑（LoopStarted）。DryRun 下**不起**循环，
+	// 装配层与测试据此断言"没有后台 goroutine 在跑"。
+	loop atomic.Bool
 	// envKind/envMsg 是最近一次**环境级故障**（探测不变量违反 / 站点冲突）。
 	//
 	// 它同时服务两件事（I6）：
@@ -477,8 +502,14 @@ func (e *Engine) State(ctx context.Context) (State, error) {
 	st.Health, st.HopKinds = health, kinds
 	st.Generation, st.Reloads, st.LastHash, st.LastLoadedAt = e.gen, e.reloads, e.lastHash, e.lastLoadedAt
 	st.Checks = append([]netctl.Check(nil), e.lastChecks...)
+	st.Risks = append([]string(nil), e.lastRisks...)
+	st.RisksObserved = e.risksObserved
 	envKind, envMsg := e.envKind, e.envMsg
 	e.mu.Unlock()
+	// 未观测 ≠ 没有风险：没装载过就不知道现状读不全的地方，必须显式说出来。
+	if !st.RisksObserved {
+		st.Problems = append(st.Problems, "risks: 未观测（还没有装载过规则集；未装载 ≠ 没有风险）")
+	}
 	// I6：环境级故障（权限/能力集/站点冲突）必须出现在观测面里，不能只发一次事件就消失。
 	if envMsg != "" {
 		st.Problems = append(st.Problems, "env("+envKind+"): "+envMsg)
@@ -641,6 +672,8 @@ func routeEntries(ops []policy.IPOp) []RouteEntry {
 // 节奏取所有启用策略里最小的 interval（健康策略的默认 1000ms）。真正的调度/退避策略
 // 属于 Task 13 的装配面，这里只保证"错了不退出循环"：一次 tick 失败不该让守护进程死掉。
 func (e *Engine) Run(ctx context.Context) error {
+	e.loop.Store(true)
+	defer e.loop.Store(false)
 	interval := e.tickInterval(ctx)
 	e.d.Logger.Info("routing: engine loop started", "interval", interval, "budget", e.budget())
 	tick := time.NewTicker(interval)
@@ -660,109 +693,23 @@ func (e *Engine) Run(ctx context.Context) error {
 	}
 }
 
+// LoopStarted 报告收敛循环是否正在本进程里跑。
+//
+// 存在的唯一理由是可断言（T16）：`ExplicitMode==dry-run` 下 app.Build **不得**启动
+// 后台循环，而"没有 goroutine 在偷偷跑"这件事只能由持有循环的一方回答。
+func (e *Engine) LoopStarted() bool { return e.loop.Load() }
+
 // reconcile 计算期望规则集并（必要时）原子装载 + 自检。
 //
 // active 是**决策后**的活动出口（RunOnce 传决策结果，Reconcile 传库里的值）。
 // budgetStart 是切换预算的起点（裁定 I2：首次失败判定）；零值表示"无预算"
 // （API 的显式 apply 路径 —— 那不是故障切换，不受 S2 的 5s SLO 约束）。
 func (e *Engine) reconcile(ctx context.Context, active map[string]policy.ActiveHop, budgetStart time.Time, reason string) (Result, error) {
-	policies, tunnels, err := e.inputs(ctx)
+	pd, err := e.buildPlan(ctx, active)
 	if err != nil {
 		return Result{}, err
 	}
-
-	// 编译输入里的 Egress 要按决策结果裁剪：编译层只能看到"接口在不在"（Tunnel.Up），
-	// 看不到"健康不健康"。不裁剪的话，一条健康为 down 但接口还在的隧道会被 pickHop
-	// 重新选中 —— 故障切换与 on_all_down=block/direct（R1）就都失效了。
-	compiled := projectPolicies(policies, active, tunnelIndex(tunnels))
-
-	// 哈希用"不含代数"的规则集：代数只是审计序号，若参与哈希，每次装载后代数+1
-	// 会让哈希永远对不上，跳过装载（零抖动）就永远失效。
-	rs, err := policy.Compile(policy.CompileInput{
-		Policies:   compiled,
-		Tunnels:    tunnels,
-		Active:     flatActive(active),
-		Guard:      e.d.Guard,
-		Generation: 0,
-	})
-	if err != nil {
-		return Result{}, err
-	}
-	text, err := policy.RenderNft(rs)
-	if err != nil {
-		return Result{}, err
-	}
-	hash := hashOf(text)
-	e.mu.Lock()
-	lastHash, gen := e.lastHash, e.gen
-	e.mu.Unlock()
-	if hash == lastHash {
-		return Result{Generation: gen, Skipped: true, Warnings: rs.Warnings}, nil
-	}
-
-	// 预算判定（装载前，快速失败）：一旦超标就什么都别做 —— "不留半应用状态"的第一道落点。
-	if !budgetStart.IsZero() && e.elapsed(budgetStart) > e.budget() {
-		return Result{Warnings: rs.Warnings}, fmt.Errorf("%w: elapsed %s > budget %s before load (nothing applied)",
-			ErrBudgetExceeded, e.elapsed(budgetStart), e.budget())
-	}
-	// 提交前的最后判定：走 Apply 的 BeforeCommit 钩子，把 Apply 自己的快照与预检耗时
-	// 也算进预算（裁定 I2）。钩子返回错误时内核仍未被触碰 —— 不提交、不回滚。
-	var beforeCommit func() error
-	if !budgetStart.IsZero() {
-		beforeCommit = func() error {
-			if d := e.elapsed(budgetStart); d > e.budget() {
-				return fmt.Errorf("%w: elapsed %s > budget %s before commit (nothing applied)",
-					ErrBudgetExceeded, d, e.budget())
-			}
-			return nil
-		}
-	}
-
-	// 装载用的文本带真实代数（审计/排障可读）。
-	rs.Generation = gen + 1
-	if text, err = policy.RenderNft(rs); err != nil {
-		return Result{Warnings: rs.Warnings}, err
-	}
-	ops := policy.RuleOps(rs)
-	tables := tablesOf(rs)
-
-	// 风险门禁（fail-closed）由 netctl.Apply **在内部**执行（裁定 I3）：它自己取快照、
-	// 自己判 Observed 与 Risks，因此不存在"引擎看过一次快照、Apply 装载前又变了"的缝。
-	// 引擎只负责把它的哨兵翻译成上层能读的错误（ErrBlockingRisks）。
-	plan := netctl.ApplyPlan{
-		Text:         text,
-		Ops:          ops,
-		Probes:       probesOf(rs),
-		Mgmt:         mgmtAddr(e.d.Guard),
-		Tables:       tables,
-		BeforeCommit: beforeCommit,
-	}
-	rcpt, aerr := e.d.Loader.Apply(ctx, plan)
-	res := Result{Warnings: rs.Warnings, VChecks: rcpt.Checks, Risks: rcpt.Risks,
-		RolledBack: rcpt.RolledBack, Ops: rcpt.Ops}
-	if aerr != nil {
-		if errors.Is(aerr, netctl.ErrRisksPresent) {
-			// 双哨兵：调用方既能按引擎契约（ErrBlockingRisks）判定，也能按 netctl 契约
-			// （ErrRisksPresent）判定 —— 两个 %w 都能被 errors.Is 命中。
-			return res, fmt.Errorf("%w: %w", ErrBlockingRisks, aerr)
-		}
-		// netctl 已经在内部按快照回滚（ErrLoadFailed + RolledBack=true 表示回滚成功；
-		// ErrRollbackFailed 表示内核处于未知状态）。引擎不重复回滚，只如实上报。
-		return res, aerr
-	}
-
-	e.mu.Lock()
-	e.lastHash, e.reloads, e.gen, e.lastLoadedAt = hash, e.reloads+1, gen+1, e.d.Now()
-	// 自检结果只有**成功装载**才配叫观测：失败/回滚时那些 Check 是"没测成"。
-	e.lastChecks = append([]netctl.Check(nil), rcpt.Checks...)
-	e.mu.Unlock()
-	res.Loaded, res.Generation = true, gen+1
-	if !budgetStart.IsZero() && e.elapsed(budgetStart) > e.budget() {
-		res.Slow = true
-	}
-	e.d.Logger.Info("routing: ruleset loaded", "reason", reason, "generation", res.Generation,
-		"tunnels", len(rs.Tunnels), "ops", res.Ops, "slow", res.Slow)
-	return res, nil
+	return e.loadPlan(ctx, pd, active, budgetStart, reason)
 }
 
 // probeAll 对每条被引用的隧道做一次探测，更新内存健康表并发出迁移事件。
