@@ -71,7 +71,9 @@ func (s *Server) routes() {
 	// 公开
 	s.mux.HandleFunc("POST /api/v1/auth/login", s.handleLogin)
 	// 需会话；写方法再经 CSRF 与只读拦截（顺序：会话 → CSRF → 只读）
-	s.mux.HandleFunc("POST /api/v1/auth/logout", s.requireSession(s.requireCSRF(s.requireWritable(s.handleLogout))))
+	// 登出刻意**不**经 requireWritable：它不写任何业务数据，只销毁自己的会话。
+	// 若按写操作拦截，只读会话的用户就永远退不出去（只能手动清 Cookie）。
+	s.mux.HandleFunc("POST /api/v1/auth/logout", s.requireSession(s.requireCSRF(s.handleLogout)))
 	s.mux.HandleFunc("GET /api/v1/auth/me", s.requireSession(s.handleMe))
 	// 系统
 	s.mux.HandleFunc("GET /api/v1/system/doctor", s.requireSession(s.handleDoctor))

@@ -86,13 +86,8 @@ export function App() {
               体检
             </a>
           </nav>
-          <button
-            type="button"
-            class="btn ghost"
-            onClick={logout}
-            disabled={sess.readonly}
-            title={sess.readonly ? "只读会话不能登出（后端要求写权限）" : "结束本会话"}
-          >
+          {/* 登出不是业务写操作：只读会话也可以退出（否则用户被永久困在只读界面）。 */}
+          <button type="button" class="btn ghost" onClick={logout} title="结束本会话">
             退出
           </button>
         </header>

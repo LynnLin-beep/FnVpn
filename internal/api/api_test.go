@@ -310,25 +310,53 @@ func TestReadonlySessionCannotWrite(t *testing.T) {
 	}
 
 	// 写操作：CSRF 正确也一样被只读拦截（403 READONLY_SESSION，而不是 CSRF_INVALID）。
-	rec = doJSON(t, h, "POST", "/api/v1/auth/logout", nil,
-		map[string]string{"Cookie": cookie, auth.CSRFHeader: sess.CSRF})
+	// 这里用"创建实例"当写操作样本：它既写库又推进状态机，是纯粹的写路径。
+	rec = doJSON(t, h, "POST", "/api/v1/profiles", map[string]any{
+		"name": "home", "protocol": "wireguard", "role": "server",
+		"spec": map[string]any{"listen_port": 51820, "address": "10.181.0.1/24", "mtu": 1420},
+	}, map[string]string{"Cookie": cookie, auth.CSRFHeader: sess.CSRF})
 	if rec.Code != http.StatusForbidden {
 		t.Fatalf("readonly POST must fail, got %d %s", rec.Code, rec.Body)
 	}
 	if code := errCode(t, rec); code != "READONLY_SESSION" {
 		t.Fatalf("want READONLY_SESSION, got %q", code)
 	}
+
+	// 登出不是业务写操作：只读会话必须能退出（否则用户被永久困在只读界面）。
+	// 这条与上面构成一对：写业务数据 → 403；销毁自己的会话 → 放行。
+	rec = doJSON(t, h, "POST", "/api/v1/auth/logout", nil,
+		map[string]string{"Cookie": cookie, auth.CSRFHeader: sess.CSRF})
+	if rec.Code != http.StatusNoContent {
+		t.Fatalf("readonly logout must be allowed (204), got %d %s", rec.Code, rec.Body)
+	}
+	// 而且要真的生效：同一个 Cookie 再取会话必须 401。
+	rec = doJSON(t, h, "GET", "/api/v1/auth/me", nil, map[string]string{"Cookie": cookie})
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("session must be gone after logout, got %d %s", rec.Code, rec.Body)
+	}
 }
 
-// 占位页必须真的能通过 embed 提供出去（否则 T6 的路由只是编译通过、运行 404）。
-func TestStaticPlaceholderServed(t *testing.T) {
+// 内嵌的 SPA 必须真的能通过 embed 提供出去（否则路由只是编译通过、运行 404）。
+//
+// 断言的是**用户可见事实**：HTTP 200 + HTML Content-Type + SPA 挂载点 <div id="app">。
+// 因果链：删掉 internal/web/dist/index.html → go:embed all:dist 里没有可服务的 index
+// → 根路径不再回退到 SPA（404/目录列表）→ 本测试红。所以这条测试不会"空转"。
+func TestStaticSPAServed(t *testing.T) {
 	srv, _ := newTestServer(t, "pw-123456")
 	rec := doJSON(t, srv.Handler(), "GET", "/", nil, nil)
 	if rec.Code != http.StatusOK {
-		t.Fatalf("want 200 for placeholder, got %d", rec.Code)
+		t.Fatalf("want 200 for SPA index, got %d", rec.Code)
 	}
-	if !strings.Contains(rec.Body.String(), "UI 未构建（运行 make web）") {
-		t.Fatalf("placeholder text missing: %s", rec.Body)
+	if ct := rec.Header().Get("Content-Type"); !strings.Contains(ct, "text/html") {
+		t.Fatalf("index must be served as HTML, got Content-Type %q", ct)
+	}
+	body := rec.Body.String()
+	if !strings.Contains(body, `<div id="app">`) {
+		t.Fatalf("SPA mount point <div id=\"app\"> missing: %s", body)
+	}
+	// 构建产物必须引用打包后的资源：没有它，页面拿到了 HTML 也是白屏。
+	if !strings.Contains(body, "/assets/") {
+		t.Fatalf("SPA index must reference built assets (run make web): %s", body)
 	}
 }
 

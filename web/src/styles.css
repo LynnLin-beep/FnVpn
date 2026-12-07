@@ -229,6 +229,13 @@ code,
   background: #1c1214;
 }
 
+/* 只有 issue 列表（validate 的 200 路径）时不用红色边框：那不是"请求失败"，
+   而是"表单有 N 项要改"，逐条按 severity 着色。 */
+.errorbox.plain {
+  border-color: var(--line);
+  background: var(--panel-2);
+}
+
 .err-code {
   color: var(--danger);
   font-size: 11px;
@@ -246,13 +253,65 @@ code,
 
 .issue-list {
   margin: 8px 0 0;
-  padding-left: 18px;
+  padding-left: 0;
+  list-style: none;
 }
 
-.issue-list li {
-  margin: 2px 0;
+.issue {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 6px;
+  padding: 4px 0;
+  border-top: 1px solid var(--line);
   font-size: 12px;
-  color: var(--muted);
+}
+
+.issue:first-child {
+  border-top: none;
+  padding-top: 0;
+}
+
+.issue-sev {
+  flex: 0 0 auto;
+  padding: 0 6px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  font-size: 11px;
+}
+
+.issue-sev.error {
+  color: var(--danger);
+  border-color: #4d1f1c;
+}
+
+.issue-sev.warning {
+  color: var(--warn);
+  border-color: #4a3a12;
+}
+
+.issue-field {
+  color: var(--text);
+}
+
+.issue-code {
+  font-size: 11px;
+}
+
+.issue-msg {
+  color: var(--text);
+}
+
+.issue.error .issue-msg {
+  color: #f0a5a1;
+}
+
+.issue.warning .issue-msg {
+  color: #e6c069;
+}
+
+.issue-hint {
+  flex-basis: 100%;
 }
 
 .warn-line {

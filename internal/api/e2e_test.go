@@ -63,6 +63,19 @@ func TestJourneyDryRun(t *testing.T) {
 		t.Fatalf("fresh login must not be readonly: %s", rec.Body)
 	}
 
+	// 写操作缺 CSRF 头必须被拦下（前端所有写请求都带 X-CSRF-Token，这里验证后端的强制力）。
+	// 放在旅程最前面：此时还没有任何实例，403 只能来自 CSRF 而不是别的状态判定。
+	rec = doJSON(t, h, "POST", "/api/v1/profiles", map[string]any{
+		"name": "csrf-probe", "protocol": "wireguard", "role": "server",
+		"spec": map[string]any{"listen_port": 51821, "address": "10.181.0.1/24", "mtu": 1420},
+	}, map[string]string{"Cookie": cookie.String()}) // 刻意不带 X-CSRF-Token
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("POST without csrf must be 403, got %d %s", rec.Code, rec.Body)
+	}
+	if code := errCode(t, rec); code != "CSRF_INVALID" {
+		t.Fatalf("want CSRF_INVALID, got %q", code)
+	}
+
 	// ---- 1. 体检 ----
 	rec = doJSON(t, h, "GET", "/api/v1/system/doctor", nil, hdr)
 	if rec.Code != http.StatusOK {
@@ -117,8 +130,17 @@ func TestJourneyDryRun(t *testing.T) {
 	if plan1.Hash != created.Plan.Hash {
 		t.Fatalf("plan hash must be stable across create→plan: %q vs %q", created.Plan.Hash, plan1.Hash)
 	}
-	if !hasArg(plan1.Commands, "up") {
+	up := argvWith(plan1.Commands, "up")
+	if up == nil {
 		t.Fatalf("first plan must bring the interface up: %+v", plan1.Commands)
+	}
+	// 首次应用时接口还不存在：必须走 wg-quick（它会创建接口 + 地址 + 路由），
+	// 而 syncconf 只改一个已存在接口的对端表 —— 用错就是"改了空气"。
+	if up[0] != "/usr/bin/wg-quick" {
+		t.Fatalf("first plan must use wg-quick, got argv %+v", up)
+	}
+	if hasArg(plan1.Commands, "syncconf") {
+		t.Fatalf("first plan must not use syncconf (interface does not exist yet): %+v", plan1.Commands)
 	}
 	if len(plan1.Files) == 0 {
 		t.Fatalf("plan must write the profile config file: %+v", plan1)
@@ -213,8 +235,13 @@ func TestJourneyDryRun(t *testing.T) {
 	if plan2.Hash == plan1.Hash {
 		t.Fatal("adding a peer must change the plan hash")
 	}
-	if !hasArg(plan2.Commands, "syncconf") {
+	sync := argvWith(plan2.Commands, "syncconf")
+	if sync == nil {
 		t.Fatalf("plan after peer add must use wg syncconf: %+v", plan2.Commands)
+	}
+	// 热更新必须由 `wg`（而不是 wg-quick）执行，且第二参数就是 syncconf。
+	if sync[0] != "/usr/bin/wg" || len(sync) < 2 || sync[1] != "syncconf" {
+		t.Fatalf("syncconf argv must be [/usr/bin/wg syncconf …], got %+v", sync)
 	}
 	// 计划里的文件路径必须是该实例自己的配置路径（编号隔离，不碰别人的接口）。
 	if want := created.Iface + ".conf"; !filePathsContain(plan2, want) {
@@ -307,6 +334,18 @@ func TestJourneyDryRun(t *testing.T) {
 			t.Fatalf("events missing %q: %s", kind, rec.Body)
 		}
 	}
+}
+
+// argvWith 返回第一条包含给定参数的命令（没有则返回 nil）。
+func argvWith(cmds [][]string, arg string) []string {
+	for _, c := range cmds {
+		for _, a := range c {
+			if a == arg {
+				return c
+			}
+		}
+	}
+	return nil
 }
 
 // hasArg 报告某条命令里是否出现过某个参数（如 up / syncconf）。

@@ -1,5 +1,6 @@
 import type { ComponentChildren } from "preact";
 import { ApiError, type Issue } from "./api";
+import { issueTone, selectIssues, showErrorBox } from "./errors";
 import { useSession } from "./session";
 
 // 状态徽标：ok/warn/fail 之外的状态一律按中性渲染，不编造颜色含义。
@@ -19,27 +20,40 @@ export function Badge({ status, children, title }: { status?: string; children?:
   );
 }
 
-// ErrorBox 是后端的错误信封的三行呈现：code（小号等宽）/ message / hint。
+// ErrorBox 同时承担两种形状，缺一不可：
+//   - 错误信封（4xx/5xx）：code（小号等宽）/ message / hint 三行；
+//   - issue 列表（validate 的 200、422 的字段校验）：**与 err 无关地渲染**，
+//     每条给出 field / code / message / hint，并按 severity 着色（error 红、warning 黄）。
 // 只显示"失败"会让用户没法判断下一步做什么——code 是稳定契约，hint 是动作。
-export function ErrorBox({ err, issues }: { err?: ApiError | null; issues?: Issue[] }) {
-  if (!err) return null;
-  const list = issues ?? err.issues ?? [];
+export function ErrorBox({ err, issues }: { err?: ApiError | null; issues?: Issue[] | null }) {
+  if (!showErrorBox(err, issues)) return null;
+  const list = selectIssues(err, issues);
   return (
-    <div class="errorbox">
-      <div class="err-code mono" title="错误码（稳定契约，可据此搜索文档）">
-        {err.status ? `${err.status} · ` : ""}
-        {err.code}
-      </div>
-      <div class="err-msg">{err.message}</div>
-      {err.hint && <div class="err-hint muted">{err.hint}</div>}
+    <div class={`errorbox${err ? "" : " plain"}`}>
+      {err && (
+        <>
+          <div class="err-code mono" title="错误码（稳定契约，可据此搜索文档）">
+            {err.status ? `${err.status} · ` : ""}
+            {err.code}
+          </div>
+          <div class="err-msg">{err.message}</div>
+          {err.hint && <div class="err-hint muted">{err.hint}</div>}
+        </>
+      )}
       {list.length > 0 && (
         <ul class="issue-list">
-          {list.map((i, n) => (
-            <li key={n}>
-              <span class="mono muted">{i.field || i.code}</span> · {i.message}
-              {i.hint && <span class="muted">（{i.hint}）</span>}
-            </li>
-          ))}
+          {list.map((i, n) => {
+            const tone = issueTone(i);
+            return (
+              <li key={n} class={`issue ${tone}`}>
+                <span class={`issue-sev ${tone}`}>{tone === "warning" ? "警告" : "错误"}</span>
+                <span class="issue-field mono">{i.field || "spec"}</span>
+                <span class="issue-code mono muted">{i.code}</span>
+                <span class="issue-msg">{i.message}</span>
+                {i.hint && <span class="issue-hint muted">（{i.hint}）</span>}
+              </li>
+            );
+          })}
         </ul>
       )}
     </div>
@@ -81,5 +95,5 @@ export function Action(props: {
 export function ReadOnlyHint() {
   const { readonly } = useSession();
   if (!readonly) return null;
-  return <div class="notice warn">只读会话：只能查看，应用 / 启停 / 回滚 / 新增对端均被禁用。</div>;
+  return <div class="notice warn">只读会话：只能查看，应用 / 启停 / 回滚 / 新增对端均被禁用（登出仍然可用）。</div>;
 }
