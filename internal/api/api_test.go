@@ -15,13 +15,16 @@ import (
 	"time"
 
 	"github.com/fnosvpn/fnosvpn/internal/auth"
+	"github.com/fnosvpn/fnosvpn/internal/control"
 	"github.com/fnosvpn/fnosvpn/internal/exec"
+	"github.com/fnosvpn/fnosvpn/internal/secrets"
 	"github.com/fnosvpn/fnosvpn/internal/store"
 )
 
 func newTestServer(t *testing.T, password string) (*Server, *store.Store) {
 	t.Helper()
-	st, err := store.Open(filepath.Join(t.TempDir(), "s.db"))
+	dir := t.TempDir()
+	st, err := store.Open(filepath.Join(dir, "s.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -33,9 +36,25 @@ func newTestServer(t *testing.T, password string) (*Server, *store.Store) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// 与生产同一条装配路径：主密钥 → Sealer → 注入 store；Executor → Applier。
+	key, err := secrets.LoadOrCreateKey(filepath.Join(dir, "master.key"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	sealer, err := secrets.NewSealer(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st.SetSealer(sealer)
+	ex := exec.NewDryRun(filepath.Join(dir, "dryroot"))
 	// 日志丢弃：测试输出里不出现任何请求行（口令/会话材料一律不进日志）。
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	srv := NewServer(Deps{Store: st, Auth: auth.NewManager(st, enc), Exec: exec.NewDryRun(t.TempDir()), Logger: logger, DryRun: true})
+	srv := NewServer(Deps{
+		Store: st, Auth: auth.NewManager(st, enc), Exec: ex,
+		Applier: control.NewApplier(ex, filepath.Join(dir, "snapshots")).WithLogger(logger),
+		Sealer:  sealer,
+		Logger:  logger, DryRun: true,
+	})
 	return srv, st
 }
 

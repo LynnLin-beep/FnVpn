@@ -6,19 +6,24 @@ import (
 	"time"
 
 	"github.com/fnosvpn/fnosvpn/internal/auth"
+	"github.com/fnosvpn/fnosvpn/internal/control"
 	"github.com/fnosvpn/fnosvpn/internal/exec"
+	"github.com/fnosvpn/fnosvpn/internal/secrets"
 	"github.com/fnosvpn/fnosvpn/internal/store"
 	"github.com/fnosvpn/fnosvpn/internal/web"
 )
 
 // Deps 是 API 层的依赖集合。
 //
-// Applier（T15 的控制面）与 Sealer（T15 的封存访问）在后续任务追加；
-// 本任务不引入尚不存在的包，避免为编译而造假接口。
+// Applier 是控制面（渲染→落盘→命令→快照/回滚），Sealer 是规格与 PSK 的解封入口。
+// 两者都由 cmd 层在启动时一次性注入：API 层自己绝不构造它们（否则会绕过
+// 「私钥只经 Sealer」与「副作用只经 Executor」这两条边界）。
 type Deps struct {
 	Store   *store.Store
 	Auth    *auth.Manager
 	Exec    exec.Executor
+	Applier *control.Applier
+	Sealer  *secrets.Sealer
 	Logger  *slog.Logger
 	Version string
 	DryRun  bool
@@ -66,6 +71,29 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("GET /api/v1/auth/me", s.requireSession(s.handleMe))
 	// 系统
 	s.mux.HandleFunc("GET /api/v1/system/doctor", s.requireSession(s.handleDoctor))
+	// 实例（读操作只要会话；写操作再经 CSRF 与只读拦截）
+	//
+	// /plan 刻意**不套** CSRF/只读：它只做纯计算并把结果记进内存里的 pending，
+	// 不写盘、不跑命令、不改库（真正的写是 /apply，它全程有 CSRF + 只读拦截）。
+	s.mux.HandleFunc("GET /api/v1/profiles", s.requireSession(s.handleListProfiles))
+	s.mux.HandleFunc("POST /api/v1/profiles/validate", s.requireSession(s.requireCSRF(s.requireWritable(s.handleValidateProfile))))
+	s.mux.HandleFunc("POST /api/v1/profiles", s.requireSession(s.requireCSRF(s.requireWritable(s.handleCreateProfile))))
+	s.mux.HandleFunc("GET /api/v1/profiles/{id}", s.requireSession(s.handleGetProfile))
+	s.mux.HandleFunc("PATCH /api/v1/profiles/{id}", s.requireSession(s.requireCSRF(s.requireWritable(s.handleUpdateProfile))))
+	s.mux.HandleFunc("GET /api/v1/profiles/{id}/status", s.requireSession(s.handleProfileStatus))
+	s.mux.HandleFunc("POST /api/v1/profiles/{id}/plan", s.requireSession(s.handlePlanProfile))
+	s.mux.HandleFunc("POST /api/v1/profiles/{id}/apply", s.requireSession(s.requireCSRF(s.requireWritable(s.handleApplyProfile))))
+	s.mux.HandleFunc("POST /api/v1/profiles/{id}/enable", s.requireSession(s.requireCSRF(s.requireWritable(s.handleEnableProfile))))
+	s.mux.HandleFunc("POST /api/v1/profiles/{id}/disable", s.requireSession(s.requireCSRF(s.requireWritable(s.handleDisableProfile))))
+	s.mux.HandleFunc("POST /api/v1/profiles/{id}/rollback", s.requireSession(s.requireCSRF(s.requireWritable(s.handleRollbackProfile))))
+	// 对端
+	s.mux.HandleFunc("GET /api/v1/profiles/{id}/peers", s.requireSession(s.handleListPeers))
+	s.mux.HandleFunc("POST /api/v1/profiles/{id}/peers", s.requireSession(s.requireCSRF(s.requireWritable(s.handleCreatePeer))))
+	s.mux.HandleFunc("DELETE /api/v1/profiles/{id}/peers/{pid}", s.requireSession(s.requireCSRF(s.requireWritable(s.handleDeletePeer))))
+	s.mux.HandleFunc("GET /api/v1/profiles/{id}/peers/{pid}/bundle", s.requireSession(s.handlePeerBundle))
+	// 事件
+	s.mux.HandleFunc("GET /api/v1/events", s.requireSession(s.handleEvents))
+	s.mux.HandleFunc("GET /api/v1/events/sse", s.requireSession(s.handleSSE))
 	// 静态资源
 	s.mux.Handle("/", web.Handler())
 }
