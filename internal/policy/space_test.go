@@ -1,6 +1,12 @@
 package policy
 
-import "testing"
+import (
+	"errors"
+	"testing"
+
+	"github.com/fnosvpn/fnosvpn/internal/domain"
+	"github.com/fnosvpn/fnosvpn/internal/driver/wireguard"
+)
 
 func TestTunnelSpaceArithmetic(t *testing.T) {
 	for _, c := range []struct {
@@ -67,6 +73,118 @@ func TestTablesAvoidSystemTables(t *testing.T) {
 		switch TunnelTable(idx) {
 		case 255, 254, 253:
 			t.Fatalf("idx=%d hits system table", idx)
+		}
+	}
+}
+
+// MarkString 的固定四位是渲染黄金文件的依赖点（"%04x"）：值必须补齐到 4 位，
+// 而不是 0x5601 之外的变体（0x5601/0x560f/0x56fe 三档覆盖个位/字母/双字母）。
+func TestMarkStringFormat(t *testing.T) {
+	for _, c := range []struct {
+		idx  int
+		want string
+	}{
+		{1, "0x5601"},
+		{15, "0x560f"}, // 低字节是字母，必须小写且补位到 2 位
+		{254, "0x56fe"},
+	} {
+		if got := MarkString(TunnelMark(c.idx)); got != c.want {
+			t.Fatalf("idx=%d MarkString = %q, want %q", c.idx, got, c.want)
+		}
+	}
+	// 同一 mark 的 selector 形态：选择器里的掩码与 MarkMask 同源，不得另写 0xff00。
+	if got := MarkSelector(TunnelMark(1)); got != "0x5601/0xff00" {
+		t.Fatalf("selector = %q", got)
+	}
+}
+
+// 越界行为：policy 层给 error（供 API 转 400）；domain 层给 panic（兜底内部误用）。
+// 两者都不能静默产出形似合法的 mark —— 0x5600/0x56ff 之外的静默钳制会让规则指向别人。
+func TestValidateIdxRejectsOutOfRangeAndDomainPanics(t *testing.T) {
+	for _, bad := range []int{0, 255, -1, 1 << 20} {
+		err := ValidateIdx(bad)
+		if err == nil {
+			t.Fatalf("idx=%d accepted", bad)
+		}
+		if !errors.Is(err, ErrIdxRange) {
+			t.Fatalf("idx=%d: err %v is not ErrIdxRange", bad, err)
+		}
+	}
+	for _, bad := range []int{0, 255} {
+		func() {
+			defer func() {
+				if recover() == nil {
+					t.Fatalf("domain.MarkFor(%d) must panic", bad)
+				}
+			}()
+			_ = TunnelMark(bad)
+		}()
+	}
+	// 边界值本身合法。
+	for _, ok := range []int{MinIdx, 128, MaxIdx} {
+		if err := ValidateIdx(ok); err != nil {
+			t.Fatalf("idx=%d rejected: %v", ok, err)
+		}
+	}
+}
+
+// 标识空间只有一个来源（评审 F3）：policy 的常量与函数必须与 domain 逐值一致，
+// 且 domain.MarkFor 的算术就是 spec §8.1 的 mark = 0x5600|idx。
+func TestIdentitySpaceSingleSource(t *testing.T) {
+	if domain.MarkFor(1) != 0x5601 {
+		t.Fatalf("domain.MarkFor(1) = %#x, want 0x5601", domain.MarkFor(1))
+	}
+	if MarkBase != uint32(domain.MarkBase) {
+		t.Fatalf("policy.MarkBase=%#x != domain.MarkBase=%#x", MarkBase, domain.MarkBase)
+	}
+	if MarkMask != uint32(domain.MarkMask) {
+		t.Fatalf("policy.MarkMask=%#x != domain.MarkMask=%#x", MarkMask, domain.MarkMask)
+	}
+	if TableBase != domain.TableBase {
+		t.Fatalf("policy.TableBase=%d != domain.TableBase=%d", TableBase, domain.TableBase)
+	}
+	if RuleBase != domain.RulePriorityBase {
+		t.Fatalf("policy.RuleBase=%d != domain.RulePriorityBase=%d", RuleBase, domain.RulePriorityBase)
+	}
+	if MinIdx != domain.MinIdx || MaxIdx != domain.MaxIdx {
+		t.Fatalf("policy idx range %d..%d != domain %d..%d", MinIdx, MaxIdx, domain.MinIdx, domain.MaxIdx)
+	}
+	if domain.NFTTable != "inet fnosvpn" {
+		t.Fatalf("domain.NFTTable = %q", domain.NFTTable)
+	}
+	// 三个派生式（mark/table/rule 优先级）在两个包里必须逐 idx 相同，
+	// 否则规则编译（policy）与落库（store）会各算一套。
+	for idx := MinIdx; idx <= MaxIdx; idx++ {
+		if TunnelMark(idx) != domain.MarkFor(idx) ||
+			TunnelTable(idx) != domain.TableFor(idx) ||
+			TunnelPrio(idx) != domain.RulePriorityFor(idx) {
+			t.Fatalf("idx=%d: policy(%#x,%d,%d) != domain(%#x,%d,%d)", idx,
+				TunnelMark(idx), TunnelTable(idx), TunnelPrio(idx),
+				domain.MarkFor(idx), domain.TableFor(idx), domain.RulePriorityFor(idx))
+		}
+	}
+}
+
+// 接口名的一致性：policy.IfaceFor 不重写格式，与 driver/wireguard.IfaceName 完全一致，
+// 且符合 spec §8.1 的 fnv-wg<idx> 与 IFNAMSIZ(15) 上限。
+func TestIfaceNameConsistency(t *testing.T) {
+	for _, c := range []struct {
+		idx  int
+		want string
+	}{
+		{1, "fnv-wg1"},
+		{15, "fnv-wg15"},
+		{254, "fnv-wg254"},
+	} {
+		got := IfaceFor(c.idx)
+		if got != wireguard.IfaceName(c.idx) {
+			t.Fatalf("policy.IfaceFor(%d)=%q != wireguard.IfaceName=%q", c.idx, got, wireguard.IfaceName(c.idx))
+		}
+		if got != c.want {
+			t.Fatalf("idx=%d iface=%q, want %q", c.idx, got, c.want)
+		}
+		if len(got) > 15 {
+			t.Fatalf("idx=%d iface=%q 超过 IFNAMSIZ 15", c.idx, got)
 		}
 	}
 }

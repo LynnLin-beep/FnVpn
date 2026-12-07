@@ -423,8 +423,9 @@ func (s *Server) handleCreateProfile(w http.ResponseWriter, r *http.Request) {
 	WriteJSON(w, http.StatusCreated, resp)
 }
 
-// wireguardMark 与 store 的分配规则一致：mark = 0x5600 | idx（ip rule 按 mark 分流）。
-func wireguardMark(idx int) uint32 { return uint32(0x5600) | uint32(idx) }
+// wireguardMark 返回实例的 fwmark。数值与算式只在 internal/domain/marks.go 定义
+// （mark = 0x5600|idx），本处不再自带一份 0x5600 —— 三处各写一遍正是规则漂移的来源。
+func wireguardMark(idx int) uint32 { return domain.MarkFor(idx) }
 
 // loadProfile 读取实例元数据，并用 Store.LoadProfileSpec 解封 + 校验规格。
 //

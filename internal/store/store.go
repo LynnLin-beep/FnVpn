@@ -20,6 +20,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/fnosvpn/fnosvpn/internal/domain"
 	"github.com/fnosvpn/fnosvpn/internal/secrets"
 
 	_ "modernc.org/sqlite"
@@ -29,12 +30,9 @@ import (
 var migrationFS embed.FS
 
 const (
-	// MaxIdx 是隧道编号的产品上限。P1 不做编号压缩整理：一旦分配（且即使释放）
-	// 该编号永久占用，因此上限即产品上限（P2 再加整理命令）。
-	MaxIdx = 254
-
-	// fwmarkBase 与计划中的分配规则一致：mark = 0x5600 | idx，供 ip rule 按 mark 分流。
-	fwmarkBase uint32 = 0x5600
+	// MaxIdx 是隧道编号的产品上限（spec §8.1：1..254）。数值只在
+	// internal/domain/marks.go 定义，这里只是别名 —— 本包不再自己写一遍 254。
+	MaxIdx = domain.MaxIdx
 )
 
 var (
