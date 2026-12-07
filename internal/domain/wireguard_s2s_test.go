@@ -166,8 +166,13 @@ func TestSiteConflictCapsIssueCount(t *testing.T) {
 	if len(iss) != 21 {
 		t.Fatalf("want 20 conflicts + 1 truncation note, got %d", len(iss))
 	}
-	if !strings.Contains(iss[len(iss)-1].Message, "未逐条列出") {
-		t.Fatalf("truncation must be explicit: %+v", iss[len(iss)-1])
+	// N4：截断说明必须是中性文案 + 中性码（不冒充某一种冲突的码）。
+	last := iss[len(iss)-1]
+	if last.Code != "SITE_CONFLICT_TRUNCATED" {
+		t.Fatalf("truncation note must carry its own code, got %q", last.Code)
+	}
+	if !strings.Contains(last.Message, "已截断") {
+		t.Fatalf("truncation must be explicit: %+v", last)
 	}
 }
 

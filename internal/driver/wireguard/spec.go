@@ -107,7 +107,9 @@ func (d *wgDriver) Plan(p domain.Profile, peers []domain.Peer) (driver.Artifacts
 		arts.Warnings = append(arts.Warnings, peerCIDRIssues(peers)...)
 		// 站点到站点的主表路由（M1：仅服务端）。prev = 上一代已生效的集合，
 		// 用来撤掉"上一代有、本代没有"的网段（删对端/改网段后的残留就是黑洞）。
-		siteRoutes = SiteRoutes(peers, iface, spec.PrevSiteCIDRs)
+		var siteIss []domain.Issue
+		siteRoutes, siteIss = SiteRoutes(peers, iface, spec.PrevSiteCIDRs)
+		arts.Warnings = append(arts.Warnings, siteIss...)
 		rendered, err = RenderServer(spec, peers, iface)
 	case domain.WGClientSpec:
 		if p.Role != "" && p.Role != domain.RoleClient {
@@ -182,69 +184,146 @@ func peerCIDRIssues(peers []domain.Peer) []domain.Issue {
 	return iss
 }
 
-// SiteRoutes 生成服务端的站点主表路由命令序列：**先撤销、后铺设**。
+// SiteRoutes 生成服务端的站点主表路由命令序列：**先铺新生效网段，再撤销陈旧网段**。
 //
 // 铺设：每个非 /32 的启用对端子网一条 `ip -4 route replace <cidr> dev <iface> table main`
 // （幂等：重复 apply 不会 EEXIST）。
 //
-// 撤销（I3）：`prev`（= 上一代已生效的集合，由 spec.PrevSiteCIDRs 持久化）里存在、
-// 而本代不再宣告的网段必须撤掉 —— 否则删对端/改网段之后，旧 `route replace` 残留在
-// main 表，把整个网段吸进一个不再有对端的隧道（黑洞，现象是"远端局域网访问超时"）。
+// 撤销（I3/N5）：`prev`（= 上一代已生效的集合，由 spec.PrevSiteCIDRs 持久化）里存在、
+// 而本代不再宣告的网段要删掉 —— 否则删对端/改网段之后，旧 `route replace` 残留在 main 表，
+// 把整个网段吸进一个不再有对端的隧道（黑洞，现象是"远端局域网访问超时"）。
 //
-// 为什么用 `route flush to <cidr>` 而不是 `route del <cidr>`：本项目的命令走
-// control.Applier，**非零退出码 = 整次 apply 失败**（exec.Command 上没有 ExpectAbsent
-// 这个通道）。`ip route del` 在"路由本就不存在"时返回 2（RTNETLINK: No such process），
-// 而这种情形很常见：重启后 wg-quick up 重建接口，内核已经把 dev 绑定的旧路由回收了，
-// 此时 del 会失败 ⇒ apply 永久失败（livelock）。`ip route flush to <cidr> dev <iface>
-// table main` 是 `del` 的幂等等价物：没有匹配路由时退出 0。语义上仍只碰
-// 「该目的网段 + 该接口 + main 表」，与 ExpectAbsent 想表达的完全一致。
+// 三个安全选择（N5）：
+//  1. **精确前缀**：用 `ip route del <cidr> dev <iface> table main`（dst/len + dev + table
+//     全精确），**不用** `flush to <cidr>` —— 后者的 `to` 是包含匹配，会一并删掉同 dev 上
+//     更具体的路由；若陈旧项是 0.0.0.0/0 还会连内核的接口路由一起删掉。
+//  2. **容错而不是 flush**：`del` 在"路由本就不存在"时返回 2。命令带
+//     AcceptExitCodes=[2] + AcceptStderr（"No such"/"Cannot find"），由 exec 层放行；
+//     权限类 stderr 不匹配这两个串，仍然失败（ESRCH 与 EPERM 同为 2，必须靠 stderr 分流）。
+//  3. **先 replace 后 del**：replace 失败时 control 会中止整次 apply，此时陈旧网段**还没被
+//     删掉**（方案原顺序会先删后铺，一旦 replace 失败就留下一个没有路由的洞）。
 //
-// 顺序：先撤后铺。先撤让"不再属于本代的网段"立刻停止被吸入隧道；再铺保证当前网段
-// 一条不缺。归并使用 domain.MergeCIDRs（唯一实现，与 policy.MergePrefixes 同源）。
-func SiteRoutes(peers []domain.Peer, iface string, prev []netip.Prefix) []exec.Command {
-	cur := domain.MergeCIDRs(siteCIDRs(peers))
-	stale := make([]netip.Prefix, 0, len(prev))
+// 拒绝过宽的陈旧前缀（SITE_ROUTE_TOO_BROAD）：0.0.0.0/0、或覆盖对端自身隧道地址/本代仍在
+// 使用的站点网段的前缀，一律不产生撤销命令并报 issue —— 那种删除会顺手把正常路由打掉。
+//
+// 只处理 IPv4（N2）：`ip -4` 命令碰到 IPv6 前缀必然失败，而失败的撤销会让**每次** apply
+// 整次失败。IPv6 站点网段一律跳过并报 `SITE_CIDR_IPV6_UNSUPPORTED` warning。
+func SiteRoutes(peers []domain.Peer, iface string, prev []netip.Prefix) ([]exec.Command, []domain.Issue) {
+	var iss []domain.Issue
+	seenIssue := map[string]bool{}
+	addIssue := func(i domain.Issue) {
+		if seenIssue[i.Code+"|"+i.Message] {
+			return
+		}
+		seenIssue[i.Code+"|"+i.Message] = true
+		iss = append(iss, i)
+	}
+	cur := domain.MergeCIDRs(siteCIDRs(peers, addIssue))
+
+	var stale []netip.Prefix
 	for _, old := range domain.MergeCIDRs(prev) {
+		if !old.IsValid() || !old.Addr().Is4() {
+			if old.IsValid() {
+				addIssue(issueIPv6(old))
+			}
+			continue
+		}
 		if old.Bits() >= 32 {
 			continue // 上一代的 /32 从来没铺成站点路由，也不需要撤
 		}
 		if containsPrefix(cur, old) {
 			continue
 		}
+		if why, broad := tooBroadToRevoke(old, peers, cur); broad {
+			addIssue(domain.Issue{
+				Field: "prev_site_cidrs", Code: "SITE_ROUTE_TOO_BROAD", Severity: domain.SeverityError,
+				Message: "拒绝撤销站点路由 " + old.String() + "（" + why + "）——该前缀过宽，撤销会连带删掉正常路由",
+				Hint:    "手工清理这条残留路由（ip route del " + old.String() + "），或把上一代网段改回精确的子网",
+			})
+			continue
+		}
 		stale = append(stale, old)
 	}
 
 	out := make([]exec.Command, 0, len(stale)+len(cur))
-	for _, old := range stale {
-		out = append(out, exec.Command{
-			Argv:    []string{ipBin, "-4", "route", "flush", "to", old.String(), "dev", iface, "table", "main"},
-			Timeout: ipRouteTimeout,
-		})
-	}
 	for _, c := range cur {
 		out = append(out, exec.Command{
 			Argv:    []string{ipBin, "-4", "route", "replace", c.String(), "dev", iface, "table", "main"},
 			Timeout: ipRouteTimeout,
 		})
 	}
-	return out
+	for _, old := range stale {
+		out = append(out, exec.Command{
+			Argv:            []string{ipBin, "-4", "route", "del", old.String(), "dev", iface, "table", "main"},
+			Timeout:         ipRouteTimeout,
+			AcceptExitCodes: []int{2},
+			AcceptStderr:    []string{"No such", "Cannot find"},
+		})
+	}
+	return out, iss
 }
 
-// siteCIDRs 收集本代要铺的站点网段（启用、未吊销、合法 IPv4、非 /32），归并后返回。
-func siteCIDRs(peers []domain.Peer) []netip.Prefix {
+// siteCIDRs 收集本代要铺的站点网段（启用、未吊销、非 /32）；IPv6 跳过并记 warning（N2）。
+func siteCIDRs(peers []domain.Peer, addIssue func(domain.Issue)) []netip.Prefix {
 	var cidrs []netip.Prefix
 	for _, p := range peers {
 		if !p.Enabled || p.RevokedAt != nil {
 			continue
 		}
 		for _, c := range p.AllowedCIDRs {
-			if !c.IsValid() || !c.Addr().Is4() || c.Bits() >= 32 {
+			if !c.IsValid() {
+				continue
+			}
+			if !c.Addr().Is4() {
+				// 站点主表路由只有 `ip -4` 一套：v6 网段在这里无法生效，也不能静默当没看见。
+				addIssue(issueIPv6(c))
+				continue
+			}
+			if c.Bits() >= 32 {
 				continue
 			}
 			cidrs = append(cidrs, c)
 		}
 	}
 	return cidrs
+}
+
+// issueIPv6 是"IPv6 站点网段暂不支持"的统一 warning（N2）。同一网段只报一次。
+func issueIPv6(p netip.Prefix) domain.Issue {
+	return domain.Issue{
+		Field: "peers.allowed_cidrs", Code: "SITE_CIDR_IPV6_UNSUPPORTED", Severity: domain.SeverityWarning,
+		Message: "站点网段 " + p.String() + " 是 IPv6，本版站点路由只支持 IPv4，已跳过（不会生成任何 ip 命令）",
+		Hint:    "暂用 IPv4 站点网段，或等 IPv6 站点路由支持",
+	}
+}
+
+// tooBroadToRevoke 判定一条陈旧前缀是否**宽到不该自动撤销**（N5.3）。
+//
+// 三种情形：
+//   - 0.0.0.0/0：删掉它会连该接口上内核自动生成的整票路由一起删；
+//   - 覆盖任何启用对端的隧道地址：那等于把这条隧道的锚点路由打掉；
+//   - 覆盖本代仍在使用的站点网段：先 replace 后 del 的顺序下，这条 del 会把刚铺好的
+//     路由删掉（比"没清理"更糟）。
+//
+// 返回的 why 是给人看的原因，直接进 issue 文案。
+func tooBroadToRevoke(old netip.Prefix, peers []domain.Peer, cur []netip.Prefix) (string, bool) {
+	if old.Bits() == 0 {
+		return "0.0.0.0/0 会删除该接口上的全部路由（含内核接口路由）", true
+	}
+	for _, p := range peers {
+		if !p.Enabled || p.RevokedAt != nil || !p.TunnelIP.IsValid() || !p.TunnelIP.Is4() {
+			continue
+		}
+		if old.Contains(p.TunnelIP) {
+			return "覆盖对端自身隧道地址 " + p.TunnelIP.String(), true
+		}
+	}
+	for _, c := range cur {
+		if old.Bits() <= c.Bits() && old.Contains(c.Addr()) {
+			return "覆盖本代仍在使用中的站点网段 " + c.String(), true
+		}
+	}
+	return "", false
 }
 
 // containsPrefix 报告 cur 里是否已有与 old 相等的前缀（归并后两者都无包含冗余）。

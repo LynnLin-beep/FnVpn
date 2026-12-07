@@ -186,6 +186,11 @@ func hostOK(host string) bool {
 const (
 	CodeCIDROverlap     = "CIDR_OVERLAP"
 	CodeS2SCIDRConflict = "S2S_CIDR_CONFLICT"
+	// CodeSiteConflictTruncated 是"冲突太多、已截断"的中性说明（N4）。
+	//
+	// 它刻意**不复用**上面两个码：截断说明不属于任何一种冲突（一批里可能同时有
+	// LAN⟷远端与远端⟷远端），挂错码会让 UI 归类到错的那一类。
+	CodeSiteConflictTruncated = "SITE_CONFLICT_TRUNCATED"
 )
 
 // maxSiteConflicts 是一次校验最多返回多少条冲突（I5 的噪声上界）。
@@ -290,9 +295,9 @@ func SiteConflict(localCIDRs []netip.Prefix, peers []Peer) []Issue {
 		}
 	}
 	if truncated {
-		iss = append(iss, Issue{Field: "peers.allowed_cidrs", Code: CodeS2SCIDRConflict,
+		iss = append(iss, Issue{Field: "peers.allowed_cidrs", Code: CodeSiteConflictTruncated,
 			Severity: SeverityError,
-			Message:  "还有更多网段冲突未逐条列出（展示上限 20 条），请先修掉上面的冲突",
+			Message:  "冲突超过 20 条，已截断；请先修掉上面列出的冲突再重新校验",
 			Hint:     "两个站点的远端网段必须互不重叠"})
 	}
 	return iss

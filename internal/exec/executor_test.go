@@ -483,3 +483,51 @@ func within(root, target string) bool {
 	}
 	return strings.HasPrefix(targetAbs, rootAbs+string(filepath.Separator))
 }
+
+// N5：`Command.AcceptExitCodes` + `AcceptStderr` 是"幂等删除"的唯一通道。
+//
+// 两条必须同时成立才放过：退出码在名单里、且 stderr 命中 AcceptStderr。
+// 为什么不能只看退出码：iproute2 把 ESRCH（本来就没有）与 EPERM（没权限）都映射成 2，
+// 只按码放过会把"没删掉"当成"删过了"——残留路由继续把流量引进死隧道。
+func TestAcceptExitCodesRequiresMatchingStderr(t *testing.T) {
+	root := t.TempDir()
+	ex := NewDryRun(root)
+	cmd := Command{
+		Argv:            []string{"/usr/sbin/ip", "-4", "route", "del", "192.168.50.0/24", "dev", "fnv-wg1", "table", "main"},
+		AcceptExitCodes: []int{2},
+		AcceptStderr:    []string{"No such", "Cannot find"},
+	}
+
+	// ① 已消失：rc=2 + "No such process" ⇒ 被接受（ExitCode 归一 0，真码留档）。
+	ex.SetRunOutput(cmd.Argv, Result{ExitCode: 2, Stderr: "RTNETLINK answers: No such process"})
+	res, err := ex.Run(context.Background(), cmd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !res.Tolerated || res.ExitCode != 0 || res.RawExitCode != 2 {
+		t.Fatalf("absent route must be tolerated: %+v", res)
+	}
+
+	// ② 没权限：同码 2 但 stderr 不同 ⇒ **不许**被接受。
+	ex.SetRunOutput(cmd.Argv, Result{ExitCode: 2, Stderr: "RTNETLINK answers: Operation not permitted"})
+	res, err = ex.Run(context.Background(), cmd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Tolerated || res.ExitCode != 2 {
+		t.Fatalf("permission error must stay a failure: %+v", res)
+	}
+
+	// ③ 码不在名单（例如 1）⇒ 不接受，即使 stderr 命中。
+	ex.SetRunOutput(cmd.Argv, Result{ExitCode: 1, Stderr: "Cannot find device"})
+	if res, _ = ex.Run(context.Background(), cmd); res.Tolerated || res.ExitCode != 1 {
+		t.Fatalf("unlisted exit code must stay a failure: %+v", res)
+	}
+
+	// ④ 没有容错配置的普通命令：rc=2 一律失败（默认行为不变）。
+	plain := Command{Argv: []string{"/usr/sbin/ip", "-4", "route", "replace", "192.168.50.0/24", "dev", "fnv-wg1", "table", "main"}}
+	ex.SetRunOutput(plain.Argv, Result{ExitCode: 2, Stderr: "RTNETLINK answers: No such process"})
+	if res, _ = ex.Run(context.Background(), plain); res.Tolerated || res.ExitCode != 2 {
+		t.Fatalf("commands without AcceptExitCodes must not tolerate failures: %+v", res)
+	}
+}

@@ -441,11 +441,11 @@ func (e *Engine) State(ctx context.Context) (State, error) {
 	if err != nil {
 		return State{}, err
 	}
-	var tunnels []policy.Tunnel
-	if e.d.TunnelSource != nil {
-		if tunnels, err = e.d.TunnelSource(ctx); err != nil {
-			return State{}, err
-		}
+	// N1：隧道来源必须与 inputs 用同一套解析（TunnelSource 或 ProfileSource 投影），
+	// 否则装配层选 ProfileSource 时 State.Tunnels 恒空。
+	tunnels, tunnelIssues, err := e.tunnelSet(ctx)
+	if err != nil {
+		return State{}, err
 	}
 
 	st := State{
@@ -482,6 +482,10 @@ func (e *Engine) State(ctx context.Context) (State, error) {
 	// I6：环境级故障（权限/能力集/站点冲突）必须出现在观测面里，不能只发一次事件就消失。
 	if envMsg != "" {
 		st.Problems = append(st.Problems, "env("+envKind+"): "+envMsg)
+	}
+
+	for _, i := range tunnelIssues {
+		st.Problems = append(st.Problems, "profiles: "+i.Code+": "+i.Message)
 	}
 
 	// ② 隧道投影。Active 的语义是"某条策略当前选中的出口"，不是"接口在"。
@@ -946,27 +950,36 @@ func (e *Engine) inputs(ctx context.Context) ([]*policy.Policy, []policy.Tunnel,
 	if err != nil {
 		return nil, nil, err
 	}
-	// TunnelSource 优先（单测注入）；生产走 ProfileSource + ProjectTunnels，
-	// 那条路上 Masquerade 由 spec.NoMasquerade 决定（C2 的唯一生产来源）。
-	if e.d.TunnelSource != nil {
-		tunnels, terr := e.d.TunnelSource(ctx)
-		if terr != nil {
-			return nil, nil, terr
-		}
-		return policies, tunnels, nil
+	tunnels, issues, err := e.tunnelSet(ctx)
+	if err != nil {
+		return nil, nil, err
 	}
-	if e.d.ProfileSource == nil {
-		return policies, nil, nil
-	}
-	profiles, perr := e.d.ProfileSource(ctx)
-	if perr != nil {
-		return nil, nil, perr
-	}
-	tunnels, issues := ProjectTunnels(profiles, e.d.TunnelUp)
 	for _, i := range issues {
 		e.d.Logger.Warn("routing: profile projection issue", "field", i.Field, "code", i.Code, "message", i.Message)
 	}
 	return policies, tunnels, nil
+}
+
+// tunnelSet 是**唯一**的隧道来源解析（N1）。
+//
+// TunnelSource 优先（单测注入）；否则用 ProfileSource + ProjectTunnels（生产装配路径，
+// Masquerade 由 spec.NoMasquerade 决定，见 C2）。State 与 inputs 都必须走这里 ——
+// 早先 State 只读 TunnelSource，装配层给 ProfileSource 时观测面就看不到任何隧道，
+// 等于把 T13 的价值归零。
+func (e *Engine) tunnelSet(ctx context.Context) ([]policy.Tunnel, []domain.Issue, error) {
+	if e.d.TunnelSource != nil {
+		tunnels, err := e.d.TunnelSource(ctx)
+		return tunnels, nil, err
+	}
+	if e.d.ProfileSource == nil {
+		return nil, nil, nil
+	}
+	profiles, err := e.d.ProfileSource(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	tunnels, issues := ProjectTunnels(profiles, e.d.TunnelUp)
+	return tunnels, issues, nil
 }
 
 // guardSiteConflict 是 apply 前的站点冲突门禁（C1）。

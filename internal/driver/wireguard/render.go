@@ -65,8 +65,14 @@ func sortedPeers(peers []domain.Peer) []domain.Peer {
 func allowedForPeer(p domain.Peer) []string {
 	out := make([]string, 0, len(p.AllowedCIDRs)+1)
 	seen := make(map[string]bool, len(p.AllowedCIDRs)+1)
-	if p.TunnelIP.IsValid() && p.TunnelIP.Is4() {
+	if p.TunnelIP.IsValid() {
+		// 自身地址前缀按**地址族**生成（N3）：IPv4 是 /32，IPv6 是 /128。写死 /32 会让
+		// IPv6 隧道地址变成 `2001:db8::1/32` —— 那既不是"对端自己"，还是一个巨大的
+		// 前缀（wg 会把整个 2001:db8::/32 送进这个对端）。
 		self := p.TunnelIP.String() + "/32"
+		if !p.TunnelIP.Is4() {
+			self = p.TunnelIP.String() + "/128"
+		}
 		out = append(out, self)
 		seen[self] = true
 	}

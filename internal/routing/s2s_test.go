@@ -228,3 +228,40 @@ func TestFatalEnvErrorIsEmittedOnceAndExposed(t *testing.T) {
 		t.Fatalf("recovered state must not keep the fatal env error: %v", st2.Problems)
 	}
 }
+
+// N1：装配层给的是 ProfileSource 时，`State.Tunnels` 必须**非空**。
+//
+// 早先 State 只读 TunnelSource ⇒ 生产装配（ProfileSource + ProjectTunnels）下观测面
+// 一条隧道都看不到：UI 显示"没有隧道"，而实际规则集里有三条 —— T13 的价值归零。
+func TestStateTunnelsFromProfileSource(t *testing.T) {
+	f := newBareFixture(t, twoHopPolicy())
+	key := strings.Repeat("A", 43) + "="
+	f.eng.d.TunnelSource = nil
+	f.eng.d.TunnelUp = func(profileID string) bool { return profileID == profA } // profB 接口不在
+	f.eng.d.ProfileSource = func(context.Context) ([]domain.Profile, error) {
+		return []domain.Profile{
+			{ID: profA, Name: "site", Protocol: domain.ProtoWireGuard, Role: domain.RoleServer, TableID: 1,
+				Spec: domain.WGServerSpec{Address: mustP("10.181.0.1/24"), ListenPort: 51820, MTU: 1420,
+					PrivateKey: key, NoMasquerade: true}},
+			{ID: profB, Name: "clients", Protocol: domain.ProtoWireGuard, Role: domain.RoleServer, TableID: 2,
+				Spec: domain.WGServerSpec{Address: mustP("10.182.0.1/24"), ListenPort: 51821, MTU: 1420,
+					PrivateKey: key}},
+		}, nil
+	}
+	st, err := f.eng.State(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(st.Tunnels) != 2 {
+		t.Fatalf("State.Tunnels must be projected from profiles, got %d: %+v", len(st.Tunnels), st.Tunnels)
+	}
+	tn := st.Tunnels[0]
+	if tn.ProfileID != profA || tn.Iface != "fnv-wg1" || tn.Idx != 1 ||
+		tn.Mark != policy.TunnelMark(1) || tn.Table != policy.TunnelTable(1) || tn.Prio != policy.TunnelPrio(1) {
+		t.Fatalf("projected tunnel fields: %+v", tn)
+	}
+	// 期望路由来自同一条投影，且只给 Up 的隧道铺（profB 的接口不在 ⇒ 不产生路由）。
+	if len(st.Routes) != 1 || st.Routes[0].Dev != "fnv-wg1" || st.Routes[0].Table != policy.TunnelTable(1) {
+		t.Fatalf("routes: %+v", st.Routes)
+	}
+}
