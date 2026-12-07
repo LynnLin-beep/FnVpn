@@ -7,6 +7,7 @@ import (
 
 	"github.com/fnosvpn/fnosvpn/internal/auth"
 	"github.com/fnosvpn/fnosvpn/internal/control"
+	"github.com/fnosvpn/fnosvpn/internal/doctor"
 	"github.com/fnosvpn/fnosvpn/internal/exec"
 	"github.com/fnosvpn/fnosvpn/internal/secrets"
 	"github.com/fnosvpn/fnosvpn/internal/store"
@@ -32,6 +33,9 @@ type Deps struct {
 	TrustProxy bool
 	// Now 是时间源（测试可注入固定时钟）。
 	Now func() time.Time
+	// DoctorEnv 是 doctor 检查所需的环境参数（管理端口、数据目录等），
+	// 由 app.Build 按配置派生。零值表示"未注入"，此时退回 doctor.DefaultEnv()。
+	DoctorEnv doctor.Env
 }
 
 type Server struct {

@@ -3,10 +3,10 @@ package main
 import (
 	"fmt"
 	"io"
+	"log/slog"
 	"os"
 	"strings"
 
-	"github.com/fnosvpn/fnosvpn/internal/config"
 	"github.com/fnosvpn/fnosvpn/internal/pki"
 )
 
@@ -16,7 +16,7 @@ var version = "dev"
 func versionString() string { return version }
 
 const usageText = `usage:
-  fnosvpn serve [flags]   启动服务（真实接线见后续任务）
+  fnosvpn serve [flags]   启动管理服务
   fnosvpn genkey [--pub]  生成一对 WireGuard 密钥（--pub 只打印公钥）
   fnosvpn version         打印版本
 
@@ -45,14 +45,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stdout, "fnosvpn %s\n", versionString())
 		return 0
 	case "serve":
-		cfg, err := config.Load(args[1:])
-		if err != nil {
-			fmt.Fprintf(stderr, "config: %v\n", err)
-			return 2
-		}
-		_ = cfg // 后续任务接线
-		fmt.Fprintln(stderr, "serve: not implemented yet")
-		return 1
+		return runServe(args[1:], stdout, stderr)
 	case "genkey":
 		return runGenkey(args[1:], stdout, stderr)
 	default:
@@ -63,6 +56,25 @@ func run(args []string, stdout, stderr io.Writer) int {
 }
 
 func main() { os.Exit(run(os.Args[1:], os.Stdout, os.Stderr)) }
+
+// newLogger 构造进程 logger（一律写 stderr：stdout 保留给命令输出）。
+//
+// 有意不在这里做任何"脱敏"：正确的做法是调用方**从不**把密钥/口令交给 logger，
+// 而不是依赖 logger 过滤——过滤规则一定会漏。
+func newLogger(level string, w io.Writer) *slog.Logger {
+	var lv slog.Level
+	switch strings.ToLower(strings.TrimSpace(level)) {
+	case "debug":
+		lv = slog.LevelDebug
+	case "warn":
+		lv = slog.LevelWarn
+	case "error":
+		lv = slog.LevelError
+	default:
+		lv = slog.LevelInfo
+	}
+	return slog.New(slog.NewTextHandler(w, &slog.HandlerOptions{Level: lv}))
+}
 
 // runGenkey 实现 `fnosvpn genkey [--pub]`。
 //

@@ -19,7 +19,8 @@ func TestVersionString(t *testing.T) {
 }
 
 // TestRun 锁定 CLI 的退出码与流向契约：
-// version 始终 exit 0；serve 为占位（exit 1）；用法/配置错误 exit 2。
+// version 始终 exit 0；用法/配置错误 exit 2。
+// （serve 的运行时契约见 serve_test.go：它不再有"占位 exit 1"这条路径。）
 func TestRun(t *testing.T) {
 	tests := []struct {
 		name       string
@@ -41,12 +42,6 @@ func TestRun(t *testing.T) {
 			wantStdout: "fnosvpn dev",
 		},
 		{
-			name:       "serve占位退出1",
-			args:       []string{"serve"},
-			wantCode:   1,
-			wantStderr: "serve: not implemented yet",
-		},
-		{
 			// Finding 1 的核心：serve 之后的 flag 必须真正抵达 config.Load。
 			name:       "serve后置flag被解析（非法exec_mode）",
 			args:       []string{"serve", "--exec-mode=nope"},
@@ -54,10 +49,11 @@ func TestRun(t *testing.T) {
 			wantStderr: "exec-mode must be live or dry-run",
 		},
 		{
-			name:       "serve不被当作位置参数",
-			args:       []string{"serve", "--listen", "0.0.0.0:9999"},
-			wantCode:   1,
-			wantStderr: "serve: not implemented yet",
+			// 未知 flag 必须由 config.Load 报错（serve 之后的参数确实抵达了它）。
+			name:       "serve后置未知flag被拒绝",
+			args:       []string{"serve", "--nope=1"},
+			wantCode:   2,
+			wantStderr: "config:",
 		},
 		{
 			name:       "未知子命令退出2并打印用法",
