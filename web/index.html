@@ -1,0 +1,17 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>fnosvpn · 多协议 VPN 中枢</title>
+    <!--
+      构建说明：本文件由 `make web`（cd web && vite build）生成，随后整体复制到
+      internal/web/dist/ 并由 internal/web/embed.go 的 //go:embed all:dist 嵌进二进制。
+      若仓库里的 dist 仍是未构建的旧占位页，页面只会显示「UI 未构建（运行 make web）」。
+    -->
+  </head>
+  <body>
+    <div id="app"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

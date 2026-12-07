@@ -1,0 +1,254 @@
+import { useEffect, useState } from "preact/hooks";
+import * as api from "../api";
+import { Badge, ErrorBox, Notice, ReadOnlyHint } from "../ui";
+import { useSession } from "../session";
+
+type Proto = "wireguard" | "openvpn" | "ikev2";
+
+const protocols: { id: Proto; name: string; note: string; phase: string; ready: boolean }[] = [
+  { id: "wireguard", name: "WireGuard", phase: "P1 可用", note: "UDP、内核态、配置短；手机/桌面客户端原生支持，扫码即连。", ready: true },
+  { id: "openvpn", name: "OpenVPN", phase: "后续阶段（P3）", note: "需要 PKI/CA/CRL 与 management 接口，落地在 P3。", ready: false },
+  { id: "ikev2", name: "IKEv2", phase: "后续阶段（P4）", note: "需要 IKEv2 与四平台分发包，落地在 P4。", ready: false },
+];
+
+export function Profiles() {
+  const { readonly } = useSession();
+  const [profiles, setProfiles] = useState<api.Profile[]>([]);
+  const [proto, setProto] = useState<Proto>("wireguard");
+  const [name, setName] = useState("");
+  const [role, setRole] = useState<"server" | "client">("server");
+
+  // 服务端
+  const [listenPort, setListenPort] = useState("51820");
+  const [address, setAddress] = useState("10.181.0.1/24");
+  const [mtu, setMtu] = useState("1420");
+
+  // 客户端（导入既有凭据）
+  const [clientAddr, setClientAddr] = useState("10.181.0.2/24");
+  const [endpoint, setEndpoint] = useState("");
+  const [peerPub, setPeerPub] = useState("");
+  const [privKey, setPrivKey] = useState("");
+  const [mode, setMode] = useState("full");
+
+  const [issues, setIssues] = useState<api.Issue[]>([]);
+  const [err, setErr] = useState<api.ApiError | null>(null);
+  const [notice, setNotice] = useState("");
+  const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    api.listProfiles().then(setProfiles).catch((e) => setErr(api.toApiError(e)));
+  }, []);
+
+  function payload(): api.CreateProfileReq {
+    const spec =
+      role === "server"
+        ? { listen_port: Number(listenPort), address, mtu: Number(mtu) }
+        : {
+            address: clientAddr,
+            mtu: Number(mtu),
+            private_key: privKey,
+            peer_public_key: peerPub,
+            endpoint,
+            keepalive: 25,
+            mode,
+          };
+    return { name: name.trim(), protocol: proto, role, spec };
+  }
+
+  async function runValidate() {
+    setBusy(true);
+    setErr(null);
+    setNotice("");
+    setIssues([]);
+    try {
+      const list = await api.validateProfile(payload());
+      setIssues(list);
+      setNotice(list.length === 0 ? "预检通过：可以创建。" : "");
+    } catch (e) {
+      setErr(api.toApiError(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function create() {
+    setBusy(true);
+    setErr(null);
+    setNotice("");
+    setIssues([]);
+    try {
+      const res = await api.createProfile(payload());
+      // 私钥只随本次请求提交：提交后立刻从组件状态里抹掉，不在页面上留存。
+      setPrivKey("");
+      if (res.issues && res.issues.length > 0) {
+        setIssues(res.issues);
+      }
+      if (res.id) {
+        location.hash = `#/profiles/${res.id}`;
+        return;
+      }
+      setNotice("");
+    } catch (e) {
+      const ae = api.toApiError(e);
+      setErr(ae);
+      setIssues(ae.issues);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  const canCreate = name.trim() !== "" && !busy && !readonly && proto === "wireguard";
+
+  return (
+    <div class="stack">
+      <ReadOnlyHint />
+
+      <div class="card">
+        <div class="card-head">
+          <h2>已有实例</h2>
+        </div>
+        {profiles.length === 0 ? (
+          <p class="muted">还没有实例。</p>
+        ) : (
+          <table class="table">
+            <thead>
+              <tr>
+                <th>名称</th>
+                <th>协议</th>
+                <th>角色</th>
+                <th>状态</th>
+                <th>接口</th>
+                <th>编号</th>
+              </tr>
+            </thead>
+            <tbody>
+              {profiles.map((p) => (
+                <tr key={p.id}>
+                  <td>
+                    <a href={`#/profiles/${p.id}`}>{p.name}</a>
+                  </td>
+                  <td>{p.protocol}</td>
+                  <td>{p.role === "server" ? "服务端" : "客户端"}</td>
+                  <td>
+                    <Badge status={p.state}>{p.state}</Badge>
+                  </td>
+                  <td class="mono">{p.iface || "—"}</td>
+                  <td class="mono">{p.table_id}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        )}
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <h2>新建实例</h2>
+        </div>
+        <div class="proto-grid">
+          {protocols.map((p) => (
+            <button
+              key={p.id}
+              type="button"
+              class={`proto${proto === p.id ? " selected" : ""}${p.ready ? "" : " disabled"}`}
+              disabled={!p.ready || readonly}
+              title={p.ready ? p.note : `${p.phase}：${p.note}`}
+              onClick={() => setProto(p.id)}
+            >
+              <span class="proto-name">{p.name}</span>
+              <span class={`badge${p.ready ? " ok" : ""}`}>{p.phase}</span>
+              <span class="muted small">{p.note}</span>
+            </button>
+          ))}
+        </div>
+
+        <div class="form-grid">
+          <label class="field">
+            <span>实例名称</span>
+            <input value={name} placeholder="如：回家（NAS 服务端）" onInput={(e) => setName((e.target as HTMLInputElement).value)} />
+          </label>
+
+          <label class="field">
+            <span>角色</span>
+            <select value={role} onChange={(e) => setRole((e.target as HTMLSelectElement).value as "server" | "client")}>
+              <option value="server">作为服务端（别人连我）</option>
+              <option value="client">作为客户端（连别人，导入凭据）</option>
+            </select>
+          </label>
+
+          {role === "server" ? (
+            <>
+              <label class="field">
+                <span>监听端口（UDP）</span>
+                <input value={listenPort} onInput={(e) => setListenPort((e.target as HTMLInputElement).value)} />
+              </label>
+              <label class="field">
+                <span>隧道网段（本机地址/前缀）</span>
+                <input value={address} onInput={(e) => setAddress((e.target as HTMLInputElement).value)} />
+              </label>
+              <label class="field">
+                <span>MTU</span>
+                <input value={mtu} onInput={(e) => setMtu((e.target as HTMLInputElement).value)} />
+              </label>
+            </>
+          ) : (
+            <>
+              <label class="field">
+                <span>本机隧道地址</span>
+                <input value={clientAddr} onInput={(e) => setClientAddr((e.target as HTMLInputElement).value)} />
+              </label>
+              <label class="field">
+                <span>服务端 Endpoint</span>
+                <input value={endpoint} placeholder="vpn.example.com:51820" onInput={(e) => setEndpoint((e.target as HTMLInputElement).value)} />
+              </label>
+              <label class="field">
+                <span>服务端公钥</span>
+                <input value={peerPub} placeholder="服务端 PublicKey（44 字符）" onInput={(e) => setPeerPub((e.target as HTMLInputElement).value)} />
+              </label>
+              <label class="field">
+                <span>本机私钥</span>
+                <input
+                  type="password"
+                  value={privKey}
+                  placeholder="只随本次请求提交，不会被回显"
+                  autoComplete="off"
+                  onInput={(e) => setPrivKey((e.target as HTMLInputElement).value)}
+                />
+              </label>
+              <label class="field">
+                <span>路由模式</span>
+                <select value={mode} onChange={(e) => setMode((e.target as HTMLSelectElement).value)}>
+                  <option value="full">全量（全部流量走 VPN）</option>
+                  <option value="split">分流（仅指定网段）</option>
+                  <option value="lan_only">仅内网</option>
+                </select>
+              </label>
+            </>
+          )}
+        </div>
+
+        {role === "client" && (
+          <p class="muted small">
+            客户端角色的私钥只用于本次创建：控制台不留存、不回显、不写浏览器存储。P1 不持久化客户端私钥，
+            因此凭据丢失只能重建实例。
+          </p>
+        )}
+
+        <ErrorBox err={err} issues={issues} />
+        <Notice text={notice} />
+
+        <div class="row">
+          <button type="button" class="btn" onClick={runValidate} disabled={busy || readonly || name.trim() === ""}>
+            预检
+          </button>
+          <button type="button" class="btn primary" onClick={create} disabled={!canCreate}>
+            创建{proto === "wireguard" ? "" : "（不可用）"}
+          </button>
+        </div>
+        <p class="muted small" style={{ marginBottom: 0 }}>
+          服务端密钥由服务端生成并加密落库，任何时候都不会回显；创建成功后会自动生成一次变更计划（哈希见实例详情页）。
+        </p>
+      </div>
+    </div>
+  );
+}
