@@ -68,3 +68,92 @@ func checkAllowed(argv []string) error {
 	}
 	return nil
 }
+
+// baseEnv 是子进程的**完整**环境基线。命令永远不继承 fnosvpn 自身环境。
+//
+// 为什么不能继承：白名单里的 /usr/bin/ip 以 root 运行，一旦父环境里出现
+// LD_PRELOAD=/tmp/x.so 就会加载任意代码；wg-quick / ipsec 本身是 shell 脚本，
+// PATH / BASH_ENV / IFS 同样能被用来劫持。白名单只锁住了 argv[0]，锁不住环境。
+var baseEnv = []string{
+	"PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+	"HOME=/root",
+	"TMPDIR=/tmp",
+	"LANG=C.UTF-8",
+}
+
+// allowedEnvKeys 是允许调用方**补充**的键名（大小写不敏感）。
+//
+// 注意：baseEnv 里已有的键（PATH/HOME/TMPDIR/LANG）不可被覆盖——调用方给
+// PATH=/evil 不会生效，固定值优先。extra 实际只能补 LC_ALL / TZ。
+var allowedEnvKeys = map[string]bool{
+	"PATH": true, "HOME": true, "TMPDIR": true, "LANG": true, "LC_ALL": true, "TZ": true,
+}
+
+// deniedEnvKeys 是显式拒绝名单（大小写不敏感）。
+//
+// 这些键即使将来被误加进 allowedEnvKeys，也必须先被这里拦下：它们是
+// shell 脚本（wg-quick / ipsec）与动态链接器的劫持入口。
+var deniedEnvKeys = map[string]bool{
+	"IFS": true, "BASH_ENV": true, "ENV": true, "CDPATH": true,
+	"SHELL": true, "GLOBIGNORE": true, "SSH_AUTH_SOCK": true,
+}
+
+// deniedEnvPrefixes 是前缀拒绝：动态链接器（glibc / macOS）的注入入口。
+var deniedEnvPrefixes = []string{"LD_", "DYLD_"}
+
+// buildEnv 是"最终环境"的纯函数：base 固定，extra 经白名单/拒绝名单过滤后补充。
+//
+// 丢弃策略（不报错，只丢弃）：
+//   - 非法条目（无 '='、键为空）→ 丢弃；
+//   - 键名命中 deniedEnvKeys 或 deniedEnvPrefixes → 丢弃（拒绝名单优先于白名单）；
+//   - 键名不在 allowedEnvKeys → 丢弃；
+//   - 键名已由 base 定义 → 丢弃（base 固定值优先，防止 PATH 被改写）。
+//
+// 选择静默丢弃而不是返回 error：环境是"尽力而为"的附加信息，让一条无关的
+// 环境变量把整次网络变更打断没有意义。但拒绝必须发生在**写进子进程之前**。
+func buildEnv(base []string, extra []string) []string {
+	out := make([]string, 0, len(base)+len(extra))
+	defined := make(map[string]bool, len(base)+len(extra))
+	for _, kv := range base {
+		key, val, ok := splitEnvEntry(kv)
+		if !ok {
+			continue
+		}
+		key = strings.ToUpper(key)
+		defined[key] = true
+		out = append(out, key+"="+val)
+	}
+	for _, kv := range extra {
+		key, val, ok := splitEnvEntry(kv)
+		if !ok {
+			continue
+		}
+		key = strings.ToUpper(key)
+		if envKeyDenied(key) || !allowedEnvKeys[key] || defined[key] {
+			continue
+		}
+		defined[key] = true
+		out = append(out, key+"="+val)
+	}
+	return out
+}
+
+func splitEnvEntry(kv string) (key, val string, ok bool) {
+	key, val, ok = strings.Cut(kv, "=")
+	if !ok || key == "" || strings.ContainsRune(val, 0) {
+		return "", "", false
+	}
+	return key, val, true
+}
+
+func envKeyDenied(upperKey string) bool {
+	if deniedEnvKeys[upperKey] {
+		return true
+	}
+	for _, p := range deniedEnvPrefixes {
+		if strings.HasPrefix(upperKey, p) {
+			return true
+		}
+	}
+	return false
+}

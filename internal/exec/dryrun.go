@@ -18,6 +18,9 @@ type Record struct {
 	Stdin  string
 	Bytes  int
 	SHA256 string
+	// Env 是"最终传给子进程的环境"（已过 buildEnv 过滤）。
+	// 记录它才能在不启动进程的前提下断言"环境没有被继承/没有被注入"。
+	Env []string
 }
 
 // DryRun 把一切副作用重定向到 root 之下的影子目录，并记录到 recs。
@@ -117,6 +120,10 @@ func (d *DryRun) WriteFile(ctx context.Context, path string, data []byte, mode f
 	if err := ctx.Err(); err != nil {
 		return Change{}, err
 	}
+	if !filepath.IsAbs(path) {
+		// 与 Live 同契约：相对路径一律拒绝，否则 e2e 会"dry-run 绿、live 红"。
+		return Change{}, fmt.Errorf("%w: relative path %q", ErrUnsafePath, path)
+	}
 	target, err := d.shadow(path)
 	if err != nil {
 		return Change{}, err
@@ -132,7 +139,7 @@ func (d *DryRun) WriteFile(ctx context.Context, path string, data []byte, mode f
 		return Change{}, err
 	}
 	// 与 Live 保持一致：目标已存在时 os.WriteFile 不改权限，这里显式对齐。
-	if err := os.Chmod(target, mode); err != nil {
+	if err := os.Chmod(target, mode.Perm()); err != nil {
 		return Change{}, err
 	}
 	ch := Change{Op: "write", Path: path, Bytes: len(data), SHA256: hash(data)}
@@ -145,6 +152,9 @@ func (d *DryRun) WriteFile(ctx context.Context, path string, data []byte, mode f
 func (d *DryRun) RemovePath(ctx context.Context, path string, recursive bool) (Change, error) {
 	if err := ctx.Err(); err != nil {
 		return Change{}, err
+	}
+	if !filepath.IsAbs(path) {
+		return Change{}, fmt.Errorf("%w: relative path %q", ErrUnsafePath, path)
 	}
 	target, err := d.shadow(path)
 	if err != nil {
@@ -175,7 +185,12 @@ func (d *DryRun) Run(ctx context.Context, cmd Command) (Result, error) {
 	key := strings.Join(cmd.Argv, " ")
 	d.mu.Lock()
 	res, ok := d.runOutput[key]
-	rec := Record{Kind: "run", Argv: append([]string(nil), cmd.Argv...), Stdin: string(cmd.Stdin)}
+	rec := Record{
+		Kind:  "run",
+		Argv:  append([]string(nil), cmd.Argv...),
+		Stdin: string(cmd.Stdin),
+		Env:   buildEnv(baseEnv, cmd.Env),
+	}
 	d.recs = append(d.recs, rec)
 	d.mu.Unlock()
 	if ok {
