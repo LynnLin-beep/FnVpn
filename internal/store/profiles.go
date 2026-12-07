@@ -233,6 +233,50 @@ func (s *Store) ReleaseIdx(ctx context.Context, profileID string) error {
 	return classifyErr(err)
 }
 
+// CompactReport 是一次编号整理的结果。
+type CompactReport struct {
+	Reclaimed []int `json:"reclaimed"`
+}
+
+// CompactIdx 回收「已释放且无任何 profile 引用」的编号行。必须是显式动作
+// （不随 apply 自动跑）：它会让旧日志/旧快照里的 idx 指向新实例。
+//
+// 与 AllocateIdx 的分工：AllocateIdx 只挑"整行不存在"的最小编号，因此同一 idx
+// 永不会被二次分配给另一个实例；本方法把 released=1 且**没有任何 profile 的
+// table_id 与之相同**的行整行删除，从而把编号还给分配池。二者合起来的语义是：
+// 编号默认永不回收，回收只能由用户显式触发。
+//
+// dryRun 只报告不删行（给 UI 预览用）。
+func (s *Store) CompactIdx(ctx context.Context, dryRun bool) (CompactReport, error) {
+	rep := CompactReport{}
+	rows, err := s.db.QueryContext(ctx, `
+SELECT a.idx FROM idx_alloc a LEFT JOIN profiles p ON p.table_id = a.idx
+WHERE a.released=1 AND p.id IS NULL ORDER BY a.idx`)
+	if err != nil {
+		return rep, classifyErr(err)
+	}
+	defer func() { _ = rows.Close() }()
+	for rows.Next() {
+		var idx int
+		if err := rows.Scan(&idx); err != nil {
+			return rep, classifyErr(err)
+		}
+		rep.Reclaimed = append(rep.Reclaimed, idx)
+	}
+	if err := rows.Err(); err != nil {
+		return rep, classifyErr(err)
+	}
+	if dryRun || len(rep.Reclaimed) == 0 {
+		return rep, nil
+	}
+	for _, idx := range rep.Reclaimed {
+		if _, err := s.db.ExecContext(ctx, `DELETE FROM idx_alloc WHERE idx=? AND released=1`, idx); err != nil {
+			return rep, classifyErr(err)
+		}
+	}
+	return rep, nil
+}
+
 // SetProfileEnabled 同步 profiles.enabled（对外可见的"是否启用"）。
 //
 // 为什么单独一条语句：enable/disable/apply 都已经在改 state，但 enabled 是对外

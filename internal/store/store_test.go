@@ -1269,3 +1269,81 @@ func TestSetProfileEnabled(t *testing.T) {
 		t.Fatalf("want ErrNotFound, got %v", err)
 	}
 }
+
+// TestCompactIdxReclaimsOnlyUnreferenced 锁定显式编号整理的两条硬边界：
+//  1. 只回收「已释放（released=1）且无任何 profile 引用（table_id）」的编号 ——
+//     整理后必须保证被回收的 idx 不与任何现存 profile 冲突；
+//  2. dryRun 只报告不删行；重复整理幂等（第二次回收为空）。
+//
+// 「永不回收」的既有语义不受影响：CompactIdx 是用户显式动作，绝不随 apply/allocate 自动跑。
+func TestCompactIdxReclaimsOnlyUnreferenced(t *testing.T) {
+	ctx := context.Background()
+	s := newTestStore(t)
+
+	now := time.Now().UTC().Truncate(time.Second)
+	// 四个实例各占一个编号，分别覆盖「释放/未释放 × profile 行已删/仍在」四种组合。
+	ids := []string{"prof_aaaaaaaa", "prof_bbbbbbbb", "prof_cccccccc", "prof_dddddddd"}
+	idxOf := map[string]int{}
+	for _, id := range ids {
+		idx, err := s.AllocateIdx(ctx, id)
+		if err != nil {
+			t.Fatalf("allocate %s: %v", id, err)
+		}
+		idxOf[id] = idx
+		p := &domain.Profile{
+			ID: id, Name: id, Protocol: domain.ProtoWireGuard,
+			Role: domain.RoleServer, State: domain.StateDraft,
+			TableID: idx, Mark: fwmarkBase | uint32(idx),
+			CreatedAt: now, UpdatedAt: now,
+		}
+		if err := s.CreateProfile(ctx, p, sealSpec(t, s, testSpec()), "{}"); err != nil {
+			t.Fatalf("create %s: %v", id, err)
+		}
+	}
+
+	// A：已释放且 profile 行已删 → 唯一可回收者。
+	if err := s.ReleaseIdx(ctx, ids[0]); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.DeleteProfile(ctx, ids[0]); err != nil {
+		t.Fatal(err)
+	}
+	// B：已释放但 profile 行仍在 → 不得回收（否则在跑实例的编号会被别人拿走）。
+	if err := s.ReleaseIdx(ctx, ids[1]); err != nil {
+		t.Fatal(err)
+	}
+	// C：持有中且 profile 行仍在 → 不得回收。
+	// D：未释放但 profile 行已删 → 不得回收（「永不回收」的既有语义，必须显式释放）。
+
+	dry, err := s.CompactIdx(ctx, true)
+	if err != nil {
+		t.Fatalf("compact dryRun: %v", err)
+	}
+	if len(dry.Reclaimed) != 1 || dry.Reclaimed[0] != idxOf[ids[0]] {
+		t.Fatalf("dryRun reclaimed = %v, want [%d]", dry.Reclaimed, idxOf[ids[0]])
+	}
+	// dryRun 不得删行：此时 1..4 都还占着，新分配必然拿到 5。
+	if got, err := s.AllocateIdx(ctx, "prof_eeeeeeee"); err != nil || got != idxOf[ids[3]]+1 {
+		t.Fatalf("dryRun must not delete rows: got idx=%d err=%v", got, err)
+	}
+
+	real, err := s.CompactIdx(ctx, false)
+	if err != nil {
+		t.Fatalf("compact: %v", err)
+	}
+	if len(real.Reclaimed) != 1 || real.Reclaimed[0] != idxOf[ids[0]] {
+		t.Fatalf("reclaimed = %v, want [%d]", real.Reclaimed, idxOf[ids[0]])
+	}
+	// 回收后该编号可被新实例复用（显式整理的意义所在）。
+	if got, err := s.AllocateIdx(ctx, "prof_ffffffff"); err != nil || got != idxOf[ids[0]] {
+		t.Fatalf("after compact want idx=%d, got %d err=%v", idxOf[ids[0]], got, err)
+	}
+	// 幂等：再整理一次什么也回收不到。
+	again, err := s.CompactIdx(ctx, false)
+	if err != nil {
+		t.Fatalf("compact again: %v", err)
+	}
+	if len(again.Reclaimed) != 0 {
+		t.Fatalf("second compact reclaimed %v, want empty", again.Reclaimed)
+	}
+}
