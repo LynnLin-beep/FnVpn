@@ -2,12 +2,12 @@ package netctl
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"net/netip"
 	"regexp"
 	"sync"
-	"syscall"
 	"time"
 )
 
@@ -27,93 +27,100 @@ func ValidateBindDevice(dev string) error {
 	return nil
 }
 
-// BindToDevice 在**已经创建**的 socket 上设置 SO_BINDTODEVICE（全局裁定 R2：探测在进程内做）。
+// Linux socket 选项值。两个都由**常量**给出并注明来源（不在代码里散落魔数）：
 //
-// 为什么不用子进程：SO_BINDTODEVICE 是 socket 选项，子进程的 socket 里没有它（`ip vrf exec`
-// 之类的替代方案与本项目"无 shell/无注入"的约束冲突）。所以在 Go 进程内建 socket，并在
-// connect/send 之前用 Control 钩子把它钉在这条隧道上。
+//	SO_BINDTODEVICE = 25  （asm-generic/socket.h；标准库 syscall 在 linux 上导出了同名常量，
+//	                        dial_linux.go 里有编译期断言核对两边一致）
+//	SO_MARK         = 36  （asm-generic/socket.h；**标准库在非 linux 上不导出**，
+//	                        linux 上导出 syscall.SO_MARK=36，同样由 dial_linux.go 断言核对）
 //
-// 权限：SO_BINDTODEVICE 需要 CAP_NET_RAW。权限不足时返回 EPERM —— 调用方必须把它报成
-// 「权限缺失」而不是「隧道不通」，否则用户会去查一条本来好好的隧道。
-func BindToDevice(c syscall.Conn, dev string) error {
-	if c == nil {
-		return fmt.Errorf("netctl: BindToDevice: nil conn")
+// 这两个文件放在无 build tag 的文件里，是为了让"设置选项 + 读回校验"这段逻辑
+// （applySocketOptions）在两个平台上都能编译、也都能用注入的 sockOpter 单测覆盖。
+const (
+	soBindToDevice = 25 // Linux SO_BINDTODEVICE
+	soMark         = 36 // Linux SO_MARK
+	solSocket      = 1  // Linux/BSD SOL_SOCKET
+)
+
+var (
+	// ErrProbeMarkUnset 表示探测 socket 的 SO_MARK 没有按预期生效（没设上 / 读回不一致 /
+	// mark 为 0）。这是**不变量违反**，不是"隧道不通"：标记缺失时探测条目根本不在隧道的
+	// 路由表里，测出来的东西没有意义，必须 fail-closed 地报出来，绝不静默继续。
+	ErrProbeMarkUnset = errors.New("netctl: probe socket SO_MARK not applied")
+	// ErrUnsupportedPlatform 表示当前平台没有这个能力（本项目生产只跑 Linux；
+	// 非 Linux 构建必须仍能 `go build`，但探测/绑定要诚实报"不支持"而不是假装成功）。
+	ErrUnsupportedPlatform = errors.New("netctl: unsupported platform")
+)
+
+// SocketOptions 是一次探测 socket 必须设置的内核选项。
+//
+// **Mark 不是可选项**（真机上的关键点）：每条隧道的默认路由在**独立路由表**
+// （table = 1000+idx），main 表里没有到公网地址的 `fnv-*` 路由。只设 SO_BINDTODEVICE
+// 时，内核按主表选路会得到 ENETUNREACH/EHOSTUNREACH —— 于是所有隧道都被判"出不去"
+// （全 down），配合 on_all_down=block 就是**直接断网**。
+// 必须同时设 SO_MARK = MarkFor(idx)，让包命中 `ip rule fwmark 0x560N/0xffff lookup 1000+idx`，
+// 才真的走这条隧道自己的默认路由。"绑定接口" 与 "打标选表" 是同一件事的两半。
+type SocketOptions struct {
+	BindToDevice string
+	Mark         uint32
+}
+
+// sockOpter 是设置/读取 socket 选项的最小接口（真实实现是 fd 上的 setsockopt/getsockopt，
+// 见 dial_linux.go；单测注入假实现，不需要任何特权）。
+type sockOpter interface {
+	SetString(level, opt int, value string) error
+	SetInt(level, opt, value int) error
+	GetInt(level, opt int) (int, error)
+}
+
+// applySocketOptions 设置探测 socket 的选项，并**读回 SO_MARK 校验**。
+//
+// 读回校验不是洁癖：setsockopt 成功不代表 mark 真的在（历史上有过内核/容器 netns 组合
+// 静默丢弃 mark 的情况），而"标记没生效但探测照跑"正是最坏的一种假绿 —— 用户看到隧道
+// 健康、实际流量走的是 main 表。宁可报 ErrProbeMarkUnset。
+func applySocketOptions(o sockOpter, opt SocketOptions) error {
+	// 先判 mark 再动 socket：mark=0 会让包完全不匹配任何 fwmark 规则（= 走 main 表
+	// = 测错东西）。这种"输入就不成立"的情况必须在**一条 setsockopt 都不发**之前拒绝。
+	if opt.Mark == 0 {
+		return fmt.Errorf("%w: mark must be non-zero (an unmarked probe measures the main table, not the tunnel)", ErrProbeMarkUnset)
 	}
-	if err := ValidateBindDevice(dev); err != nil {
-		return err
+	if opt.BindToDevice != "" {
+		if err := ValidateBindDevice(opt.BindToDevice); err != nil {
+			return err
+		}
+		if err := o.SetString(solSocket, soBindToDevice, opt.BindToDevice); err != nil {
+			return fmt.Errorf("netctl: SO_BINDTODEVICE %s: %w", opt.BindToDevice, err)
+		}
 	}
-	raw, err := c.SyscallConn()
+	if err := o.SetInt(solSocket, soMark, int(opt.Mark)); err != nil {
+		return fmt.Errorf("%w: setsockopt(SO_MARK, %#x): %v", ErrProbeMarkUnset, opt.Mark, err)
+	}
+	got, err := o.GetInt(solSocket, soMark)
 	if err != nil {
-		return fmt.Errorf("netctl: BindToDevice: syscall conn: %w", err)
+		return fmt.Errorf("%w: getsockopt(SO_MARK): %v", ErrProbeMarkUnset, err)
 	}
-	var serr error
-	if err := raw.Control(func(fd uintptr) {
-		serr = syscall.SetsockoptString(int(fd), syscall.SOL_SOCKET, syscall.SO_BINDTODEVICE, dev)
-	}); err != nil {
-		return fmt.Errorf("netctl: BindToDevice: control: %w", err)
-	}
-	if serr != nil {
-		return fmt.Errorf("netctl: BindToDevice %s: %w", dev, serr)
+	if uint32(got) != opt.Mark {
+		return fmt.Errorf("%w: readback %#x != %#x", ErrProbeMarkUnset, uint32(got), opt.Mark)
 	}
 	return nil
 }
 
-// DialOptions 是一次探测的绑定约束。
+// DialOptions 是一次探测的连接约束。
 //
-// 两者同时给才是"真实验证这条隧道能不能出网"：
-//   - BindToDevice 让包**只能**从这个接口出去（内核强制，不走路由表选路）；
+// 三者同时给才是"真实验证这条隧道能不能出网"：
+//   - BindToDevice 让包**只能**从这个接口出去（内核强制，不走主表选路）；
+//   - Mark 让包命中该隧道自己的 `ip rule`（否则主表没有 fnv-* 路由 → ENETUNREACH）；
 //   - Source 让回包的对端地址与路由是对的（否则源地址由主表选出，隧道对端不认识它）。
 type DialOptions struct {
 	BindToDevice string
 	Source       netip.Addr
+	Mark         uint32
 }
 
 // Dialer 是 TCP 探测的 socket 层抽象（硬约束：Engine 只依赖接口，单测不许真发包）。
 type Dialer interface {
 	DialContext(ctx context.Context, network, address string, opt DialOptions) (net.Conn, error)
 }
-
-// LiveDialer 是真实拨号器。
-type LiveDialer struct{ Timeout time.Duration }
-
-// DialContext 建立一条绑定到指定接口/源地址的连接。
-//
-// `SO_BINDTODEVICE` 必须**在 connect 之前**设置：Control 钩子是自定义 fd 的唯一时机
-// （net.Dialer 在 connect 之前调用它）。放到 connect 之后也能改，但那已经晚了 ——
-// 第一个 SYN 会按主表选路，测到的仍是"本机有没有网"。
-func (d LiveDialer) DialContext(ctx context.Context, network, address string, opt DialOptions) (net.Conn, error) {
-	nd := net.Dialer{Timeout: d.Timeout}
-	if opt.BindToDevice != "" {
-		if err := ValidateBindDevice(opt.BindToDevice); err != nil {
-			return nil, err
-		}
-	}
-	if opt.Source.IsValid() {
-		switch network {
-		case "tcp", "tcp4":
-			nd.LocalAddr = &net.TCPAddr{IP: opt.Source.AsSlice()}
-		case "udp", "udp4":
-			nd.LocalAddr = &net.UDPAddr{IP: opt.Source.AsSlice()}
-		}
-	}
-	dev := opt.BindToDevice
-	nd.Control = func(_, _ string, c syscall.RawConn) error {
-		if dev == "" {
-			return nil
-		}
-		var serr error
-		if err := c.Control(func(fd uintptr) {
-			// EPERM 走这里返回；上层据此报 PRIVILEGE_MISSING 而不是"隧道不通"。
-			serr = syscall.SetsockoptString(int(fd), syscall.SOL_SOCKET, syscall.SO_BINDTODEVICE, dev)
-		}); err != nil {
-			return err
-		}
-		return serr
-	}
-	return nd.DialContext(ctx, network, address)
-}
-
-var _ Dialer = LiveDialer{}
 
 // FakeDialer 是可编程的假 Dialer（单测用：不需要任何特权，也不会真的发包）。
 type FakeDialer struct {
@@ -132,7 +139,7 @@ func (f *FakeDialer) Result(addr string, _ net.Conn, err error) {
 	f.conns[addr] = err
 }
 
-// LastOptions 返回最近一次拨号用的绑定约束（断言"绑定参数真的被传下去了"）。
+// LastOptions 返回最近一次拨号用的约束（断言"绑定参数真的被传下去了"）。
 func (f *FakeDialer) LastOptions() DialOptions {
 	f.mu.Lock()
 	defer f.mu.Unlock()

@@ -248,6 +248,32 @@ func TestDecideSkipsDisabledPolicies(t *testing.T) {
 	}
 }
 
+// HopKind 把"阻断"与"直连"分开（M1.2）：两者在活动出口表里都是 ProfileID == ""，
+// 只看它会把阻断读成直连。
+func TestHopKind(t *testing.T) {
+	p := twoHopPolicy(SwitchbackAuto)
+	p.OnAllDown = OnAllDownBlock
+	if got := p.HopKind(ActiveHop{}); got != HopKindUnknown {
+		t.Fatalf("undecided must be unknown, got %q", got)
+	}
+	if got := p.HopKind(ActiveHop{ProfileID: profA, Since: t0}); got != HopKindTunnel {
+		t.Fatalf("got %q", got)
+	}
+	if got := p.HopKind(ActiveHop{Since: t0}); got != HopKindBlocked {
+		t.Fatalf("block mode + no direct hop must be blocked, got %q", got)
+	}
+	p.OnAllDown = OnAllDownDirect
+	if got := p.HopKind(ActiveHop{Since: t0}); got != HopKindDirect {
+		t.Fatalf("direct mode must be direct, got %q", got)
+	}
+	// 显式直连候选：出口 "" 是用户选择，与 on_all_down 无关。
+	p.OnAllDown = OnAllDownBlock
+	p.Egress = append(p.Egress, EgressHop{Priority: 3, ProfileID: ""})
+	if got := p.HopKind(ActiveHop{Since: t0}); got != HopKindDirect {
+		t.Fatalf("explicit direct hop must be direct, got %q", got)
+	}
+}
+
 // ManualSwitch 是 manual 模式的唯一入口：必须校验目标、必须显式调用。
 func TestManualSwitch(t *testing.T) {
 	p := twoHopPolicy(SwitchbackManual)
@@ -268,6 +294,14 @@ func TestManualSwitch(t *testing.T) {
 	}
 	if act[p.ID].ProfileID != profA {
 		t.Fatalf("%+v", act)
+	}
+
+	// auto 模式拒绝人工切换（下一轮决策会立刻回切，骗人的按钮不如不给）。
+	autoPol := twoHopPolicy(SwitchbackAuto)
+	baseAuto := base
+	baseAuto.Policies = []Policy{autoPol}
+	if _, _, err := ManualSwitch(baseAuto, autoPol.ID, profA); !errors.Is(err, ErrManualNotAllowed) {
+		t.Fatalf("want ErrManualNotAllowed under auto, got %v", err)
 	}
 
 	// 目标不在候选里 / 策略不存在 / 目标没证明可用 → 一律拒绝。

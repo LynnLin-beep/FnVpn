@@ -37,6 +37,12 @@ type ApplyPlan struct {
 	Mgmt      netip.Addr
 	MgmtMarks []uint32
 	Tables    []int
+	// BeforeCommit 在 `nft -c -f` 预检**通过之后**、`nft -f` 提交**之前**调用；
+	// 返回错误则中止本次收敛（内核此刻仍未被触碰，因此不回滚、也不谎称回滚）。
+	//
+	// 为什么需要这个钩子：调用方（策略引擎）的切换预算必须覆盖到"提交前最后一刻"，
+	// 包括 Apply 自己的快照与预检耗时；而只有 Apply 知道预检什么时候结束。
+	BeforeCommit func() error
 }
 
 // ApplyReceipt 是一次收敛的凭证（成功与失败都返回，便于上层如实汇报）。
@@ -51,6 +57,9 @@ type ApplyReceipt struct {
 	Checks       []Check
 	// Risks 是本次快照里「已知不完整」的地方（文本回退等）。上层应把它记进日志/事件，
 	// 不许静默：一条「能从文本凑出来」的基线不等于「逐字段完整的基线」。
+	//
+	// 2026-12-07 裁定 I3：Apply **自己**在装载前检查它（见 ErrRisksPresent）——
+	// 只让上层检查不够：Apply 内部还会再取一次快照，两次之间的风险不能被放过。
 	Risks []string
 	// RolledBack 只在「所有需要恢复的步骤都成功」时为 true（C6）。
 	// false + ErrRollbackFailed = 内核处于未知状态，调用方必须这样汇报，不许说"已回滚"。
@@ -100,8 +109,14 @@ func (l *Loader) Apply(ctx context.Context, plan ApplyPlan) (ApplyReceipt, error
 			ErrStateUnobserved, strings.Join(snap.UnobservedParts(), ", "))
 	}
 
+	// I3：快照"能读"还不够，还得"够完整"。已知缺口（文本回退等）意味着回滚出来的是
+	// 一份少条件的规则集 —— 宁可拒绝 apply，也不把半份基线当回滚依据。
+	if risks := rcpt.Risks; len(risks) > 0 {
+		return rcpt, fmt.Errorf("%w: %s", ErrRisksPresent, strings.Join(risks, "; "))
+	}
+
 	// ①→③：写文件 + 预检 + 单事务装载。预检之前内核未被触碰 → loadFrom 直接返回。
-	if _, err := l.loadFrom(ctx, plan.Text, snap.Nft); err != nil {
+	if _, err := l.loadFrom(ctx, plan.Text, snap.Nft, plan.BeforeCommit); err != nil {
 		return rcpt, err
 	}
 	rcpt.Checked = true

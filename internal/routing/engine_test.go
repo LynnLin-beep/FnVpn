@@ -106,6 +106,8 @@ type fakeProber struct {
 	mu    sync.Mutex
 	ok    map[string]bool
 	calls int
+	binds []probe.Bind
+	err   error // 非 nil 时模拟"我们没法测"（不变量违反，如 mark 没设上）
 }
 
 func newFakeProber() *fakeProber {
@@ -123,10 +125,31 @@ func (p *fakeProber) Probe(_ context.Context, _ probe.Target, b probe.Bind) (pro
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.calls++
+	p.binds = append(p.binds, b)
+	if p.err != nil {
+		return probe.Result{}, p.err
+	}
 	if p.ok[b.Device] {
 		return probe.Result{OK: true, RTT: 12 * time.Millisecond}, nil
 	}
 	return probe.Result{OK: false, Err: "timeout"}, nil
+}
+
+// allBinds 返回所有探测的绑定参数（断言 mark 真的传下去了：C1）。
+//
+// 注意不要用"最近一次"：隧道是**并行**探测的，goroutine 完成顺序不定，
+// 断言最后一个会被调度顺序影响（flaky）。
+func (p *fakeProber) allBinds() []probe.Bind {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return append([]probe.Bind(nil), p.binds...)
+}
+
+// setFatal 让后续探测返回"我们没法测"的错误。
+func (p *fakeProber) setFatal(err error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.err = err
 }
 
 func (p *fakeProber) callCount() int {
@@ -365,6 +388,30 @@ func TestRunOnceSwitchesToBackupWithinBudget(t *testing.T) {
 	if got := f.store.activeOf(polID); got != profB {
 		t.Fatalf("active hop must be persisted after a successful load: %q", got)
 	}
+	// C1：每次探测都必须打上**它自己那条隧道**的 mark，否则包走 main 表
+	// （真机上 = 全部隧道判死）。隧道是并行探测的，所以按集合断言而不是"最后一次"。
+	seenPrimary := false
+	for _, b := range f.prober.allBinds() {
+		if b.Mark == 0 {
+			t.Fatalf("probe bind must carry a non-zero mark: %+v", b)
+		}
+		switch b.Device {
+		case "fnv-wg1":
+			seenPrimary = true
+			if b.Mark != 0x5601 {
+				t.Fatalf("fnv-wg1 must carry 0x5601: %+v", b)
+			}
+		case "fnv-wg2":
+			if b.Mark != 0x5602 {
+				t.Fatalf("fnv-wg2 must carry 0x5602: %+v", b)
+			}
+		default:
+			t.Fatalf("unexpected probe device: %+v", b)
+		}
+	}
+	if !seenPrimary {
+		t.Fatal("primary tunnel must be probed with its own mark")
+	}
 	if kinds := f.eventKinds(); !contains(kinds, "policy.switched") {
 		t.Fatalf("policy.switched must be emitted: %v", kinds)
 	}
@@ -585,6 +632,105 @@ func TestRunOnceBudgetExceededLeavesNoHalfState(t *testing.T) {
 	}
 	if got := f.store.activeOf(polID); got != profB {
 		t.Fatalf("active hop: %q", got)
+	}
+}
+
+// I2：预算口径从**首次失败判定**起算，而不是本轮 tick。这里让检测跨 3 秒、切换本身几乎瞬时，
+// Result.Elapsed 必须体现"检测累积"，而返回的 tick 耗时只覆盖本轮工作。
+func TestRunOnceBudgetCoversDetectionWindow(t *testing.T) {
+	f := newFixture(t, twoHopPolicy())
+	f.mustReconcile(t, "initial")
+	f.prober.set("fnv-wg1", false)
+
+	// 两次失败：健康仍 unknown（首次失败判定记在 t0）。
+	for i := 0; i < 2; i++ {
+		f.tick(t)
+	}
+	// 第三次判定前把时钟推到 t0+3s：检测累积 3s 已过，切换本身仍是瞬时的。
+	f.clock.Set(t0.Add(3 * time.Second))
+	res, dur := f.tick(t)
+	if !res.Loaded || len(res.Events) != 1 {
+		t.Fatalf("%+v", res)
+	}
+	if res.Budget != SwitchBudget {
+		t.Fatalf("budget=%v", res.Budget)
+	}
+	if res.Elapsed < 3*time.Second {
+		t.Fatalf("elapsed must include the detection window (want ≥3s), got %v", res.Elapsed)
+	}
+	if res.Elapsed < dur {
+		t.Fatalf("elapsed(%v) must not be smaller than this tick(%v)", res.Elapsed, dur)
+	}
+	if res.Slow {
+		t.Fatalf("3s of detection is still within the 5s budget: %+v", res)
+	}
+}
+
+// C1：探测层报"mark 没设上"时，Engine 必须原样上抛（绝不能折算成"隧道不通"），
+// 且不落任何状态。
+func TestRunOncePropagatesProbeInvariantError(t *testing.T) {
+	f := newFixture(t, twoHopPolicy())
+	f.mustReconcile(t, "initial")
+	f.prober.setFatal(probe.ErrProbeMarkUnset)
+
+	_, _, err := f.eng.RunOnce(context.Background())
+	if !errors.Is(err, probe.ErrProbeMarkUnset) {
+		t.Fatalf("want ErrProbeMarkUnset, got %v", err)
+	}
+	if got := f.store.activeOf(polID); got != profA {
+		t.Fatalf("store must be untouched, got %q", got)
+	}
+	if got := f.reloads(); got != 1 {
+		t.Fatalf("reloads=%d, want 1 (only the initial load)", got)
+	}
+	if txt := f.rulesetText(t); !strings.Contains(txt, `meta mark set 0x5601 return`) {
+		t.Fatalf("ruleset must be untouched:\n%s", txt)
+	}
+}
+
+// M1.2：观测面必须把"阻断"与"直连"分开 —— 两者在活动出口表里都是 ProfileID == ""。
+func TestStateExposesHopKinds(t *testing.T) {
+	f := newFixture(t, twoHopPolicy())
+	f.mustReconcile(t, "initial")
+	st, err := f.eng.State(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := st.HopKinds[polID]; got != policy.HopKindTunnel {
+		t.Fatalf("want tunnel, got %q", got)
+	}
+
+	// 只剩一条候选、全是 down、on_all_down=block ⇒ blocked（不是 direct）。
+	blocking := twoHopPolicy()
+	blocking.Egress = []policy.EgressHop{{Priority: 1, ProfileID: profA}}
+	fb := newFixture(t, blocking)
+	fb.prober.set("fnv-wg1", false)
+	for i := 0; i < 3; i++ {
+		fb.tick(t)
+	}
+	st, err = fb.eng.State(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := st.HopKinds[polID]; got != policy.HopKindBlocked {
+		t.Fatalf("want blocked, got %q", got)
+	}
+
+	// 同一条策略改 on_all_down=direct ⇒ direct。
+	directing := twoHopPolicy()
+	directing.Egress = []policy.EgressHop{{Priority: 1, ProfileID: profA}}
+	directing.OnAllDown = policy.OnAllDownDirect
+	fd := newFixture(t, directing)
+	fd.prober.set("fnv-wg1", false)
+	for i := 0; i < 3; i++ {
+		fd.tick(t)
+	}
+	st, err = fd.eng.State(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := st.HopKinds[polID]; got != policy.HopKindDirect {
+		t.Fatalf("want direct, got %q", got)
 	}
 }
 

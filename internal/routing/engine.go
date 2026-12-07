@@ -119,15 +119,25 @@ type Result struct {
 	Ops int
 	// Slow 表示这一次切换超出了预算（Result 仍然有效：如果 Loaded，内核已经一致）。
 	Slow bool
+	// Elapsed / Budget 是本轮切换的预算口径（裁定 I2）：
+	// Elapsed 从**首次失败判定**起算（不是从本轮 tick 开始），Budget 是本轮生效的预算。
+	// 两者只在"发生了切换"或"超预算"时有意义；其它情况为 0。
+	Elapsed time.Duration
+	Budget  time.Duration
 }
 
 // State 是引擎的只读快照（Task 13 的观测采集与 UI 都读它）。
 type State struct {
-	Health       map[string]policy.Health
-	Active       map[string]policy.ActiveHop
-	Generation   int64
-	Reloads      int
-	LastHash     string
+	Health     map[string]policy.Health
+	Active     map[string]policy.ActiveHop
+	Generation int64
+	Reloads    int
+	LastHash   string
+	// HopKinds 把"活动出口"翻译成可读语义（tunnel/direct/blocked/unknown）。
+	//
+	// 必须有它：阻断（R1 block）与直连在活动表里都是 ProfileID == ""，只看 Active
+	// 会把"流量被丢弃"显示成"走直连"（M1.2）。
+	HopKinds     map[string]policy.HopKind
 	LastLoadedAt time.Time
 }
 
@@ -138,8 +148,14 @@ type Engine struct {
 	// 用 channel 而不是 sync.Mutex，是为了"拿不到就立刻返回"而不是排队。
 	busy chan struct{}
 
-	mu           sync.Mutex
-	health       map[string]policy.Health
+	mu     sync.Mutex
+	health map[string]policy.Health
+	// firstFail 记录每条隧道"本轮连续失败是从什么时候开始的"。
+	//
+	// 裁定 I2：切换预算的起点是**首次失败判定**，不是本轮 tick 的开始 ——
+	// 否则"2 个探测目标 × 700ms × 3 次失败"的检测时间完全在预算之外，
+	// S2 的"故障后 ≤5s"就名不副实。成功一次即清空。
+	firstFail    map[string]time.Time
 	lastHash     string
 	gen          int64
 	reloads      int
@@ -155,15 +171,22 @@ func NewEngine(d EngineDeps) *Engine {
 	if d.Logger == nil {
 		d.Logger = slog.Default()
 	}
-	return &Engine{d: d, busy: make(chan struct{}, 1), health: map[string]policy.Health{}}
+	return &Engine{d: d, busy: make(chan struct{}, 1), health: map[string]policy.Health{},
+		firstFail: map[string]time.Time{}}
 }
 
 // RunOnce 是一次完整的"探测 → 决策 → （必要时）重编译 → 原子装载 → 自检"，带切换预算。
 //
 // 返回 Duration 是为了让预算**可断言**：调用方/测试不需要猜"这次到底花了多久"。
-// 超预算时返回 ErrBudgetExceeded（见哨兵说明：装载前超标 = 什么都没改）。
+// 超预算时返回 ErrBudgetExceeded。**预算口径（裁定 I2）**：
+//   - 起点是**首次失败判定**（该出口本轮第一次探测失败的时刻），不是本轮 tick 的开始，
+//     因此"2 目标 × timeout × fail_threshold"的检测累积算在预算里；
+//   - 终点是新规则集**装载完成**（含快照、预检、提交、自检）；
+//   - 提交前再判一次（`ApplyPlan.BeforeCommit`）：超预算 → 不提交、内核零改动。
+//
+// 这一点与 S2 的"故障后 ≤5s"是同一个口径。
 func (e *Engine) RunOnce(ctx context.Context) (Result, time.Duration, error) {
-	start := e.d.Now()
+	tickStart := e.d.Now()
 	if !e.begin() {
 		// 单飞：已有收敛在跑，本次合并（不排队 —— 排队的 tick 会积累延迟）。
 		return Result{Skipped: true}, 0, nil
@@ -172,13 +195,17 @@ func (e *Engine) RunOnce(ctx context.Context) (Result, time.Duration, error) {
 
 	policies, tunnels, err := e.inputs(ctx)
 	if err != nil {
-		return Result{}, e.elapsed(start), err
+		return Result{}, e.elapsed(tickStart), err
 	}
-	e.probeAll(ctx, policies, tunnels)
+	if err := e.probeAll(ctx, policies, tunnels); err != nil {
+		// 探测层的**不变量/环境**错误（例如 mark 没设上、平台不支持、ctx 取消）：
+		// 绝不拿来判健康 —— 那是"我们没法测"，不是"隧道不通"。
+		return Result{}, e.elapsed(tickStart), err
+	}
 
 	active, err := e.d.Store.ActiveHops(ctx)
 	if err != nil {
-		return Result{}, e.elapsed(start), err
+		return Result{}, e.elapsed(tickStart), err
 	}
 	decided, next := policy.Decide(policy.DecideInput{
 		Now:      e.d.Now(),
@@ -191,34 +218,66 @@ func (e *Engine) RunOnce(ctx context.Context) (Result, time.Duration, error) {
 	if len(decided) == 0 {
 		// 零抖动：决策没变就不重编译（spec §9.2）。已装载过的内容保持原样。
 		res.Skipped = true
-		if dur := e.elapsed(start); dur > e.budget() {
-			// 没有切换可做，但探测本身已经吃掉预算：如实记一笔（不返回 error：
-			// 这一轮没有"切换失败"，只是"如果此刻要切换就会超"）。
-			e.emit(ctx, "policy.tick_slow", "warn", "",
-				fmt.Sprintf("探测+决策耗时 %s 超过切换预算 %s", dur, e.budget()), "")
-		}
-		return res, e.elapsed(start), nil
+		return res, e.elapsed(tickStart), nil
 	}
 
-	out, rerr := e.reconcile(ctx, next, start, "switch")
+	budgetStart, stale := e.budgetStart(decided, tickStart)
+	res.Budget = e.budget()
+	if stale > 0 {
+		// 上次失败判定已经比预算还老（之前几轮因为别的原因没装载成功）。
+		// 诚实地说出来：SLO 早就破了，但这次仍然要把它装上去（否则 livelock：永远不切）。
+		e.emit(ctx, "policy.switch_stale", "warn", "",
+			fmt.Sprintf("首次失败判定已过去 %s（> 预算 %s）；SLO 已破，本轮仍会尝试装载", stale, res.Budget), "")
+	}
+	out, rerr := e.reconcile(ctx, next, budgetStart, "switch")
 	res = merge(res, out)
+	res.Elapsed = e.elapsed(budgetStart)
 	if rerr != nil {
-		return res, e.elapsed(start), rerr
+		return res, e.elapsed(tickStart), rerr
 	}
 
 	// 装载成功（或内容未变）之后才落库：装载失败时库里的"生效出口"必须保持旧值，
 	// 否则库说"已切到备用"而内核里还是旧 mark —— 那是最难排查的一种半应用状态。
 	for _, ev := range decided {
 		if err := e.d.Store.SetActiveHop(ctx, ev.PolicyID, ev.To, ev.At); err != nil {
-			return res, e.elapsed(start), err
+			return res, e.elapsed(tickStart), err
 		}
 		e.emit(ctx, "policy.switched", "info", ev.PolicyID, switchMessage(ev), switchDetail(ev))
 	}
 	if res.Slow {
-		e.emit(ctx, "policy.switch_slow", "warn", "", fmt.Sprintf("切换耗时 %s 超过预算 %s", e.elapsed(start), e.budget()), "")
-		return res, e.elapsed(start), fmt.Errorf("%w: took %s, budget %s", ErrBudgetExceeded, e.elapsed(start), e.budget())
+		e.emit(ctx, "policy.switch_slow", "warn", "",
+			fmt.Sprintf("切换耗时 %s 超过预算 %s（口径：首次失败判定 → 装载完成）", res.Elapsed, res.Budget), "")
+		return res, e.elapsed(tickStart),
+			fmt.Errorf("%w: elapsed %s > budget %s (measured from the first failure verdict)", ErrBudgetExceeded, res.Elapsed, res.Budget)
 	}
-	return res, e.elapsed(start), nil
+	return res, e.elapsed(tickStart), nil
+}
+
+// budgetStart 返回本轮切换的预算起点（裁定 I2：从**首次失败判定**起算）。
+//
+// 返回值 stale > 0 表示那次失败判定已经比预算还老：这时**不能**拿它当起点，否则
+// 预提交门禁永远为真 —— 切换永远被拒、流量一直断（livelock）。退化为本轮起点，
+// 并让调用方记一条 policy.switch_stale 把"SLO 已破"如实说出来。
+func (e *Engine) budgetStart(events []policy.SwitchEvent, tickStart time.Time) (time.Time, time.Duration) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	start := time.Time{}
+	for _, ev := range events {
+		if ev.From == "" {
+			continue
+		}
+		if t, ok := e.firstFail[ev.From]; ok && (start.IsZero() || t.Before(start)) {
+			start = t
+		}
+	}
+	if start.IsZero() {
+		// 出口不是因为探测失败而失效（策略被编辑、隧道从池里消失）：用本轮起点。
+		return tickStart, 0
+	}
+	if age := tickStart.Sub(start); age > e.budget() {
+		return tickStart, age
+	}
+	return start, 0
 }
 
 // Tick 是一次"探测+决策+必要时重编译"，返回本轮切换事件（brief 的循环体接口；
@@ -244,9 +303,13 @@ func (e *Engine) Reconcile(ctx context.Context, reason string) (Result, error) {
 	return e.reconcile(ctx, active, time.Time{}, reason)
 }
 
-// State 返回引擎的只读快照（健康表 + 活动出口 + 代数）。
+// State 返回引擎的只读快照（健康表 + 活动出口 + 出口语义 + 代数）。
 func (e *Engine) State(ctx context.Context) (State, error) {
 	active, err := e.d.Store.ActiveHops(ctx)
+	if err != nil {
+		return State{}, err
+	}
+	policies, err := e.d.Store.ListPolicies(ctx)
 	if err != nil {
 		return State{}, err
 	}
@@ -256,8 +319,15 @@ func (e *Engine) State(ctx context.Context) (State, error) {
 	for k, v := range e.health {
 		health[k] = v
 	}
-	return State{Health: health, Active: active, Generation: e.gen, Reloads: e.reloads,
-		LastHash: e.lastHash, LastLoadedAt: e.lastLoadedAt}, nil
+	kinds := make(map[string]policy.HopKind, len(policies))
+	for _, p := range policies {
+		if p == nil {
+			continue
+		}
+		kinds[p.ID] = p.HopKind(active[p.ID])
+	}
+	return State{Health: health, Active: active, HopKinds: kinds, Generation: e.gen,
+		Reloads: e.reloads, LastHash: e.lastHash, LastLoadedAt: e.lastLoadedAt}, nil
 }
 
 // Run 是阻塞循环（DRY-RUN 部署下由 app 决定不启动）。
@@ -287,8 +357,9 @@ func (e *Engine) Run(ctx context.Context) error {
 // reconcile 计算期望规则集并（必要时）原子装载 + 自检。
 //
 // active 是**决策后**的活动出口（RunOnce 传决策结果，Reconcile 传库里的值）。
-// start 为零值表示"无预算"（API 的显式 apply 路径）。
-func (e *Engine) reconcile(ctx context.Context, active map[string]policy.ActiveHop, start time.Time, reason string) (Result, error) {
+// budgetStart 是切换预算的起点（裁定 I2：首次失败判定）；零值表示"无预算"
+// （API 的显式 apply 路径 —— 那不是故障切换，不受 S2 的 5s SLO 约束）。
+func (e *Engine) reconcile(ctx context.Context, active map[string]policy.ActiveHop, budgetStart time.Time, reason string) (Result, error) {
 	policies, tunnels, err := e.inputs(ctx)
 	if err != nil {
 		return Result{}, err
@@ -323,10 +394,22 @@ func (e *Engine) reconcile(ctx context.Context, active map[string]policy.ActiveH
 		return Result{Generation: gen, Skipped: true, Warnings: rs.Warnings}, nil
 	}
 
-	// 预算判定（装载前）：一旦超标就什么都别做 —— 这是"不留半应用状态"的落点。
-	if !start.IsZero() && e.elapsed(start) > e.budget() {
-		return Result{Warnings: rs.Warnings}, fmt.Errorf("%w: %s exceeded budget %s before load (nothing applied)",
-			ErrBudgetExceeded, e.elapsed(start), e.budget())
+	// 预算判定（装载前，快速失败）：一旦超标就什么都别做 —— "不留半应用状态"的第一道落点。
+	if !budgetStart.IsZero() && e.elapsed(budgetStart) > e.budget() {
+		return Result{Warnings: rs.Warnings}, fmt.Errorf("%w: elapsed %s > budget %s before load (nothing applied)",
+			ErrBudgetExceeded, e.elapsed(budgetStart), e.budget())
+	}
+	// 提交前的最后判定：走 Apply 的 BeforeCommit 钩子，把 Apply 自己的快照与预检耗时
+	// 也算进预算（裁定 I2）。钩子返回错误时内核仍未被触碰 —— 不提交、不回滚。
+	var beforeCommit func() error
+	if !budgetStart.IsZero() {
+		beforeCommit = func() error {
+			if d := e.elapsed(budgetStart); d > e.budget() {
+				return fmt.Errorf("%w: elapsed %s > budget %s before commit (nothing applied)",
+					ErrBudgetExceeded, d, e.budget())
+			}
+			return nil
+		}
 	}
 
 	// 装载用的文本带真实代数（审计/排障可读）。
@@ -337,31 +420,26 @@ func (e *Engine) reconcile(ctx context.Context, active map[string]policy.ActiveH
 	ops := policy.RuleOps(rs)
 	tables := tablesOf(rs)
 
-	// 风险门禁（fail-closed）：快照里有"已知不完整"（例如 ip rule 回退到文本解析）时，
-	// 那份基线凑不出完整回滚依据，拒绝 apply。必须在**装载前**判定 —— 装载后再发现
-	// 就只能回滚一次本来能成功的变更。
-	snap, err := e.d.Loader.SnapshotState(ctx, tables)
-	if err != nil {
-		return Result{Warnings: rs.Warnings}, err
-	}
-	if !snap.Observed() {
-		return Result{Warnings: rs.Warnings}, fmt.Errorf("%w: %v", netctl.ErrStateUnobserved, snap.UnobservedParts())
-	}
-	if risks := snap.Risks(); len(risks) > 0 {
-		return Result{Warnings: rs.Warnings, Risks: risks}, fmt.Errorf("%w: %v", ErrBlockingRisks, risks)
-	}
-
+	// 风险门禁（fail-closed）由 netctl.Apply **在内部**执行（裁定 I3）：它自己取快照、
+	// 自己判 Observed 与 Risks，因此不存在"引擎看过一次快照、Apply 装载前又变了"的缝。
+	// 引擎只负责把它的哨兵翻译成上层能读的错误（ErrBlockingRisks）。
 	plan := netctl.ApplyPlan{
-		Text:   text,
-		Ops:    ops,
-		Probes: probesOf(rs),
-		Mgmt:   mgmtAddr(e.d.Guard),
-		Tables: tables,
+		Text:         text,
+		Ops:          ops,
+		Probes:       probesOf(rs),
+		Mgmt:         mgmtAddr(e.d.Guard),
+		Tables:       tables,
+		BeforeCommit: beforeCommit,
 	}
 	rcpt, aerr := e.d.Loader.Apply(ctx, plan)
 	res := Result{Warnings: rs.Warnings, VChecks: rcpt.Checks, Risks: rcpt.Risks,
 		RolledBack: rcpt.RolledBack, Ops: rcpt.Ops}
 	if aerr != nil {
+		if errors.Is(aerr, netctl.ErrRisksPresent) {
+			// 双哨兵：调用方既能按引擎契约（ErrBlockingRisks）判定，也能按 netctl 契约
+			// （ErrRisksPresent）判定 —— 两个 %w 都能被 errors.Is 命中。
+			return res, fmt.Errorf("%w: %w", ErrBlockingRisks, aerr)
+		}
 		// netctl 已经在内部按快照回滚（ErrLoadFailed + RolledBack=true 表示回滚成功；
 		// ErrRollbackFailed 表示内核处于未知状态）。引擎不重复回滚，只如实上报。
 		return res, aerr
@@ -371,7 +449,7 @@ func (e *Engine) reconcile(ctx context.Context, active map[string]policy.ActiveH
 	e.lastHash, e.reloads, e.gen, e.lastLoadedAt = hash, e.reloads+1, gen+1, e.d.Now()
 	e.mu.Unlock()
 	res.Loaded, res.Generation = true, gen+1
-	if !start.IsZero() && e.elapsed(start) > e.budget() {
+	if !budgetStart.IsZero() && e.elapsed(budgetStart) > e.budget() {
 		res.Slow = true
 	}
 	e.d.Logger.Info("routing: ruleset loaded", "reason", reason, "generation", res.Generation,
@@ -383,7 +461,7 @@ func (e *Engine) reconcile(ctx context.Context, active map[string]policy.ActiveH
 //
 // 并发：隧道之间并行（每隧道一个 goroutine），隧道内按目标串行（首个成功即止）。
 // 串行会吃掉预算：2 目标 × 700ms 超时 × N 隧道，2 条隧道就是 2.8s，装载与自检就没时间了。
-func (e *Engine) probeAll(ctx context.Context, policies []*policy.Policy, tunnels []policy.Tunnel) {
+func (e *Engine) probeAll(ctx context.Context, policies []*policy.Policy, tunnels []policy.Tunnel) error {
 	idx := tunnelIndex(tunnels)
 	type job struct {
 		id     string
@@ -409,17 +487,20 @@ func (e *Engine) probeAll(ctx context.Context, policies []*policy.Policy, tunnel
 			if !ok {
 				continue // 实例已删除：没有接口可绑，探测无从谈起（编译层会告警）
 			}
-			jobs[h.ProfileID] = job{id: h.ProfileID, bind: probe.Bind{Device: t.Iface, Source: t.Source},
-				cfg: cfg, prober: pr}
+			// Mark 是必需项（C1）：没有它，包走 main 表，探测测的是"本机有没有网"。
+			jobs[h.ProfileID] = job{id: h.ProfileID,
+				bind: probe.Bind{Device: t.Iface, Source: t.Source, Mark: t.Mark},
+				cfg:  cfg, prober: pr}
 		}
 	}
 	if len(jobs) == 0 {
-		return
+		return nil
 	}
 
 	type outcome struct {
 		id  string
 		res probe.Result
+		err error
 	}
 	results := make([]outcome, 0, len(jobs))
 	var mu sync.Mutex
@@ -428,13 +509,19 @@ func (e *Engine) probeAll(ctx context.Context, policies []*policy.Policy, tunnel
 		wg.Add(1)
 		go func(j job) {
 			defer wg.Done()
-			res := probeTargets(ctx, j.prober, j.cfg, j.bind)
+			res, err := probeTargets(ctx, j.prober, j.cfg, j.bind)
 			mu.Lock()
-			results = append(results, outcome{id: j.id, res: res})
+			results = append(results, outcome{id: j.id, res: res, err: err})
 			mu.Unlock()
 		}(j)
 	}
 	wg.Wait()
+	// 不变量/环境错误优先：一条都不能拿来判健康（见 probe.IsFatal）。
+	for _, o := range results {
+		if o.err != nil {
+			return o.err
+		}
+	}
 
 	now := e.d.Now()
 	var events []healthEvent
@@ -443,6 +530,12 @@ func (e *Engine) probeAll(ctx context.Context, policies []*policy.Policy, tunnel
 		prev := e.health[o.id]
 		next := prev.ObserveRTT(o.res.OK, o.res.RTT, now, jobs[o.id].cfg)
 		e.health[o.id] = next
+		// I2：首次失败判定时刻（成功一次即清空）—— 切换预算从这里起算。
+		if o.res.OK {
+			delete(e.firstFail, o.id)
+		} else if _, seen := e.firstFail[o.id]; !seen {
+			e.firstFail[o.id] = now
+		}
 		if next.State == prev.State {
 			continue
 		}
@@ -462,6 +555,7 @@ func (e *Engine) probeAll(ctx context.Context, policies []*policy.Policy, tunnel
 	for _, ev := range events {
 		e.emit(ctx, ev.Kind, ev.Severity, ev.ProfileID, ev.Message, "")
 	}
+	return nil
 }
 
 // healthEvent 是"非决策类"健康迁移事件（tunnel.degraded / tunnel.down / tunnel.recovered）
@@ -476,7 +570,7 @@ type healthEvent struct {
 // probeTargets 在一条隧道上依次试健康策略的目标，首个成功即返回。
 //
 // 每次探测套一层 timeout（health.timeout_ms）：一条卡死的探测不该占满整个预算。
-func probeTargets(ctx context.Context, pr probe.Prober, cfg policy.HealthPolicy, bind probe.Bind) probe.Result {
+func probeTargets(ctx context.Context, pr probe.Prober, cfg policy.HealthPolicy, bind probe.Bind) (probe.Result, error) {
 	var last probe.Result
 	timeout := time.Duration(cfg.TimeoutMS) * time.Millisecond
 	for _, tgt := range cfg.Targets {
@@ -488,15 +582,20 @@ func probeTargets(ctx context.Context, pr probe.Prober, cfg policy.HealthPolicy,
 		res, err := pr.Probe(pctx, probe.Target{Addr: tgt, Port: cfg.Port}, bind)
 		cancel()
 		if err != nil {
+			// "我们没法测"（mark 没设上 / 平台不支持 / ctx 取消）必须上抛，
+			// 绝不折算成"这条隧道不通"。
+			if probe.IsFatal(err) {
+				return probe.Result{}, err
+			}
 			last = probe.Result{Err: err.Error()}
 			continue
 		}
 		if res.OK {
-			return res
+			return res, nil
 		}
 		last = res
 	}
-	return last
+	return last, nil
 }
 
 // switchMessage 把切换事件变成一行人话（事件列表里直接可读）。

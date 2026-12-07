@@ -52,6 +52,10 @@ const (
 var (
 	// ErrLoadFailed 表示规则集装载（含预检/写文件/ip 收敛）失败。
 	ErrLoadFailed = errors.New("netctl: ruleset load failed")
+	// ErrRisksPresent：变更前的快照存在已知缺口（例如 ip rule 回退到文本解析，
+	// uidrange/端口段等属性无法重建）。一份凑出来的基线不是回滚依据，
+	// 所以 Apply 在**装载前**直接拒绝（fail-closed），而不是装载完再回滚。
+	ErrRisksPresent = errors.New("netctl: pre-change snapshot has unresolved risks (RISKS_PRESENT)")
 	// ErrRollbackFailed 表示**回滚本身**失败。它与 ErrLoadFailed 可以同时成立
 	// （errors.Join）：调用方必须据此知道「内核现在处于未知状态」，而不是「已恢复」。
 	ErrRollbackFailed = errors.New("netctl: ruleset rollback failed")
@@ -220,7 +224,7 @@ func (l *Loader) Load(ctx context.Context, text string) (Receipt, error) {
 	if err != nil {
 		return Receipt{}, err
 	}
-	return l.loadFrom(ctx, text, snap)
+	return l.loadFrom(ctx, text, snap, nil)
 }
 
 // loadFrom 是 Load 的内核部分（不取 nft 快照），由 Load 与 Apply 共用。
@@ -231,7 +235,7 @@ func (l *Loader) Load(ctx context.Context, text string) (Receipt, error) {
 //
 // 回滚边界（C3）：写文件/预检失败时内核里什么都没变 → 直接返回错误，**不发回滚命令**。
 // 只有 `nft -f`（提交）之后的失败才进入回滚。
-func (l *Loader) loadFrom(ctx context.Context, text string, snap Snapshot) (Receipt, error) {
+func (l *Loader) loadFrom(ctx context.Context, text string, snap Snapshot, beforeCommit func() error) (Receipt, error) {
 	p := RulesetPath(l.runDir)
 	if _, err := l.ex.WriteFile(ctx, p, []byte(text), 0o600); err != nil {
 		return Receipt{}, fmt.Errorf("%w: precheck failed: write ruleset %s: %v", ErrLoadFailed, p, err)
@@ -240,6 +244,13 @@ func (l *Loader) loadFrom(ctx context.Context, text string, snap Snapshot) (Rece
 		// 预检失败 = 内核未被触碰：不回滚（回滚会写文件、发命令，且可能因表不存在而
 		// 报「回滚失败」，把一次干净的语法错误伪装成半个事故）。
 		return Receipt{}, fmt.Errorf("%w: precheck failed: %v", ErrLoadFailed, err)
+	}
+	// 提交前的最后一道门（预算等）。此刻内核仍未被触碰：钩子返回错误就中止，
+	// 不提交、不回滚 —— 不能把"没开始改"说成"回滚过了"。
+	if beforeCommit != nil {
+		if err := beforeCommit(); err != nil {
+			return Receipt{}, err
+		}
 	}
 	if err := l.run(ctx, []string{nftBin, "-f", p}, nftTimeout); err != nil {
 		return Receipt{}, l.failCommit(ctx, snap, err)

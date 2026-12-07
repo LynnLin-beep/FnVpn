@@ -21,6 +21,13 @@ const (
 )
 
 var (
+	// ErrManualNotAllowed：switchback=auto 时拒绝人工切换。
+	//
+	// 理由：auto 模式下**下一轮决策就会立刻回切**（首选已恢复且过了 hold-down），
+	// 于是"人工切回去"只生效一个探测周期，用户看到的是"点了按钮又跳回来"。
+	// 与其假装成功，不如明确告诉他：这条策略现在的语义是自动回切，要么改成 manual/never，
+	// 要么等它自己稳。
+	ErrManualNotAllowed = errors.New("policy: manual switch is not allowed while switchback=auto")
 	// ErrPolicyNotFound：manual 操作指向不存在/未启用的策略。
 	ErrPolicyNotFound = errors.New("policy: policy not found")
 	// ErrHopNotCandidate：manual 操作指向的出口不在这条策略的候选里。
@@ -151,6 +158,9 @@ func ManualSwitch(in DecideInput, policyID, target string) (SwitchEvent, map[str
 	if pol == nil || !pol.Enabled {
 		return SwitchEvent{}, nil, fmt.Errorf("%w: %s", ErrPolicyNotFound, policyID)
 	}
+	if pol.switchbackMode() == SwitchbackAuto {
+		return SwitchEvent{}, nil, fmt.Errorf("%w: %s", ErrManualNotAllowed, policyID)
+	}
 	if !isHop(*pol, target) {
 		return SwitchEvent{}, nil, fmt.Errorf("%w: %q", ErrHopNotCandidate, target)
 	}
@@ -200,6 +210,47 @@ func pickCandidate(in DecideInput, p Policy, tuns map[string]bool, allowUnknown 
 		}
 	}
 	return hopPick{}, false
+}
+
+// HopKind 是"当前出口语义"的显式表达（观测与 UI 用）。
+//
+// 为什么需要它：编译产物里
+//   - blocked = 保留 mark 0x5f00 + `drop`（R1，流量被阻断）；
+//   - direct  = 不打标、`return`（走系统默认路由）。
+//
+// 而活动出口表里两者都是 `ProfileID == ""`（库的 policy_runtime.profile_id 只有 ”/
+// profileID 两种取值，block 与 direct 无法持久化区分）。只靠 ProfileID 判断会把
+// "流量被阻断"显示成"走直连"—— 那是一句会误导排障的谎报。这里按策略语义把它**推**出来，
+// 不改表结构、也不新增持久化状态。
+type HopKind string
+
+const (
+	// HopKindUnknown：还没决策过（活动出口的 Since 为零）。
+	HopKindUnknown HopKind = "unknown"
+	// HopKindTunnel：走某条隧道。
+	HopKindTunnel HopKind = "tunnel"
+	// HopKindDirect：走系统默认路由（显式直连候选，或 on_all_down=direct 的回落）。
+	HopKindDirect HopKind = "direct"
+	// HopKindBlocked：不产生可用出口，流量被阻断（on_all_down=block）。
+	HopKindBlocked HopKind = "blocked"
+)
+
+// HopKind 返回该活动出口在这条策略语义下的类别。
+func (p Policy) HopKind(active ActiveHop) HopKind {
+	if active.Since.IsZero() {
+		return HopKindUnknown
+	}
+	if active.ProfileID != "" {
+		return HopKindTunnel
+	}
+	if isHop(p, "") {
+		// 策略里显式排了"直连"候选：出口为 "" 是用户选择的直连。
+		return HopKindDirect
+	}
+	if p.DownMode() == OnAllDownDirect {
+		return HopKindDirect
+	}
+	return HopKindBlocked
 }
 
 // hopPick 是挑中的出口及其优先级。
