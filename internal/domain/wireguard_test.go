@@ -1,14 +1,33 @@
 package domain
 
 import (
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"math/rand"
 	"net/netip"
 	"reflect"
+	"strings"
 	"testing"
 )
+
+// 脱敏摘要：失败信息里**绝不**打印 spec 本体（含 PrivateKey/PeerPublicKey/PresharedKey）。
+// 现在 fixture 是假密钥，但这条规则要提前生效 —— 否则将来真实密钥进 fixture 就会进 CI 日志。
+func describe(s Spec) string {
+	switch v := s.(type) {
+	case WGServerSpec:
+		return fmt.Sprintf("WGServerSpec{listen_port=%d address=%v mtu=%d dns=%d private_key=***}",
+			v.ListenPort, v.Address, v.MTU, len(v.DNS))
+	case WGClientSpec:
+		return fmt.Sprintf("WGClientSpec{address=%v mtu=%d endpoint=%q mode=%q keepalive=%d cidrs=%d dns=%d private_key=*** peer_public_key=*** preshared_key=***}",
+			v.Address, v.MTU, v.Endpoint, v.Mode, v.Keepalive, len(v.SplitCIDRs), len(v.DNS))
+	case nil:
+		return "<nil>"
+	default:
+		return fmt.Sprintf("%T{***}", s)
+	}
+}
 
 // 测试用密钥占位符：44 字符 base64（32 字节）形状合法。
 // keyShapeOK 只检查形状（长度 44 + '=' 结尾），不检查熵，这些值不可用于真实链路。
@@ -21,9 +40,169 @@ const (
 func TestTestKeyShapes(t *testing.T) {
 	for name, k := range map[string]string{"priv": testPrivKey, "peer": testPeerKey, "psk": testPSKKey} {
 		if len(k) != 44 || k[len(k)-1] != '=' {
-			t.Fatalf("%s fixture must be 44 chars ending '=', got len=%d %q", name, len(k), k)
+			t.Fatalf("%s fixture must be 44 chars ending '=', got len=%d", name, len(k))
+		}
+		raw, err := base64.StdEncoding.DecodeString(k)
+		if err != nil {
+			t.Fatalf("%s fixture must be valid base64: %v", name, err)
+		}
+		if len(raw) != 32 {
+			t.Fatalf("%s fixture must decode to 32 bytes, got %d", name, len(raw))
 		}
 	}
+}
+
+// b64 返回 n 个字节（内容确定）的标准 base64 编码，用于构造各种长度的密钥样本。
+func b64(n int) string {
+	buf := make([]byte, n)
+	for i := range buf {
+		buf[i] = byte(i)
+	}
+	return base64.StdEncoding.EncodeToString(buf)
+}
+
+// TestKeyShapeOK 钉死 keyShapeOK：[F1] 必须是"能解码且恰好 32 字节"，不是"44 字符"。
+func TestKeyShapeOK(t *testing.T) {
+	tests := []struct {
+		name string
+		key  string
+		want bool
+	}{
+		{"valid 32 bytes", b64(32), true},
+		{"valid 32 bytes fixture", testPrivKey, true},
+		{"valid zero-entropy 32 bytes", strings.Repeat("A", 43) + "=", true},
+		{"empty", "", false},
+		{"44 chars but not base64", strings.Repeat("!", 44), false},
+		{"44 chars, '=' inside garbage", strings.Repeat("!", 43) + "=", false},
+		{"44 chars base64 but 16 bytes", "Zm9vYmFyYmF6cXV1eA==", false},
+		{"44 chars base64 but 31 bytes", b64(31), false},
+		{"44 chars base64 but 33 bytes", b64(33), false},
+		{"one char short", b64(32)[:43], false},
+		{"one char long", b64(32) + "A", false},
+		{"raw private key bytes, not base64", "0123456789abcdef0123456789abcdef", false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := keyShapeOK(tc.key); got != tc.want {
+				t.Fatalf("keyShapeOK(len=%d) = %v, want %v", len(tc.key), got, tc.want)
+			}
+		})
+	}
+}
+
+// TestEndpointOK 钉死 endpointOK：[F2] 端口必须整串是十进制数字，垃圾后缀/正号/空白一律拒绝。
+// IPv6 字面量仅支持方括号形式（[::1]:51820）；裸 IPv6 因与 host:port 有歧义而拒绝。
+func TestEndpointOK(t *testing.T) {
+	tests := []struct {
+		name     string
+		endpoint string
+		want     bool
+	}{
+		{"domain", "vpn.example.com:51820", true},
+		{"ipv4", "203.0.113.7:51820", true},
+		{"port low bound", "vpn.example.com:1", true},
+		{"port high bound", "vpn.example.com:65535", true},
+		{"bracketed ipv6", "[::1]:51820", true},
+		{"bracketed ipv6 full", "[2001:db8::1]:51820", true},
+		{"port with junk suffix", "vpn.example.com:51820junk", false},
+		{"port with plus", "vpn.example.com:+51820", false},
+		{"port with leading space", "vpn.example.com: 51820", false},
+		{"port with trailing space", "vpn.example.com:51820 ", false},
+		{"host with leading space", " vpn.example.com:51820", false},
+		{"host with trailing space", "vpn.example.com :51820", false},
+		{"host with slash", "vpn.example.com/path:51820", false},
+		{"no port", "vpn.example.com", false},
+		{"empty port", "vpn.example.com:", false},
+		{"empty host", ":51820", false},
+		{"port zero", "vpn.example.com:0", false},
+		{"port too big", "vpn.example.com:65536", false},
+		{"port negative", "vpn.example.com:-1", false},
+		{"port hex", "vpn.example.com:0x14", false},
+		{"bare ipv6", "::1:51820", false},
+		{"bracketed empty", "[]:51820", false},
+		{"bracketed nonsense", "[not-an-ip]:51820", false},
+		{"half bracketed open", "[::1:51820", false},
+		{"half bracketed close", "::1]:51820", false},
+		{"empty", "", false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := endpointOK(tc.endpoint); got != tc.want {
+				t.Fatalf("endpointOK(%q) = %v, want %v", tc.endpoint, got, tc.want)
+			}
+		})
+	}
+}
+
+// TestWGServerSpecIssueCodes [F3] 把服务端 5 个 Code 全部钉住：任何一个被改名都会红。
+func TestWGServerSpecIssueCodes(t *testing.T) {
+	tests := []struct {
+		name string
+		edit func(*WGServerSpec)
+		code string
+	}{
+		{"port zero", func(s *WGServerSpec) { s.ListenPort = 0 }, "PORT_RANGE"},
+		{"port negative", func(s *WGServerSpec) { s.ListenPort = -1 }, "PORT_RANGE"},
+		{"port too big", func(s *WGServerSpec) { s.ListenPort = 65536 }, "PORT_RANGE"},
+		{"prefix zero", func(s *WGServerSpec) { s.Address = netip.Prefix{} }, "PREFIX_INVALID"},
+		{"prefix ipv6", func(s *WGServerSpec) { s.Address = netip.MustParsePrefix("fd00::1/64") }, "PREFIX_INVALID"},
+		{"prefix too wide", func(s *WGServerSpec) { s.Address = netip.MustParsePrefix("10.0.0.0/7") }, "PREFIX_TOO_LARGE"},
+		{"prefix too narrow", func(s *WGServerSpec) { s.Address = netip.MustParsePrefix("10.181.0.1/31") }, "PREFIX_TOO_LARGE"},
+		{"mtu low", func(s *WGServerSpec) { s.MTU = 575 }, "MTU_RANGE"},
+		{"mtu high", func(s *WGServerSpec) { s.MTU = 1601 }, "MTU_RANGE"},
+		{"mtu zero", func(s *WGServerSpec) { s.MTU = 0 }, "MTU_RANGE"},
+		{"empty key", func(s *WGServerSpec) { s.PrivateKey = "" }, "KEY_INVALID"},
+		{"short key", func(s *WGServerSpec) { s.PrivateKey = "short" }, "KEY_INVALID"},
+		{"44 non-base64 key", func(s *WGServerSpec) { s.PrivateKey = strings.Repeat("!", 44) }, "KEY_INVALID"},
+		{"key decodes to 31 bytes", func(s *WGServerSpec) { s.PrivateKey = b64(31) }, "KEY_INVALID"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			s := validServerSpec()
+			tc.edit(&s)
+			for _, i := range s.Validate() {
+				if i.Code == tc.code && i.Severity == SeverityError && i.Field != "" {
+					return
+				}
+			}
+			t.Fatalf("want error code %s (non-empty Field), got %d issue(s): %v", tc.code, len(s.Validate()), issueCodes(s.Validate()))
+		})
+	}
+}
+
+// TestWGServerSpecAcceptedVariants 服务端合法边界值不得被误判。
+func TestWGServerSpecAcceptedVariants(t *testing.T) {
+	tests := []struct {
+		name string
+		edit func(*WGServerSpec)
+	}{
+		{"port low bound", func(s *WGServerSpec) { s.ListenPort = 1 }},
+		{"port high bound", func(s *WGServerSpec) { s.ListenPort = 65535 }},
+		{"mtu low bound", func(s *WGServerSpec) { s.MTU = 576 }},
+		{"mtu high bound", func(s *WGServerSpec) { s.MTU = 1600 }},
+		{"prefix /8", func(s *WGServerSpec) { s.Address = netip.MustParsePrefix("10.181.0.1/8") }},
+		{"prefix /30", func(s *WGServerSpec) { s.Address = netip.MustParsePrefix("10.181.0.1/30") }},
+		{"no dns", func(s *WGServerSpec) { s.DNS = nil }},
+		{"keyword-shaped key ok", func(s *WGServerSpec) { s.PrivateKey = b64(32) }},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			s := validServerSpec()
+			tc.edit(&s)
+			if iss := s.Validate(); HasErrors(iss) {
+				t.Fatalf("expected ok, got codes %v", issueCodes(iss))
+			}
+		})
+	}
+}
+
+// issueCodes 只取 Code 列表：失败信息里不出现 Message/Hint 之外的东西，也不打印 spec。
+func issueCodes(iss []Issue) []string {
+	out := make([]string, 0, len(iss))
+	for _, i := range iss {
+		out = append(out, i.Code)
+	}
+	return out
 }
 
 func TestWGServerSpecValidate(t *testing.T) {
@@ -34,7 +213,7 @@ func TestWGServerSpecValidate(t *testing.T) {
 		PrivateKey: testPrivKey,
 	}
 	if iss := good.Validate(); HasErrors(iss) {
-		t.Fatalf("expected ok, got %+v", iss)
+		t.Fatalf("expected ok, got codes %v", issueCodes(iss))
 	}
 
 	bad := WGServerSpec{ListenPort: 0, Address: netip.MustParsePrefix("10.0.0.0/7"), MTU: 100}
@@ -127,7 +306,7 @@ func baseClient() WGClientSpec {
 
 func TestWGClientSpecBaselineIsValid(t *testing.T) {
 	if iss := baseClient().Validate(); HasErrors(iss) {
-		t.Fatalf("baseline client spec must be valid, got %+v", iss)
+		t.Fatalf("baseline client spec must be valid, got codes %v", issueCodes(iss))
 	}
 }
 
@@ -166,7 +345,7 @@ func TestWGClientSpecIssueCodes(t *testing.T) {
 					return
 				}
 			}
-			t.Fatalf("want error code %s (non-empty Field), got %+v", tc.code, iss)
+			t.Fatalf("want error code %s (non-empty Field), got codes %v", tc.code, issueCodes(iss))
 		})
 	}
 }
@@ -196,7 +375,7 @@ func TestWGClientSpecAcceptedVariants(t *testing.T) {
 			s := baseClient()
 			tc.edit(&s)
 			if iss := s.Validate(); HasErrors(iss) {
-				t.Fatalf("expected ok, got %+v", iss)
+				t.Fatalf("expected ok, got codes %v", issueCodes(iss))
 			}
 		})
 	}
@@ -272,7 +451,7 @@ func TestSpecRoundTrip(t *testing.T) {
 				t.Fatalf("decode: %v", err)
 			}
 			if !reflect.DeepEqual(got, tc.spec) {
-				t.Fatalf("round-trip mismatch:\n got: %#v\nwant: %#v", got, tc.spec)
+				t.Fatalf("round-trip mismatch:\n got: %s\nwant: %s", describe(got), describe(tc.spec))
 			}
 			if got.Protocol() != ProtoWireGuard {
 				t.Fatalf("decoded protocol = %q", got.Protocol())
@@ -308,7 +487,7 @@ func TestDecodeSpecUnsupportedCombination(t *testing.T) {
 				t.Fatalf("err = %v, want ErrUnsupportedSpec", err)
 			}
 			if got != nil {
-				t.Fatalf("got %#v, want nil", got)
+				t.Fatalf("got %s, want nil", describe(got))
 			}
 		})
 	}
@@ -362,10 +541,10 @@ func TestDecodeSpecMalformedInput(t *testing.T) {
 		t.Run(fmt.Sprintf("case-%02d", i), func(t *testing.T) {
 			got, err := DecodeSpec([]byte(in))
 			if err == nil {
-				t.Fatalf("DecodeSpec(%q) must error, got %#v", in, got)
+				t.Fatalf("DecodeSpec(%q) must error, got %s", in, describe(got))
 			}
 			if got != nil {
-				t.Fatalf("DecodeSpec(%q) returned spec %#v alongside error", in, got)
+				t.Fatalf("DecodeSpec(%q) returned spec %s alongside error", in, describe(got))
 			}
 		})
 	}
@@ -385,6 +564,124 @@ func TestDecodeSpecStructuralOnly(t *testing.T) {
 	if !HasErrors(s.Validate()) {
 		t.Fatal("zero-value spec must fail Validate; decode must not pretend validity")
 	}
+}
+
+// TestDecodeSpecValidated [F5] 解码 + 校验的粘合入口：三种出口分别钉住。
+func TestDecodeSpecValidated(t *testing.T) {
+	t.Run("valid server blob", func(t *testing.T) {
+		want := validServerSpec()
+		blob, err := EncodeSpec(ProtoWireGuard, RoleServer, want)
+		if err != nil {
+			t.Fatalf("encode: %v", err)
+		}
+		got, iss, err := DecodeSpecValidated(blob)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if len(iss) != 0 {
+			t.Fatalf("want no issues, got codes %v", issueCodes(iss))
+		}
+		if got == nil {
+			t.Fatal("want spec, got nil")
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("mismatch:\n got: %s\nwant: %s", describe(got), describe(want))
+		}
+	})
+
+	t.Run("valid client blob", func(t *testing.T) {
+		want := validClientSpec()
+		blob, err := EncodeSpec(ProtoWireGuard, RoleClient, want)
+		if err != nil {
+			t.Fatalf("encode: %v", err)
+		}
+		got, iss, err := DecodeSpecValidated(blob)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if len(iss) != 0 {
+			t.Fatalf("want no issues, got codes %v", issueCodes(iss))
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("mismatch:\n got: %s\nwant: %s", describe(got), describe(want))
+		}
+	})
+
+	t.Run("corrupt blob", func(t *testing.T) {
+		for _, in := range []string{"", "not json", `{"protocol":"wireguard"}`, `{"protocol":"wireguard","role":"client","raw":{"address":"bogus"}}`} {
+			got, iss, err := DecodeSpecValidated([]byte(in))
+			if err == nil {
+				t.Fatalf("DecodeSpecValidated(%q) must error", in)
+			}
+			if got != nil || iss != nil {
+				t.Fatalf("DecodeSpecValidated(%q) = %s / %v, want nil / nil", in, describe(got), issueCodes(iss))
+			}
+		}
+	})
+
+	t.Run("unsupported combination", func(t *testing.T) {
+		blob, err := EncodeSpec(ProtoOpenVPN, RoleServer, validServerSpec())
+		if err != nil {
+			t.Fatalf("encode: %v", err)
+		}
+		got, iss, err := DecodeSpecValidated(blob)
+		if !errors.Is(err, ErrUnsupportedSpec) {
+			t.Fatalf("err = %v, want ErrUnsupportedSpec", err)
+		}
+		if got != nil || iss != nil {
+			t.Fatalf("want nil / nil, got %s / %v", describe(got), issueCodes(iss))
+		}
+	})
+
+	t.Run("decodes but invalid spec", func(t *testing.T) {
+		bad := validServerSpec()
+		bad.ListenPort = 0
+		bad.MTU = 100
+		blob, err := EncodeSpec(ProtoWireGuard, RoleServer, bad)
+		if err != nil {
+			t.Fatalf("encode: %v", err)
+		}
+		got, iss, err := DecodeSpecValidated(blob)
+		if err != nil {
+			t.Fatalf("decode error must be nil for a structurally valid blob, got %v", err)
+		}
+		if got != nil {
+			t.Fatalf("must not return a usable spec, got %s", describe(got))
+		}
+		if !HasErrors(iss) {
+			t.Fatalf("want error-level issues, got codes %v", issueCodes(iss))
+		}
+		codes := map[string]bool{}
+		for _, i := range iss {
+			codes[i.Code] = true
+		}
+		for _, want := range []string{"PORT_RANGE", "MTU_RANGE"} {
+			if !codes[want] {
+				t.Fatalf("missing code %s, got %v", want, issueCodes(iss))
+			}
+		}
+	})
+
+	t.Run("decodes to zero-value spec", func(t *testing.T) {
+		got, iss, err := DecodeSpecValidated([]byte(`{"protocol":"wireguard","role":"server","raw":{}}`))
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if got != nil {
+			t.Fatalf("must not return zero-value spec as usable, got %s", describe(got))
+		}
+		for _, want := range []string{"PORT_RANGE", "PREFIX_INVALID", "MTU_RANGE", "KEY_INVALID"} {
+			found := false
+			for _, i := range iss {
+				if i.Code == want {
+					found = true
+				}
+			}
+			if !found {
+				t.Fatalf("missing code %s, got %v", want, issueCodes(iss))
+			}
+		}
+	})
 }
 
 // TestDecodeSpecNeverPanics 任意随机字节 + 合法 blob 的随机截断/翻转都不得 panic。
@@ -441,7 +738,7 @@ func FuzzDecodeSpec(f *testing.F) {
 	f.Fuzz(func(t *testing.T, blob []byte) {
 		got, err := DecodeSpec(blob)
 		if err != nil && got != nil {
-			t.Fatalf("spec returned alongside error: %#v / %v", got, err)
+			t.Fatalf("spec returned alongside error: %s / %v", describe(got), err)
 		}
 		if err == nil && got == nil {
 			t.Fatal("nil spec returned with nil error")

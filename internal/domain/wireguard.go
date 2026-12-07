@@ -1,8 +1,9 @@
 package domain
 
 import (
-	"fmt"
+	"encoding/base64"
 	"net/netip"
+	"strconv"
 	"strings"
 )
 
@@ -101,27 +102,63 @@ func (s WGClientSpec) Validate() []Issue {
 	return iss
 }
 
-// keyShapeOK 只校验"形状"：44 字符且以 '=' 结尾（32 字节 base64）。
-// 它不校验熵、不校验 base64 字符集，也不代表密钥可用 —— 真正的密钥由 wg genkey 产生。
+// keyShapeOK 做**真实解码**而不是只看形状：必须能按标准 base64 解出且恰好 32 字节。
+//
+// 理由：只查"44 字符 + '=' 结尾"会放过 44 个任意字符，落库后才在 wg 侧报
+// "not the correct length or format" —— 错误延迟到 apply，文案也不可控。
+// 这里提前挡住；它仍然**不校验熵**（全零 32 字节也算形状合法），真实密钥由 wg genkey 产生。
 func keyShapeOK(k string) bool {
-	if len(k) != 44 || !strings.HasSuffix(k, "=") {
+	raw, err := base64.StdEncoding.DecodeString(k)
+	if err != nil {
 		return false
 	}
-	return true
+	return len(raw) == 32
 }
 
+// endpointOK 校验 host:port。端口必须是**纯十进制整串**（strconv.Atoi 严格匹配，
+// 且显式拒绝 '+' 前缀与空白），范围 1-65535。
+//
+// host 支持 hostname、IPv4、以及**方括号形式的 IPv6 字面量**（如 [::1]:51820）。
+// 裸 IPv6（如 ::1:51820）被拒绝：它的最后一个冒号到底属于 IPv6 还是 port 分隔符无法
+// 从字符串本身判定，而 wg 配置本身也要求 IPv6 端点写成 [::1]:51820。
 func endpointOK(ep string) bool {
 	i := strings.LastIndex(ep, ":")
 	if i <= 0 || i == len(ep)-1 {
 		return false
 	}
 	host, port := ep[:i], ep[i+1:]
-	if host == "" {
+	if !hostOK(host) {
 		return false
 	}
-	var p int
-	if _, err := fmt.Sscanf(port, "%d", &p); err != nil {
+	// Atoi 接受 "+51820"，而 endpoint 里不该出现正号；空白同理（Atoi 会拒绝，
+	// 这里显式挡一次以便错误归因清楚）。
+	if strings.ContainsAny(port, " \t\r\n+") {
+		return false
+	}
+	p, err := strconv.Atoi(port)
+	if err != nil { // Atoi 要求整串都是数字：51820junk 在这里被拒
 		return false
 	}
 	return p >= 1 && p <= 65535
+}
+
+func hostOK(host string) bool {
+	if host == "" {
+		return false
+	}
+	if strings.ContainsAny(host, " \t\r\n/") {
+		return false
+	}
+	bracketed := strings.HasPrefix(host, "[") || strings.HasSuffix(host, "]")
+	if bracketed {
+		if !strings.HasPrefix(host, "[") || !strings.HasSuffix(host, "]") {
+			return false
+		}
+		if _, err := netip.ParseAddr(host[1 : len(host)-1]); err != nil {
+			return false
+		}
+		return true
+	}
+	// 未加括号的 host 不允许含冒号，否则就是有歧义的裸 IPv6。
+	return !strings.Contains(host, ":")
 }

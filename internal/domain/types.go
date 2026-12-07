@@ -134,3 +134,25 @@ func DecodeSpec(blob []byte) (Spec, error) {
 	}
 	return nil, ErrUnsupportedSpec
 }
+
+// DecodeSpecValidated 是 store/driver/API 的推荐入口：解码后立刻校验。
+//
+// 三种出口：
+//   - 解不开（信封坏、载荷坏、未知 protocol+role）→ (nil, nil, err)
+//   - 解开了但存在 error 级 issue        → (nil, issues, nil)   ← 不返回"能用"的 spec
+//   - 解开了且无 error 级 issue          → (spec, issues, nil)  ← issues 只可能剩 warning
+//
+// 注意 error 为 nil 不代表规格非法之外的错误不存在：调用方按 `len(issues)`/spec 是否为 nil
+// 分支。校验逻辑本身仍是纯函数（Validate），本函数只是把"解码 + 校验"粘在一起，避免调用方
+// 漏掉 Validate（DecodeSpec 本身刻意不校验，见其注释）。
+func DecodeSpecValidated(blob []byte) (Spec, []Issue, error) {
+	s, err := DecodeSpec(blob)
+	if err != nil {
+		return nil, nil, err
+	}
+	iss := s.Validate()
+	if HasErrors(iss) {
+		return nil, iss, nil
+	}
+	return s, iss, nil
+}
