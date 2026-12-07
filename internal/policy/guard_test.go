@@ -167,9 +167,45 @@ func TestGuardRejectsMgmtSourceDimension(t *testing.T) {
 	if iss := g.CheckClassifier(Classifier{SrcCIDRs: []netip.Prefix{netip.MustParsePrefix("10.0.0.0/8")}}); len(iss) != 0 {
 		t.Fatalf("非管理源网段不该有 issue: %v", iss)
 	}
-	// 未配置管理源网段（nil）时源维度不参与判定 —— 不硬编码猜测 RFC1918。
-	if iss := guard().CheckClassifier(Classifier{SrcCIDRs: []netip.Prefix{netip.MustParsePrefix("192.168.10.133/32")}}); len(iss) != 0 {
-		t.Fatalf("LocalCIDRs 未配置时不该猜: %v", iss)
+	// 未配置管理源网段（nil）时源维度不参与判定 —— 不硬编码猜测 RFC1918，
+	// 但也不能装成"检查过了"：必须给一条 warning（见下一条用例）。
+	if iss := guard().CheckClassifier(Classifier{SrcCIDRs: []netip.Prefix{netip.MustParsePrefix("192.168.10.133/32")}}); len(iss) != 1 ||
+		!hasCode(iss, "POLICY_SRC_GUARD_UNAVAILABLE", domain.SeverityWarning) {
+		t.Fatalf("LocalCIDRs 未配置时必须告警（且不猜）: %v", iss)
+	}
+}
+
+// G0 回归：LocalCIDRs 未配置时，源维度旧实现是「静默放行 + 零 issue」。
+// 用户看到全绿、以为自己被检查过，实际源维度根本没判 —— 改为 warning。
+func TestGuardSrcDimensionUnavailableWithoutLocalCIDRs(t *testing.T) {
+	g := NewGuard(nil, 0, nil) // 未配置 LAN 网段
+	// ① 按源分类 → 必须告警，且不得误判 error（没有网段可比，不能凭空拒绝）。
+	iss := g.CheckClassifier(Classifier{SrcCIDRs: []netip.Prefix{netip.MustParsePrefix("192.168.10.0/24")}})
+	if !hasCode(iss, "POLICY_SRC_GUARD_UNAVAILABLE", domain.SeverityWarning) {
+		t.Fatalf("want POLICY_SRC_GUARD_UNAVAILABLE, got %v", iss)
+	}
+	if hasCode(iss, "POLICY_MANAGEMENT_CONFLICT", domain.SeverityError) {
+		t.Fatalf("缺网段不得判 error: %v", iss)
+	}
+	for _, i := range iss {
+		if i.Code == "POLICY_SRC_GUARD_UNAVAILABLE" && i.Hint == "" {
+			t.Fatal("告警必须给出如何修复（配置 LAN 网段）")
+		}
+	}
+	// ② 不按源分类的策略不该被这条告警刷屏。
+	if iss := g.CheckClassifier(Classifier{DstCIDRs: []netip.Prefix{netip.MustParsePrefix("203.0.113.0/24")}}); len(iss) != 0 {
+		t.Fatalf("无源条件的策略不该有 issue: %v", iss)
+	}
+	// ③ 配了 LAN 网段就不再有这条告警（改为真判定）。
+	withLocal := NewGuard(nil, 0, []netip.Prefix{netip.MustParsePrefix("192.168.0.0/16")})
+	if iss := withLocal.CheckClassifier(Classifier{SrcCIDRs: []netip.Prefix{netip.MustParsePrefix("10.0.0.0/8")}}); len(iss) != 0 {
+		t.Fatalf("已配网段且不相交时不该有 issue: %v", iss)
+	}
+	// ④ 全量兜底 + 源条件：两条告警相互独立，不能因为先写了一条就吞掉另一条。
+	catchAll := g.CheckClassifier(Classifier{Fallback: true, SrcCIDRs: []netip.Prefix{netip.MustParsePrefix("192.168.10.0/24")}})
+	if !hasCode(catchAll, "POLICY_CATCH_ALL", domain.SeverityWarning) ||
+		!hasCode(catchAll, "POLICY_SRC_GUARD_UNAVAILABLE", domain.SeverityWarning) {
+		t.Fatalf("两条告警都必须存在: %v", catchAll)
 	}
 }
 

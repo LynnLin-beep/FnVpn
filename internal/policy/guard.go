@@ -63,7 +63,9 @@ type Guard struct {
 //
 // localCIDRs 是管理客户端所在的 LAN 网段（Doctor/配置给出）。**不在这里猜**
 // 192.168.0.0/16 之类的 RFC1918：猜错会让源维度静默失效，或者误伤合法策略。
-// 传 nil 表示"未配置"——源维度不参与判定，目标/端口/进程三维仍然生效。
+// 传 nil 表示"未配置"——目标/端口/进程三维仍然生效，源维度**不参与判定**，
+// 但 CheckClassifier 会为"按源分类却没配网段"的策略补一条
+// POLICY_SRC_GUARD_UNAVAILABLE 告警（静默放行等于谎报"已检查"）。
 func NewGuard(mgmtAddrs []netip.Prefix, port uint16, localCIDRs []netip.Prefix) Guard {
 	all := append([]netip.Prefix{mgmtLoopback}, mgmtAddrs...)
 	return Guard{Prefixes: MergePrefixes(all), Port: GuardExemptPort(port), LocalCIDRs: MergePrefixes(localCIDRs)}
@@ -79,7 +81,9 @@ func NewGuard(mgmtAddrs []netip.Prefix, port uint16, localCIDRs []netip.Prefix) 
 //	③ 进程维度：cgroup 路径指向控制面自己 → error；
 //	④ 端口维度：命中管理端口且没有目标限制（空/兜底/全 IPv4）→ error；
 //	⑤ 以上都不命中，但该策略是全量兜底 → 仅 warning POLICY_CATCH_ALL
-//	   （由运行期 guard 链豁免，见 Guard 的契约说明）。
+//	   （由运行期 guard 链豁免，见 Guard 的契约说明）；
+//	⑥ 策略按源网段分类、但 Guard 没拿到本机 LAN 网段 → 仅 warning
+//	   POLICY_SRC_GUARD_UNAVAILABLE（源维度无从判定，不等于"没有风险"）。
 //
 // "是否显式"只由**归一后的语义**决定，不由用户写法决定：判定前先 MergePrefixes，
 // 所以 [0.0.0.0/1,128.0.0.0/1] 与 0.0.0.0/0 得到完全相同的结论。
@@ -112,6 +116,10 @@ func (g Guard) CheckClassifier(c Classifier) []domain.Issue {
 			break
 		}
 	}
+
+	// 源维度是否「根本无从判定」：策略按源分类，但没配本机 LAN 网段。
+	// 这不是"没有风险"，而是"无法评估风险"——必须说出来，否则用户看到的是一片绿。
+	srcUndecided := len(g.LocalCIDRs) == 0 && len(src) > 0
 
 	// ② 源维度：管理客户端的流量被当成隧道的源，回程也会跟着进隧道 → 自锁。
 	for _, s := range src {
@@ -149,13 +157,34 @@ func (g Guard) CheckClassifier(c Classifier) []domain.Issue {
 	}
 
 	// ⑤ 只有在一条 error 都没有时，全量兜底才降级为告警。
-	if len(iss) == 0 && (c.Fallback || allDst || c.isUnconditioned()) {
+	// 判据用 hasError 而非 len(iss)==0：这里之后还会追加告警，不能用"有告警"当成"有冲突"。
+	if !hasError(iss) && (c.Fallback || allDst || c.isUnconditioned()) {
 		iss = append(iss, domain.Issue{Field: "match", Code: "POLICY_CATCH_ALL",
 			Severity: domain.SeverityWarning,
 			Message:  "该策略覆盖了管理流量；已由 guard 链首条豁免与高优先级 ip rule 兜住（管理面不受影响）",
 			Hint:     "如需彻底避开管理面，给策略加上明确的目标或端口条件"})
 	}
+
+	// ⑥ 源维度不可判定：策略按源网段分类，但 Guard 没拿到本机 LAN 网段
+	// （NewGuard 的 localCIDRs 为 nil）。旧实现在这里静默放行且零 issue ——
+	// 用户看到"校验通过"，运维却以为源维度被检查过了。必须留一条 warning。
+	if srcUndecided && !hasError(iss) {
+		iss = append(iss, domain.Issue{Field: "match.src_cidrs", Code: "POLICY_SRC_GUARD_UNAVAILABLE",
+			Severity: domain.SeverityWarning,
+			Message:  "未提供本机网段，源维度无法判定：无法确认该策略的源网段是否覆盖了管理客户端",
+			Hint:     "未提供本机网段，源维度无法判定，请在设置里配置 LAN 网段"})
+	}
 	return iss
+}
+
+// hasError 报告是否已有 error 级 issue（告警不算）。
+func hasError(iss []domain.Issue) bool {
+	for _, i := range iss {
+		if i.Severity == domain.SeverityError {
+			return true
+		}
+	}
+	return false
 }
 
 func managementConflict(field, msg, hint string) domain.Issue {
