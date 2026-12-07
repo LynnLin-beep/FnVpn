@@ -1478,7 +1478,8 @@ CREATE TABLE idx_alloc (
 );
 
 CREATE TABLE settings (k TEXT PRIMARY KEY, v TEXT NOT NULL);
-CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at INTEGER NOT NULL);
+-- 注意：schema_migrations 由 Migrate() bootstrap 创建，不在此文件内，
+-- 否则首次迁移会因表已存在而失败（Task 4 实测）。
 ```
 
 `internal/store/store.go`（`migrations/` 与本文件同包目录，`go:embed` 不能引用上级目录）：
