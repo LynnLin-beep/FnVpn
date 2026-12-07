@@ -2,6 +2,7 @@ package policy
 
 import (
 	"errors"
+	"strings"
 	"testing"
 
 	"github.com/fnosvpn/fnosvpn/internal/domain"
@@ -16,9 +17,9 @@ func TestTunnelSpaceArithmetic(t *testing.T) {
 		prio  int
 		sel   string
 	}{
-		{1, 0x5601, 1001, 10001, "0x5601/0xff00"},
-		{2, 0x5602, 1002, 10002, "0x5602/0xff00"},
-		{254, 0x56fe, 1254, 10254, "0x56fe/0xff00"},
+		{1, 0x5601, 1001, 10001, "0x5601/0xffff"},
+		{2, 0x5602, 1002, 10002, "0x5602/0xffff"},
+		{254, 0x56fe, 1254, 10254, "0x56fe/0xffff"},
 	} {
 		if TunnelMark(c.idx) != c.mark || TunnelTable(c.idx) != c.table || TunnelPrio(c.idx) != c.prio ||
 			MarkSelector(TunnelMark(c.idx)) != c.sel {
@@ -92,9 +93,16 @@ func TestMarkStringFormat(t *testing.T) {
 			t.Fatalf("idx=%d MarkString = %q, want %q", c.idx, got, c.want)
 		}
 	}
-	// 同一 mark 的 selector 形态：选择器里的掩码与 MarkMask 同源，不得另写 0xff00。
-	if got := MarkSelector(TunnelMark(1)); got != "0x5601/0xff00" {
+	// 同一 mark 的 selector 形态必须是**全掩码**：0xff00 会让 prio 10001 匹配所有
+	// 0x56xx（内核 (mark ^ value) & mask == 0），首中即停 → 全走 table 1001。
+	if got := MarkSelector(TunnelMark(1)); got != "0x5601/0xffff" {
 		t.Fatalf("selector = %q", got)
+	}
+	// 回归：selector 不得再出现 0xff00 作为 fwmark 掩码。
+	for _, idx := range []int{1, 2, 254} {
+		if sel := MarkSelector(TunnelMark(idx)); strings.Contains(sel, "0xff00") {
+			t.Fatalf("idx=%d selector 用了过宽的掩码: %q", idx, sel)
+		}
 	}
 }
 

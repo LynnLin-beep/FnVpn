@@ -252,8 +252,10 @@ func tunnelIndex(in []Tunnel) (map[string]Tunnel, error) {
 		if t.ProfileID == "" {
 			return nil, fmt.Errorf("policy: tunnel with empty profile id (idx %d)", t.Idx)
 		}
-		if t.Iface == "" {
-			return nil, fmt.Errorf("policy: tunnel %s has empty interface name", t.ProfileID)
+		// 接口名的校验放在这里（而不是渲染/装载层）：它会逐字进 nft 的 oifname 与
+		// ip 的 dev 参数，坏名字在装载期才炸时，nft 可能已经换完表了。
+		if err := validateIface(t.Iface); err != nil {
+			return nil, fmt.Errorf("policy: tunnel %s: %w", t.ProfileID, err)
 		}
 		if err := ValidateIdx(t.Idx); err != nil {
 			return nil, fmt.Errorf("%w (tunnel %s, idx %d)", err, t.ProfileID, t.Idx)

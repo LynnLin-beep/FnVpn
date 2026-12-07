@@ -44,12 +44,8 @@ table inet fnosvpn {
 
 	chain forward {
 		type filter hook forward priority filter; policy accept;
-		iifname "fnv-wg1" accept comment "fwd:fnv-wg1:in"
-		oifname "fnv-wg1" accept comment "fwd:fnv-wg1:out"
 		iifname "fnv-wg1" tcp flags syn tcp option maxseg size set rt mtu
 		oifname "fnv-wg1" tcp flags syn tcp option maxseg size set rt mtu
-		iifname "fnv-wg2" accept comment "fwd:fnv-wg2:in"
-		oifname "fnv-wg2" accept comment "fwd:fnv-wg2:out"
 		iifname "fnv-wg2" tcp flags syn tcp option maxseg size set rt mtu
 		oifname "fnv-wg2" tcp flags syn tcp option maxseg size set rt mtu
 	}

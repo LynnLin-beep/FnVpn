@@ -1,11 +1,14 @@
 package policy
 
 import (
+	"fmt"
 	"net/netip"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/fnosvpn/fnosvpn/internal/domain"
 )
 
 func golden(t *testing.T, name string) string {
@@ -336,5 +339,81 @@ func TestRenderNftStructuralInvariants(t *testing.T) {
 		if len(line) > 400 {
 			t.Fatalf("超长行: %q", line)
 		}
+	}
+}
+
+// mssClampBeforeAccept 断言：任何规则级 accept 都不能出现在 clamp 之前。
+// nft 里 `accept` 立即终止求值 → 先 accept 再 clamp，等于 clamp 是死代码（PMTU 防护不存在）。
+// 单独成函数，是为了让"谓词本身不空转"可以被反向用例验证。
+func mssClampBeforeAccept(lines []string) error {
+	acceptAt := -1
+	for i, l := range lines {
+		if strings.Contains(l, " accept") {
+			acceptAt = i
+			break
+		}
+	}
+	if acceptAt < 0 {
+		return nil
+	}
+	for i, l := range lines {
+		if strings.Contains(l, "maxseg size set rt mtu") && i > acceptAt {
+			return fmt.Errorf("clamp 落在 accept 之后（clamp 第 %d 行，accept 第 %d 行）", i+1, acceptAt+1)
+		}
+	}
+	return nil
+}
+
+// I1：forward 链只放 clamp，不写规则级 accept（放行交给显式声明的 policy accept）。
+func TestRenderNftForwardClampOrder(t *testing.T) {
+	rs := mustCompile(t, input())
+	got, err := RenderNft(rs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := chainBody(t, got, "forward")
+	lines := strings.Split(body, "\n")
+	if err := mssClampBeforeAccept(lines); err != nil {
+		t.Fatal(err)
+	}
+	// 规则级 accept 一条都不该有：它会把后面的 clamp 变成死代码。
+	for _, l := range lines {
+		if strings.Contains(l, " accept") {
+			t.Fatalf("forward 链出现规则级 accept: %q", l)
+		}
+	}
+	// 每条隧道两条 clamp（in/out），共 4 条（input() 有两条隧道）。
+	if n := strings.Count(body, "maxseg size set rt mtu"); n != 4 {
+		t.Fatalf("clamp 条数 = %d, want 4:\n%s", n, body)
+	}
+	// 谓词非空转：把 accept 插到 clamp 前面必须判红。
+	bad := append([]string{"\t\tiifname \"fnv-wg1\" accept comment \"x\""}, lines...)
+	if mssClampBeforeAccept(bad) == nil {
+		t.Fatal("mssClampBeforeAccept 对 accept 前置的输入没有判红（谓词失灵）")
+	}
+	// 反向再验一次：夹在中间（clamp → accept → clamp）也必须判红，
+	// 这说明判据覆盖"任意一条 clamp 落在 accept 之后"，而不只是首行。
+	bad2 := append([]string{}, lines...)
+	bad2 = append(bad2[:1], append([]string{"\t\toifname \"fnv-wg2\" accept comment \"x\""}, bad2[1:]...)...)
+	if mssClampBeforeAccept(bad2) == nil {
+		t.Fatal("mssClampBeforeAccept 对夹在中间的 accept 没有判红")
+	}
+}
+
+// M1：表名来自 domain.NFTTable，不是渲染层手写的字面量。
+func TestRenderNftUsesDomainTableName(t *testing.T) {
+	rs := mustCompile(t, input())
+	got, err := RenderNft(rs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := "table " + domain.NFTTable + "\n"; !strings.Contains(got, want) {
+		t.Fatalf("缺少 %q", want)
+	}
+	if want := "delete table " + domain.NFTTable + "\n"; !strings.Contains(got, want) {
+		t.Fatalf("缺少 %q", want)
+	}
+	if want := "table " + domain.NFTTable + " {\n"; !strings.Contains(got, want) {
+		t.Fatalf("缺少 %q", want)
 	}
 }

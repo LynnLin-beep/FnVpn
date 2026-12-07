@@ -2,5 +2,5 @@
 /usr/sbin/ip -4 rule add to 192.168.10.133/32 lookup main priority 9901
 /usr/sbin/ip -4 route replace default dev fnv-wg1 table 1001
 /usr/sbin/ip -4 route replace default dev fnv-wg2 table 1002
-/usr/sbin/ip -4 rule add fwmark 0x5601/0xff00 lookup 1001 priority 10001
-/usr/sbin/ip -4 rule add fwmark 0x5602/0xff00 lookup 1002 priority 10002
+/usr/sbin/ip -4 rule add fwmark 0x5601/0xffff lookup 1001 priority 10001
+/usr/sbin/ip -4 rule add fwmark 0x5602/0xffff lookup 1002 priority 10002
