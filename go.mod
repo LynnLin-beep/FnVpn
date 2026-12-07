@@ -2,7 +2,10 @@ module github.com/fnosvpn/fnosvpn
 
 go 1.22
 
-require github.com/BurntSushi/toml v1.6.0
+require (
+	github.com/BurntSushi/toml v1.6.0
+	modernc.org/sqlite v1.36.1
+)
 
 require (
 	github.com/dustin/go-humanize v1.0.1 // indirect
@@ -17,5 +20,4 @@ require (
 	modernc.org/libc v1.61.13 // indirect
 	modernc.org/mathutil v1.7.1 // indirect
 	modernc.org/memory v1.8.2 // indirect
-	modernc.org/sqlite v1.36.1 // indirect
 )
