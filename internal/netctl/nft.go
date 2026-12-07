@@ -12,8 +12,11 @@
 //	④ ip 差量（先删后加，见 policy.DiffRuleOps）
 //	⑤ 路由自检 + 管理面自检（见 verify.go）
 //
-// 任何一步失败都**按快照回滚**，并把「原始错误 + 回滚结果」一起返回；回滚自身失败
-// 必须单独标记（ErrRollbackFailed），绝不谎称已回滚。
+// 回滚边界（2026-12-07 审查裁定 C3）：**只有已经发生的变更才回滚**。
+// 预检失败时内核从未被触碰，因此直接返回预检错误（前缀 precheck failed），
+// 一条回滚命令都不发。提交之后的任何失败才回滚（见 Apply）。
+//
+// 回滚自身失败必须单独标记（ErrRollbackFailed），绝不谎称已回滚。
 package netctl
 
 import (
@@ -66,13 +69,25 @@ func SnapshotsDir(runDir string) string { return path.Join(runDir, "snapshots") 
 
 // Snapshot 是一次 `nft list table inet fnosvpn` 的结果。
 //
+// 字段语义分三层（审查裁定 C1 —— 快照必须能**重放**，否则回滚等于没实现）：
+//   - Existed：观测到表存在；
+//   - Text：**可直接 `nft -f` 的完整脚本**（`table inet fnosvpn { … }` + 来源注释头），
+//     不是在 `ip`/`nft` 输出上原样转存 —— 原样转存会在表已存在时报 `File exists`；
+//   - Raw：原始输出，只用于审计/排障（不可重放，绝不喂给 nft）。
+//
 // Unobserved 与「表不存在」必须**分开**：DryRun 下没注入输出时拿不到真实观测，
 // 谎称「不存在」会让回滚路径跳过恢复（把用户手工加的规则弄丢）。
 type Snapshot struct {
 	Existed     bool
 	Unobserved  bool
 	Text        string
+	Raw         string
 	CollectedAt time.Time
+}
+
+// replayable 报告这份快照是否可以作为回滚基线（有可执行的脚本文本）。
+func (s Snapshot) replayable() bool {
+	return s.Existed && !s.Unobserved && strings.TrimSpace(s.Text) != ""
 }
 
 // Receipt 是成功装载的凭证（失败路径不返回 Receipt）。
@@ -109,13 +124,16 @@ func (l *Loader) WithSnapshotDir(dir string) *Loader {
 	return l
 }
 
-// Snapshot 取当前 `table inet fnosvpn` 的文本。
+// Snapshot 取当前 `table inet fnosvpn` 的文本并规范成可重放脚本。
 //
 // 退出码非零有三种含义，靠 stderr 区分（不能一刀切当成「表不存在」）：
 //   - 含 "No such"/"does not exist" → 表不存在（首次装载，预期）；
 //   - 含权限类字样（"Operation not permitted" 等）→ 未观测（异常：我们看不到现状，
 //     就不能声称现状为空 —— 否则回滚会跳过恢复）；
 //   - 其它 → 未观测。
+//
+// 拿到了输出但拼不出可重放脚本（首行不是我们的 table 声明）→ 同样判未观测：
+// 一份「不能重放」的快照不是回滚基线，假装它是会让回滚静默失效。
 //
 // DryRun 下未注入输出（空 stdout + exit 0）同样判为未观测。
 func (l *Loader) Snapshot(ctx context.Context) (Snapshot, error) {
@@ -127,7 +145,13 @@ func (l *Loader) Snapshot(ctx context.Context) (Snapshot, error) {
 	switch {
 	case res.ExitCode == 0 && strings.TrimSpace(res.Stdout) != "":
 		// 存在的表至少会打印 "table inet fnosvpn { … }"：空 stdout + rc=0 只能是未注入。
-		snap.Existed, snap.Text = true, res.Stdout
+		snap.Raw = res.Stdout
+		norm, ok := normalizeNftSnapshot(res.Stdout, snap.CollectedAt)
+		if !ok {
+			snap.Unobserved = true
+			break
+		}
+		snap.Existed, snap.Text = true, norm
 	case res.ExitCode == 0:
 		snap.Unobserved = true
 	case notExistMsg(res.Stderr):
@@ -138,13 +162,56 @@ func (l *Loader) Snapshot(ctx context.Context) (Snapshot, error) {
 	return snap, nil
 }
 
+// normalizeNftSnapshot 把 `nft list table` 的输出规范成**可直接 `nft -f` 的脚本**。
+//
+// 为什么需要它（C1）：`nft list table` 打印的是 `table inet fnosvpn { … }` 这样的
+// 声明块，它在「表不存在」时能创建表，但在「表已存在」时会因 `File exists` 失败；
+// 而回滚的第一步正是 `nft delete table inet fnosvpn`（见 Restore），两步合起来才是
+// 一次真正的恢复。这里做三件事：
+//
+//  1. 丢弃表声明之前的空白/注释行（`nft list` 正常不会产出，但不要假设）；
+//  2. 校验首个有效行确实是我们这张表的声明（`table inet fnosvpn {` 或 `add table …`）；
+//     不是就返回 ok=false —— 拼不出脚本就不许当基线；
+//  3. 加来源注释头（谁在什么时候抓的、怎么重放）。注释在 nft 脚本里合法。
+//
+// 首个**有效行**（非注释/非空行）恒为 `table inet fnosvpn {`：审计要能一眼看出
+// 这份文件是「我们这张表」的声明，而不是一段无法定位的片段。
+func normalizeNftSnapshot(raw string, at time.Time) (string, bool) {
+	lines := strings.Split(raw, "\n")
+	start := -1
+	for i, ln := range lines {
+		t := strings.TrimSpace(ln)
+		if t == "" || strings.HasPrefix(t, "#") {
+			continue
+		}
+		// 表声明形如 `table inet fnosvpn {`（nft 输出）或 `add table inet fnosvpn {`（script 写法）。
+		if strings.HasPrefix(t, "table inet "+tableName) || strings.HasPrefix(t, "add table inet "+tableName) {
+			start = i
+		}
+		break // 首个有效行必须就是表声明；否则不是可重放的片段
+	}
+	if start < 0 {
+		return "", false
+	}
+	body := strings.Join(lines[start:], "\n")
+	if !strings.HasSuffix(body, "\n") {
+		body += "\n"
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "# fnosvpn rollback snapshot — source: nft list table inet %s\n", tableName)
+	fmt.Fprintf(&b, "# captured: %s\n", at.UTC().Format(time.RFC3339))
+	fmt.Fprintf(&b, "# replay: nft delete table inet %s && nft -f <this file>\n", tableName)
+	b.WriteString(body)
+	return b.String(), true
+}
+
 // Load 原子装载一份规则集文本。顺序不可换：
 //
 //  1. 快照（失败也要能回滚）
 //  2. 写临时文件（0600）
 //  3. `nft -c -f` 预检（语法/语义错误在这里暴露，绝不带病装载）
 //  4. `nft -f` 一次装载（单事务原子替换）
-//  5. 失败 → 按快照回滚（见 fail）；快照「未观测」或「表不存在」→ 没有可恢复的东西
+//  5. 提交失败 → 按快照回滚（见 Restore）；预检失败 → 不回滚（内核未被触碰）
 func (l *Loader) Load(ctx context.Context, text string) (Receipt, error) {
 	snap, err := l.Snapshot(ctx)
 	if err != nil {
@@ -158,54 +225,71 @@ func (l *Loader) Load(ctx context.Context, text string) (Receipt, error) {
 // 分成两层是为了让 Apply 只取**一份**现状：它需要 nft 文本 + ip 规则 + 路由表在同一个
 // 时刻的观测（见 SnapshotState），再交给这里提交。若这里自己再取一次 nft 快照，
 // 两次 list 之间可能被人插入规则，回滚就会回到一个「从未存在过的混搭状态」。
+//
+// 回滚边界（C3）：写文件/预检失败时内核里什么都没变 → 直接返回错误，**不发回滚命令**。
+// 只有 `nft -f`（提交）之后的失败才进入回滚。
 func (l *Loader) loadFrom(ctx context.Context, text string, snap Snapshot) (Receipt, error) {
 	p := RulesetPath(l.runDir)
 	if _, err := l.ex.WriteFile(ctx, p, []byte(text), 0o600); err != nil {
-		return Receipt{}, l.fail(ctx, snap, fmt.Errorf("write ruleset: %v", err))
+		return Receipt{}, fmt.Errorf("%w: write ruleset failed: %v", ErrLoadFailed, err)
 	}
 	if err := l.run(ctx, []string{nftBin, "-c", "-f", p}, nftTimeout); err != nil {
-		// 预检失败不提交；但依然按快照恢复 —— 契约是「任何一步失败都按快照回滚」，
-		// 而快照「表不存在/未观测」时 Restore 是无动作的（不会产生多余命令）。
-		return Receipt{}, l.fail(ctx, snap, fmt.Errorf("check failed: %v", err))
+		// 预检失败 = 内核未被触碰：不回滚（回滚会写文件、发命令，且可能因表不存在而
+		// 报「回滚失败」，把一次干净的语法错误伪装成半个事故）。
+		return Receipt{}, fmt.Errorf("%w: precheck failed: %v", ErrLoadFailed, err)
 	}
 	if err := l.run(ctx, []string{nftBin, "-f", p}, nftTimeout); err != nil {
-		return Receipt{}, l.fail(ctx, snap, fmt.Errorf("commit failed: %v", err))
+		return Receipt{}, l.failCommit(ctx, snap, err)
 	}
 	return Receipt{Before: snap, Path: p, Checked: true}, nil
 }
 
-// fail 把「原始错误 + 回滚结果」合成一个可判定的错误。
+// failCommit 把「提交失败 + 回滚结果」合成一个可判定的错误。
 //
 // 三种回滚结论必须能被区分（errors.Is 与错误串同时给出）：
 //   - 回滚成功 → ErrLoadFailed（"rolled back to snapshot"）
-//   - 没有可回滚的东西 → ErrLoadFailed（"nothing to roll back: ..."）
+//   - 没有可信基线（未观测）→ ErrLoadFailed + 明确说明「内核状态未知」，**不说已回滚**
 //   - 回滚失败 → ErrLoadFailed **与** ErrRollbackFailed 同时成立（errors.Join）
 //
 // 绝不把「回滚失败」说成「已回滚」：那会让上层以为内核回到了旧状态，而实际停在未知态。
-func (l *Loader) fail(ctx context.Context, snap Snapshot, orig error) error {
+func (l *Loader) failCommit(ctx context.Context, snap Snapshot, commitErr error) error {
 	rbErr := l.Restore(ctx, snap)
 	if rbErr != nil {
 		return errors.Join(
-			fmt.Errorf("%w: %v", ErrLoadFailed, orig),
+			fmt.Errorf("%w: commit failed: %v", ErrLoadFailed, commitErr),
 			fmt.Errorf("%w: %v", ErrRollbackFailed, rbErr),
 		)
 	}
 	switch {
-	case snap.Existed:
-		return fmt.Errorf("%w: %v (rolled back to snapshot)", ErrLoadFailed, orig)
+	case snap.replayable():
+		return fmt.Errorf("%w: commit failed: %v (rolled back to snapshot)", ErrLoadFailed, commitErr)
 	case snap.Unobserved:
-		return fmt.Errorf("%w: %v (no rollback: prior table state unobserved, restore skipped)", ErrLoadFailed, orig)
+		return fmt.Errorf("%w: commit failed: %v (no rollback: prior table state unobserved, kernel state unknown)",
+			ErrLoadFailed, commitErr)
 	default:
-		return fmt.Errorf("%w: %v (no rollback: table did not exist)", ErrLoadFailed, orig)
+		return fmt.Errorf("%w: commit failed: %v (rolled back: table did not exist before, deleted it)",
+			ErrLoadFailed, commitErr)
 	}
 }
 
-// Restore 把快照文本装回去。
+// Restore 把快照装回去，两步都走 Executor（审查裁定 C1）：
 //
-// 快照「未观测」或「表不存在」时**不做任何事**并返回 nil：硬猜一个状态再覆盖，可能把
-// 用户手工加的规则抹掉。调用方据 Snapshot 的字段在错误串里说明「为什么没有回滚」。
+//  1. `nft delete table inet fnosvpn` —— 先删掉当前（可能是半成品/新）的表。
+//     表本来就不存在时 stderr 会命中 "No such"/"does not exist"，按 ExpectAbsent 放过。
+//  2. `nft -f <snapshot>` —— 再装快照文本。Text 在**快照时刻**已被规范化成完整脚本
+//     （见 normalizeNftSnapshot），所以这一步是「创建并填充」而不是「向旧表追加」。
+//
+// 快照「未观测」时**不做任何事**并返回 nil：我们连现状是什么都不知道，删表就是盲操作。
+// 调用方据 Snapshot 字段在错误串里说明「为什么没有回滚」（见 failCommit / Apply）。
 func (l *Loader) Restore(ctx context.Context, snap Snapshot) error {
-	if !snap.Existed || strings.TrimSpace(snap.Text) == "" {
+	if snap.Unobserved {
+		return nil
+	}
+	if err := l.runExpectAbsent(ctx, []string{nftBin, "delete", "table", "inet", tableName}); err != nil {
+		return fmt.Errorf("delete table: %v", err)
+	}
+	if !snap.replayable() {
+		// 观测到「此前没有我们的表」：删掉即恢复原状，绝不喂一个空文件给 nft。
 		return nil
 	}
 	p := rollbackPath(l.runDir)
@@ -239,6 +323,25 @@ func (l *Loader) run(ctx context.Context, argv []string, timeout time.Duration) 
 		return fmt.Errorf("run %v: exit %d: stderr: %s", argv, res.ExitCode, stderrOrNone(res.Stderr))
 	}
 	return nil
+}
+
+// runExpectAbsent 执行一条「删的东西可能本来就不存在」的命令（当前只有 nft delete table）。
+//
+// 契约与 ApplyOps 的 ExpectAbsent 完全一致（同一组 stderr 判据）：只有 stderr 明确说
+// 「不存在」才放过；权限类（EPERM/EACCES）一律失败 —— 否则我们会在没删成功的情况下
+// 继续往下走，回滚把新表「恢复」成同一份内容，而旧规则仍在。
+func (l *Loader) runExpectAbsent(ctx context.Context, argv []string) error {
+	res, err := l.runRaw(ctx, argv, nftTimeout)
+	if err != nil {
+		return fmt.Errorf("run %v: %w", argv, err)
+	}
+	if res.ExitCode == 0 {
+		return nil
+	}
+	if absentStderr(res.Stderr) {
+		return nil // 本来就不存在：这就是想要的终态
+	}
+	return fmt.Errorf("run %v: exit %d: stderr: %s", argv, res.ExitCode, stderrOrNone(res.Stderr))
 }
 
 // stderrOrNone 返回原样的 stderr（仅去掉尾部换行），空则给占位串。

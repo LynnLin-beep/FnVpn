@@ -3,24 +3,46 @@ package netctl
 import (
 	"context"
 	"fmt"
+	"net/netip"
 	"strconv"
-	"strings"
 
 	"github.com/fnosvpn/fnosvpn/internal/exec"
 	"github.com/fnosvpn/fnosvpn/internal/policy"
 )
 
-// ListRules 读 `ip -4 rule show` 并解析成结构化条目。
+// ListRules 读现行 ip 规则并解析成 `policy.ExistingRule`（差量算法的输入形态）。
 //
 // 第二个返回值 = observed：false 表示没拿到真实观测（DryRun 未注入）。调用方**不得**把
-// observed=false 读成「一条规则都没有」—— 那会让差量把「未知」当成「空」，进而重复 add
-// （EEXIST）或在回滚时漏删。
+// observed=false 读成「一条规则都没有」—— Apply 在未观测时直接 fail-closed（见 apply.go）。
 func (l *Loader) ListRules(ctx context.Context) ([]policy.ExistingRule, bool, error) {
 	r, err := l.readRules(ctx)
 	if err != nil {
 		return nil, false, err
 	}
-	return r.Rules, r.Observed, nil
+	out := make([]policy.ExistingRule, 0, len(r.Rules))
+	for _, rec := range r.Rules {
+		out = append(out, rec.toExisting())
+	}
+	return out, r.Observed, nil
+}
+
+// toExisting 把结构化记录转成 policy 的差量输入形态（判据与 policy.ParseIPRules 一致）。
+//
+// 掩码不参与判定：`policy.MarkMatches` 只看高字节（「这个 mark 是不是我方的」是区间
+// 判断）；单条规则的精确选择器保留在 RuleRecord.Fwmark 里，回滚重放时原样使用。
+func (r RuleRecord) toExisting() policy.ExistingRule {
+	e := policy.ExistingRule{Prio: r.Priority, Table: r.Table, FromAll: r.From == "" || r.From == "all"}
+	if m, ok := parseFwmark(r.Fwmark); ok {
+		e.Mark, e.HasMark = m, true
+	}
+	if r.To != "" {
+		if p, err := netip.ParsePrefix(r.To); err == nil {
+			e.To, e.HasTo = p, true
+		} else if a, err := netip.ParseAddr(r.To); err == nil {
+			e.To, e.HasTo = netip.PrefixFrom(a, 32), true
+		}
+	}
+	return e
 }
 
 // ApplyOps 逐条执行 ip 命令（顺序即语义：policy.DiffRuleOps 已经保证「先删后加」）。
@@ -75,43 +97,55 @@ func applyOne(ctx context.Context, ex exec.Executor, op policy.IPOp) error {
 
 // 回滚路径用的 Kind 标签（policy 的 Kind 常量未导出；执行只看 Argv，Kind 仅用于日志）。
 const (
-	opRestoreRule     = "rollback-rule-add"
-	opRestoreRoute    = "rollback-route-replace"
-	opRestoreRouteDel = "rollback-route-del"
-	tableMainNumber   = 254 // `lookup main`
+	opRestoreRule   = "rollback-rule-add"
+	opRestoreRoute  = "rollback-route-replace"
+	tableMainNumber = 254 // `lookup main`
 )
 
-// restoreRuleOps 把快照里的**我方** ip 规则还原成「重新安装」的命令序列。
+// restoreRuleOps 把快照里的**我方**规则逐条重建成「重新安装」的命令（审查裁定 C4）。
 //
-// 只还原我方条目：快照里可能有 fnOS 自己的规则，重放它们既不是我们的职责，也可能
+// 结构化记录保证逐字段一致：priority / from / to / fwmark（含原样掩码）/ lookup。
+// 只重建我方条目：快照里可能有 fnOS 自己的规则，重放它们既不是我们的职责，也可能
 // 因为已存在而 EEXIST 失败（我们从未删过它们，本来就不需要恢复）。
-func restoreRuleOps(rules []policy.ExistingRule) []policy.IPOp {
+func restoreRuleOps(rules []RuleRecord) []policy.IPOp {
 	var ops []policy.IPOp
 	for _, r := range rules {
-		if !isOurRule(r) {
+		if !r.isOurs() {
 			continue
 		}
-		switch {
-		case r.HasMark && policy.MarkMatches(r.Mark):
-			ops = append(ops, policy.IPOp{Kind: opRestoreRule, Timeout: ipTimeout, Argv: []string{
-				ipBin, "-4", "rule", "add", "fwmark", policy.MarkSelector(r.Mark),
-				"lookup", strconv.Itoa(r.Table), "priority", strconv.Itoa(r.Prio)}})
-		case r.HasTo && r.Table == tableMainNumber && isOurPrio(r.Prio):
-			ops = append(ops, policy.IPOp{Kind: opRestoreRule, Timeout: ipTimeout, Argv: []string{
-				ipBin, "-4", "rule", "add", "to", r.To.String(),
-				"lookup", "main", "priority", strconv.Itoa(r.Prio)}})
-		}
+		ops = append(ops, policy.IPOp{Kind: opRestoreRule, Timeout: ipTimeout, Argv: r.replayArgv()})
 	}
 	return ops
 }
 
-// isOurRule 与 policy.isOurRule 同判据（那边未导出）：
-// mark 落在我方空间，或「to <前缀> lookup main」且优先级落在我们的守卫档位。
-func isOurRule(r policy.ExistingRule) bool {
-	if r.HasMark && policy.MarkMatches(r.Mark) {
-		return true
+// deleteRuleOps 产出「删掉现行我方规则」的命令（回滚第一步）。
+//
+// 复用 policy.DiffRuleOps(nil, current)：与正常收敛共用同一套「哪些规则算我方的」判据，
+// 两处各写一份判据迟早漂移（删不干净 = 残留规则指向已复原的表 = 黑洞）。
+func deleteRuleOps(current []policy.ExistingRule) []policy.IPOp {
+	return policy.DiffRuleOps(nil, current)
+}
+
+// restoreRouteOps 把快照里的路由表逐条重建成「重新安装」的命令。
+//
+// 每张已观测的表都会重放：dst / via / dev / src / metric 全保留（C4：只还原
+// `default dev` 会丢掉 `via`，把经网关的默认路由变成直连 —— 数据面直接断）。
+// 未观测的表不猜：宁可留一条新路由，也不删用户的东西。
+func restoreRouteOps(routes []TableRouteSnapshot) []policy.IPOp {
+	var ops []policy.IPOp
+	for _, rt := range routes {
+		if !rt.Observed {
+			continue
+		}
+		for _, rec := range rt.Routes {
+			r := rec
+			if r.Table == 0 {
+				r.Table = rt.Table
+			}
+			ops = append(ops, policy.IPOp{Kind: opRestoreRoute, Timeout: ipTimeout, Argv: r.replayArgv()})
+		}
 	}
-	return r.HasTo && r.Table == tableMainNumber && isOurPrio(r.Prio)
+	return ops
 }
 
 // isOurPrio 与 policy.isOurPrio 同判据：隧道规则 10001..10254、守卫 9900..9999。
@@ -125,51 +159,10 @@ func isOurPrio(p int) bool {
 	return p >= policy.GuardPrioBase && p < policy.RuleBase
 }
 
-// restoreRouteOps 把快照里的路由表还原成命令序列：快照有默认路由 → replace 回去；
-// 快照没有 → 把我们刚铺的那条删掉（ExpectAbsent，本来不存在也算收敛）。
-func restoreRouteOps(routes []TableRouteSnapshot) []policy.IPOp {
-	var ops []policy.IPOp
-	for _, rt := range routes {
-		if !rt.Observed {
-			continue // 未观测的表不猜：宁可留一条新路由，也不删用户的东西
-		}
-		if dev, ok := defaultRouteDev(rt.Text); ok {
-			ops = append(ops, policy.IPOp{Kind: opRestoreRoute, Timeout: ipTimeout, Argv: []string{
-				ipBin, "-4", "route", "replace", "default", "dev", dev,
-				"table", strconv.Itoa(rt.Table)}})
-			continue
-		}
-		ops = append(ops, policy.IPOp{Kind: opRestoreRouteDel, Timeout: ipTimeout, ExpectAbsent: true, Argv: []string{
-			ipBin, "-4", "route", "del", "default", "table", strconv.Itoa(rt.Table)}})
-	}
-	return ops
-}
-
-// defaultRouteDev 从 `ip route show table N` 的文本里取默认路由的出口设备。
-//
-// 只认第一行 default：我们的表里只有「每条隧道一条 default」，多出来的条目是别人插的，
-// 猜它们没有意义。解析不出 cs 就返回 ok=false（调用方按「没有默认路由」处理）。
-func defaultRouteDev(text string) (string, bool) {
-	for _, line := range strings.Split(text, "\n") {
-		f := strings.Fields(line)
-		if len(f) < 3 || f[0] != "default" {
-			continue
-		}
-		for i := 1; i+1 < len(f); i++ {
-			if f[i] == "dev" && f[i+1] != "" {
-				return f[i+1], true
-			}
-		}
-		return "", false
-	}
-	return "", false
-}
-
 // tablesFromOps 从「铺默认路由」的 op 里反解需要收藏/回滚的路由表号（升序去重）。
 //
-// 只认 `route replace ... table N`：`lookup main` 的守卫规则不产表，规则类 op 的表号
-// 虽然也是 1001+，但它指向的表与路由表是同一张（info: mark=0x5600|idx ↔ table=1000+idx），
-// 因此不重复收藏。
+// 只认 `route replace … table N`：`lookup main` 的守卫规则不产表；规则类 op 的 table
+// 与路由表是同一张（mark=0x5600|idx ↔ table=1000+idx），因此不重复收藏。
 func tablesFromOps(ops []policy.IPOp) []int {
 	var tables []int
 	for _, op := range ops {
@@ -186,4 +179,34 @@ func tablesFromOps(ops []policy.IPOp) []int {
 		}
 	}
 	return normTables(tables)
+}
+
+// marksFromOps 收集期望状态里所有 `fwmark` 选择器的 mark 值（升序去重）。
+//
+// 用途：管理面自检要**按每个已上线 idx 的 mark** 各查一次（审查裁定 C2）—— 只有带上
+// mark 的查询才会命中 fwmark 规则，不带 mark 的查询永远是恒真断言。
+func marksFromOps(ops []policy.IPOp) []uint32 {
+	seen := map[uint32]bool{}
+	var out []uint32
+	for _, op := range ops {
+		for i := 0; i+1 < len(op.Argv); i++ {
+			if op.Argv[i] != "fwmark" {
+				continue
+			}
+			if m, ok := parseFwmark(op.Argv[i+1]); ok && !seen[m] {
+				seen[m] = true
+				out = append(out, m)
+			}
+		}
+	}
+	sortUint32(out)
+	return out
+}
+
+func sortUint32(v []uint32) {
+	for i := 1; i < len(v); i++ {
+		for j := i; j > 0 && v[j] < v[j-1]; j-- {
+			v[j], v[j-1] = v[j-1], v[j]
+		}
+	}
 }

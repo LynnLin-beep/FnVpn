@@ -34,27 +34,22 @@ func fullApplyPlan() ApplyPlan {
 	}
 }
 
-// applyPreRules 是「首次装载前」的 ip 规则：只有系统条目，没有我方的守卫/打标规则。
-// 用独立常量而不是复用 nft_test 的 sampleIPRules：那份带一条我方守卫规则，会让差量
-// 把守卫当成「已经在位」而跳过 add，测不到那一步。
-const applyPreRules = "0:\tfrom all lookup local\n32766:\tfrom all lookup main\n"
-
-// injectHappyState 注入「变更前」的四项观测与两项自检通过输出。
+// injectHappyState 注入「变更前」的三项观测与两项自检通过输出（全部走 `-j` 结构化路径）。
 func injectHappyState(t *testing.T, ex *exec.DryRun) {
 	t.Helper()
 	ex.SetRunOutput([]string{"/usr/sbin/nft", "list", "table", "inet", "fnosvpn"},
 		exec.Result{Stdout: sampleNftList})
-	ex.SetRunOutput([]string{"/usr/sbin/ip", "-4", "rule", "show"},
-		exec.Result{Stdout: applyPreRules})
-	ex.SetRunOutput([]string{"/usr/sbin/ip", "-4", "route", "show", "table", "1001"},
-		exec.Result{Stdout: sampleRoute})
+	ex.SetRunOutput([]string{"/usr/sbin/ip", "-4", "-j", "rule", "show"},
+		exec.Result{Stdout: sampleRulesJSON})
+	ex.SetRunOutput([]string{"/usr/sbin/ip", "-4", "-j", "route", "show", "table", "1001"},
+		exec.Result{Stdout: sampleRoutesJSON})
 	ex.SetRunOutput([]string{"/usr/sbin/ip", "-4", "route", "get", "1.1.1.1", "mark", "0x5601"},
-		exec.Result{Stdout: goldenText(t, "route_get_ok.txt")})
-	ex.SetRunOutput([]string{"/usr/sbin/ip", "-4", "route", "get", "192.168.10.133"},
-		exec.Result{Stdout: "192.168.10.133 dev eth0 src 192.168.10.133 uid 0\n"})
+		exec.Result{Stdout: sampleRouteGetOK + "\n"})
+	ex.SetRunOutput([]string{"/usr/sbin/ip", "-4", "route", "get", "192.168.10.133", "mark", "0x5601"},
+		exec.Result{Stdout: sampleRouteGetMgmtOK + "\n"})
 }
 
-// 全序列黄金：快照 → 预检 → 装载 → ip 差量（先删后加）→ 路由自检 → 管理面自检。
+// 全序列黄金：快照 → 预检 → 装载 → ip 差量（先删后加）→ 路由自检 → 管理面自检（带 mark）。
 func TestApplySequenceFullGolden(t *testing.T) {
 	l, ex, _ := loader(t)
 	injectHappyState(t, ex)
@@ -69,12 +64,18 @@ func TestApplySequenceFullGolden(t *testing.T) {
 	if len(rcpt.Checks) != 2 || !rcpt.Checks[0].OK || !rcpt.Checks[1].OK {
 		t.Fatalf("checks: %+v", rcpt.Checks)
 	}
-	if rcpt.Snapshot.Nft.Text != sampleNftList {
-		t.Fatalf("snapshot nft text: %+v", rcpt.Snapshot.Nft)
+	if !rcpt.Checks[1].Observed || rcpt.Checks[1].Checked != 1 {
+		t.Fatalf("management check must really probe each online mark: %+v", rcpt.Checks[1])
+	}
+	if rcpt.RolledBack {
+		t.Fatal("success path must not claim a rollback")
+	}
+	if got := firstExecutableLine(rcpt.Snapshot.Nft.Text); got != "table inet fnosvpn {" {
+		t.Fatalf("snapshot must be a replayable script, got %q", got)
 	}
 }
 
-// 自检失败（走错接口）：返回 ROUTE_VERIFY_FAILED，并按快照回滚（先撤 ip 引流，再撤表）。
+// 自检失败（走错接口）：返回 ROUTE_VERIFY_FAILED，并回滚（先撤 ip 引流，再撤表）。
 func TestApplyRollsBackOnRouteVerifyFailure(t *testing.T) {
 	l, ex, _ := loader(t)
 	injectHappyState(t, ex)
@@ -87,6 +88,9 @@ func TestApplyRollsBackOnRouteVerifyFailure(t *testing.T) {
 	if errors.Is(err, ErrRollbackFailed) {
 		t.Fatalf("rollback must succeed here: %v", err)
 	}
+	if !rcpt.RolledBack {
+		t.Fatalf("all steps restored ⇒ RolledBack must be true: %+v", rcpt)
+	}
 	if !strings.Contains(err.Error(), "rolled back to snapshot") {
 		t.Fatalf("error must state the rollback outcome: %v", err)
 	}
@@ -96,26 +100,37 @@ func TestApplyRollsBackOnRouteVerifyFailure(t *testing.T) {
 	assertSequence(t, ex, "apply_sequence_route_verify_fail.txt")
 }
 
-// 管理面自检失败（管理地址被引流进隧道）同样必须回滚 —— 这条是「别把自己锁在门外」。
+// 管理面自检失败（该 mark 会把管理地址带进隧道）同样必须回滚 —— 「别把自己锁在门外」。
 func TestApplyRollsBackOnManagementFailure(t *testing.T) {
 	l, ex, _ := loader(t)
 	injectHappyState(t, ex)
-	ex.SetRunOutput([]string{"/usr/sbin/ip", "-4", "route", "get", "192.168.10.133"},
-		exec.Result{Stdout: "192.168.10.133 dev fnv-wg1 src 10.181.0.2 uid 0\n"})
-	_, err := l.Apply(context.Background(), fullApplyPlan())
+	ex.SetRunOutput([]string{"/usr/sbin/ip", "-4", "route", "get", "192.168.10.133", "mark", "0x5601"},
+		exec.Result{Stdout: "192.168.10.133 dev fnv-wg1 src 10.181.0.2 mark 0x5601 uid 0\n"})
+	rcpt, err := l.Apply(context.Background(), fullApplyPlan())
 	if !errors.Is(err, ErrRouteVerifyFailed) {
 		t.Fatalf("want ErrRouteVerifyFailed, got %v", err)
+	}
+	if !rcpt.RolledBack {
+		t.Fatalf("rollback must have happened: %+v", rcpt)
 	}
 	lines := runLines(ex)
 	if last := lines[len(lines)-1]; !strings.HasSuffix(last, ".rollback") {
 		t.Fatalf("nft restore must be the last command: %v", lines)
 	}
-	if !strings.Contains(err.Error(), "tunnel") {
-		t.Fatalf("error must name the tunnel: %v", err)
+	for _, want := range []string{"管理流量", "fnv-wg1"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Fatalf("error must explain the tunnel risk (%q): %v", want, err)
+		}
+	}
+	// C2 反回归：管理面自检**必须带 mark**，绝不能退回「不带 mark 的恒真查询」。
+	for _, line := range lines {
+		if strings.Contains(line, "route get 192.168.10.133") && !strings.Contains(line, " mark ") {
+			t.Fatalf("management check without mark is a vacuous assertion: %v", line)
+		}
 	}
 }
 
-// 回滚自身失败：ErrRollbackFailed 必须同时成立，且不许出现「已回滚」的假话。
+// 回滚自身失败：ErrRollbackFailed 必须同时成立，RolledBack=false，且不许出现「已回滚」。
 func TestApplyRollbackFailureIsMarked(t *testing.T) {
 	l, ex, _ := loader(t)
 	injectHappyState(t, ex)
@@ -123,16 +138,58 @@ func TestApplyRollbackFailureIsMarked(t *testing.T) {
 		exec.Result{Stdout: goldenText(t, "route_get_wrong_dev.txt")})
 	ex.SetRunOutput([]string{"/usr/sbin/nft", "-f", rulesetRollbackPath()},
 		exec.Result{ExitCode: 1, Stderr: "restore failed: device busy"})
-	_, err := l.Apply(context.Background(), fullApplyPlan())
+	rcpt, err := l.Apply(context.Background(), fullApplyPlan())
 	if !errors.Is(err, ErrRouteVerifyFailed) {
 		t.Fatalf("original error must stay detectable: %v", err)
 	}
 	if !errors.Is(err, ErrRollbackFailed) {
 		t.Fatalf("want ErrRollbackFailed too, got %v", err)
 	}
+	if rcpt.RolledBack {
+		t.Fatalf("RolledBack must be false when a restore step failed: %+v", rcpt)
+	}
 	if strings.Contains(err.Error(), "rolled back to snapshot") {
 		t.Fatalf("must not claim a successful rollback: %v", err)
 	}
+}
+
+// C4：回滚必须**逐字段**重建 —— `from <网段>` 与 `via/src/metric` 一个都不能丢。
+func TestApplyRollbackPreservesRuleAndRouteFields(t *testing.T) {
+	l, ex, _ := loader(t)
+	injectHappyState(t, ex)
+	// 变更前的现状：我方的打标规则带 from 网段；路由带 via + prefsrc + metric。
+	ex.SetRunOutput([]string{"/usr/sbin/ip", "-4", "-j", "rule", "show"}, exec.Result{Stdout: `[` +
+		`{"priority":0,"src":"all","table":"local"},` +
+		`{"priority":9900,"dst":"127.0.0.0/8","table":"main"},` +
+		`{"priority":10001,"src":"192.168.10.0/24","fwmark":"0x5601/0xffff","table":"1001"},` +
+		`{"priority":32766,"src":"all","table":"main"}]`})
+	ex.SetRunOutput([]string{"/usr/sbin/ip", "-4", "route", "get", "1.1.1.1", "mark", "0x5601"},
+		exec.Result{Stdout: goldenText(t, "route_get_wrong_dev.txt")})
+	if _, err := l.Apply(context.Background(), fullApplyPlan()); err == nil {
+		t.Fatal("want a verification failure")
+	}
+	got := runLines(ex)
+	for _, want := range []string{
+		// 删除仍按 priority 寻址（与掩码写法无关）。
+		"/usr/sbin/ip -4 rule del priority 10001",
+		// 重建保留 from 网段与**原样掩码**。
+		"/usr/sbin/ip -4 rule add from 192.168.10.0/24 fwmark 0x5601/0xffff lookup 1001 priority 10001",
+		// 路由重建保留 via/dev/src/metric。
+		"/usr/sbin/ip -4 route replace default via 10.0.0.1 dev fnv-wg0 src 10.181.0.2 metric 100 table 1001",
+	} {
+		if !containsLine(got, want) {
+			t.Fatalf("missing %q in rollback sequence:\n%s", want, strings.Join(got, "\n"))
+		}
+	}
+}
+
+func containsLine(lines []string, want string) bool {
+	for _, l := range lines {
+		if l == want {
+			return true
+		}
+	}
+	return false
 }
 
 // ip 收敛失败（如 EPERM）→ 回滚并报错；错误串必须带 argv 与 stderr。
@@ -141,12 +198,15 @@ func TestApplyRollsBackOnIPOpFailure(t *testing.T) {
 	injectHappyState(t, ex)
 	ex.SetRunOutput([]string{"/usr/sbin/ip", "-4", "rule", "add", "to", "127.0.0.0/8", "lookup", "main", "priority", "9900"},
 		exec.Result{ExitCode: 2, Stderr: "RTNETLINK answers: Operation not permitted"})
-	_, err := l.Apply(context.Background(), fullApplyPlan())
+	rcpt, err := l.Apply(context.Background(), fullApplyPlan())
 	if !errors.Is(err, ErrLoadFailed) {
 		t.Fatalf("want ErrLoadFailed, got %v", err)
 	}
 	if !strings.Contains(err.Error(), "Operation not permitted") {
 		t.Fatalf("stderr must be carried: %v", err)
+	}
+	if !rcpt.RolledBack {
+		t.Fatalf("want a successful rollback: %+v", rcpt)
 	}
 	lines := runLines(ex)
 	if last := lines[len(lines)-1]; !strings.HasSuffix(last, ".rollback") {
@@ -165,26 +225,25 @@ func TestApplyRejectsEmptyRuleset(t *testing.T) {
 	}
 }
 
-// 观测不到 ip 规则时不删残留，并如实标记 DiffObserved=false —— 不谎称「已收敛」。
-func TestApplyUnobservedDiffDoesNotClaimConvergence(t *testing.T) {
+// C5：读不到现状 ⇒ STATE_UNOBSERVED，且在**下发任何变更命令之前**拒绝。
+func TestApplyFailsClosedWhenStateUnobserved(t *testing.T) {
 	l, ex, _ := loader(t)
 	ex.SetRunOutput([]string{"/usr/sbin/nft", "list", "table", "inet", "fnosvpn"},
 		exec.Result{Stdout: sampleNftList})
 	rcpt, err := l.Apply(context.Background(), fullApplyPlan())
-	if err != nil {
-		t.Fatal(err)
+	if !errors.Is(err, ErrStateUnobserved) {
+		t.Fatalf("want ErrStateUnobserved, got %v", err)
 	}
-	if rcpt.DiffObserved {
-		t.Fatalf("must not claim a verified diff: %+v", rcpt)
+	if !strings.Contains(err.Error(), "STATE_UNOBSERVED") && !strings.Contains(err.Error(), "拒绝在未知状态上叠加") {
+		t.Fatalf("error must explain the refusal: %v", err)
+	}
+	if rcpt.RolledBack {
+		t.Fatalf("nothing was applied, so nothing was rolled back: %+v", rcpt)
 	}
 	for _, line := range runLines(ex) {
-		if strings.Contains(line, "rule") && strings.Contains(line, "del") {
-			t.Fatalf("unobserved diff must never delete rules: %v", runLines(ex))
-		}
-	}
-	for _, c := range rcpt.Checks {
-		if c.OK || c.Observed {
-			t.Fatalf("unobserved checks must not pass: %+v", rcpt.Checks)
+		if strings.Contains(line, "nft -f") || strings.Contains(line, "nft -c") ||
+			strings.Contains(line, "rule add") || strings.Contains(line, "route replace") {
+			t.Fatalf("fail-closed must not run mutation commands: %v", runLines(ex))
 		}
 	}
 }
@@ -193,7 +252,7 @@ func TestApplyUnobservedDiffDoesNotClaimConvergence(t *testing.T) {
 func TestApplyConvergedNoRuleChurn(t *testing.T) {
 	l, ex, _ := loader(t)
 	injectHappyState(t, ex)
-	ex.SetRunOutput([]string{"/usr/sbin/ip", "-4", "rule", "show"}, exec.Result{Stdout: convergedRules})
+	ex.SetRunOutput([]string{"/usr/sbin/ip", "-4", "-j", "rule", "show"}, exec.Result{Stdout: convergedRulesJSON})
 	rcpt, err := l.Apply(context.Background(), fullApplyPlan())
 	if err != nil {
 		t.Fatal(err)
@@ -208,10 +267,10 @@ func TestApplyConvergedNoRuleChurn(t *testing.T) {
 	}
 }
 
-const convergedRules = "0:\tfrom all lookup local\n" +
-	"9900:\tfrom all to 127.0.0.0/8 lookup main\n" +
-	"10001:\tfrom all fwmark 0x5601/0xffff lookup 1001\n" +
-	"32766:\tfrom all lookup main\n"
+const convergedRulesJSON = `[{"priority":0,"src":"all","table":"local"},` +
+	`{"priority":9900,"dst":"127.0.0.0/8","table":"main"},` +
+	`{"priority":10001,"fwmark":"0x5601/0xffff","table":"1001"},` +
+	`{"priority":32766,"src":"all","table":"main"}]`
 
 // ExpectAbsent 契约：**同时**匹配 stderr 才放过删除类失败；权限类一律失败。
 func TestApplyOpsExpectAbsentContract(t *testing.T) {
@@ -273,19 +332,28 @@ func TestApplyOpsStopsAtFirstFailure(t *testing.T) {
 	}
 }
 
-// ListRules：observed 与「一条都没有」必须分开。
+// ListRules：observed 与「一条都没有」必须分开；结构化路径要保留 from。
 func TestListRulesObservedAndUnobserved(t *testing.T) {
 	l, ex, _ := loader(t)
 	if _, observed, err := l.ListRules(context.Background()); err != nil || observed {
 		t.Fatalf("dry-run without injection: observed=%v err=%v", observed, err)
 	}
-	ex.SetRunOutput([]string{"/usr/sbin/ip", "-4", "rule", "show"},
-		exec.Result{Stdout: "10001:\tfrom all fwmark 0x5601/0xffff lookup 1001\n"})
+	ex.SetRunOutput([]string{"/usr/sbin/ip", "-4", "-j", "rule", "show"},
+		exec.Result{Stdout: `[{"priority":10001,"src":"192.168.10.0/24","fwmark":"0x5601/0xffff","table":"1001"}]`})
 	rules, observed, err := l.ListRules(context.Background())
 	if err != nil || !observed || len(rules) != 1 {
 		t.Fatalf("rules=%+v observed=%v err=%v", rules, observed, err)
 	}
-	if rules[0].Prio != 10001 || rules[0].Mark != 0x5601 || rules[0].Table != 1001 {
+	if rules[0].Prio != 10001 || rules[0].Mark != 0x5601 || rules[0].Table != 1001 || rules[0].FromAll {
 		t.Fatalf("%+v", rules[0])
+	}
+}
+
+// marksFromOps：管理面自检的候选 mark 必须来自「已上线」的 fwmark 规则。
+func TestMarksFromOps(t *testing.T) {
+	got := marksFromOps(append(testOps(), policy.IPOp{Argv: []string{
+		"/usr/sbin/ip", "-4", "rule", "add", "fwmark", "0x5603/0xffff", "lookup", "1003", "priority", "10003"}}))
+	if len(got) != 2 || got[0] != 0x5601 || got[1] != 0x5603 {
+		t.Fatalf("got %v", got)
 	}
 }

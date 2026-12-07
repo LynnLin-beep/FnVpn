@@ -17,9 +17,19 @@ const sample = "table inet fnosvpn {\n\tchain mark_out {\n\t}\n}\n"
 const testRunDir = "/var/lib/fnosvpn/run"
 
 const (
+	// sampleNftList 是 `nft list table inet fnosvpn` 的真实输出形态（也正是可重放脚本的主体）。
 	sampleNftList = "table inet fnosvpn {\n\tchain mark_out {\n\t}\n}\n"
-	sampleIPRules = "0:\tfrom all lookup local\n9900:\tfrom all to 127.0.0.0/8 lookup main\n32766:\tfrom all lookup main\n"
-	sampleRoute   = "default dev fnv-wg0 table 1001\n"
+
+	// 变更前的 ip 规则（JSON 形态）：只有系统条目，没有我方的守卫/打标规则。
+	sampleRulesJSON = `[{"priority":0,"src":"all","table":"local"},` +
+		`{"priority":32766,"src":"all","table":"main"}]`
+
+	// 变更前我方表 1001 的路由（JSON 形态，带 via/prefsrc/metric —— 回滚必须逐字段还原）。
+	sampleRoutesJSON = `[{"dst":"default","gateway":"10.0.0.1","dev":"fnv-wg0",` +
+		`"prefsrc":"10.181.0.2","metric":100,"table":1001}]`
+
+	sampleRouteGetOK     = "1.1.1.1 dev fnv-wg1 table 1001 src 10.181.0.2 mark 0x5601 uid 0"
+	sampleRouteGetMgmtOK = "local 192.168.10.133 dev lo table local src 192.168.10.133 uid 0"
 )
 
 // loader 构造一个快照目录落在 DryRun 影子根之内的装载器：
@@ -61,17 +71,27 @@ func assertSequence(t *testing.T, ex *exec.DryRun, golden string) {
 	}
 }
 
+// firstExecutableLine 返回脚本里第一条非注释、非空行（nft 会跳过 # 注释与空行）。
+func firstExecutableLine(script string) string {
+	for _, ln := range strings.Split(script, "\n") {
+		t := strings.TrimSpace(ln)
+		if t == "" || strings.HasPrefix(t, "#") {
+			continue
+		}
+		return t
+	}
+	return ""
+}
+
 // 装载必须恰好三条命令：快照(list) → 预检(-c -f) → 装载(-f)，且顺序固定。
 func TestLoadOrderAndAtomicy(t *testing.T) {
 	l, ex, root := loader(t)
-	// 第一次 list 表示「表不存在」。
 	ex.SetRunOutput([]string{"/usr/sbin/nft", "list", "table", "inet", "fnosvpn"},
 		exec.Result{ExitCode: 1, Stderr: "No such file or directory"})
 	if _, err := l.Load(context.Background(), sample); err != nil {
 		t.Fatal(err)
 	}
 	assertSequence(t, ex, "apply_sequence_nft_ok.txt")
-	// 规则集文本落盘在影子根下（DryRun），且内容逐字节一致。
 	var written bool
 	for _, r := range ex.Records() {
 		if r.Kind == "write" && r.Path == RulesetPath(testRunDir) {
@@ -83,8 +103,7 @@ func TestLoadOrderAndAtomicy(t *testing.T) {
 	}
 }
 
-// 成功路径不得产生多余命令（黄金文件已经覆盖三种，这里是"零多余"的直接断言）：
-// 一次装载 = list + check + commit，没有 rollback、没有 ip 操作。
+// 成功路径不得产生多余命令：一次装载 = list + check + commit，没有 rollback、没有 delete。
 func TestLoadSuccessHasNoExtraCommands(t *testing.T) {
 	l, ex, _ := loader(t)
 	ex.SetRunOutput([]string{"/usr/sbin/nft", "list", "table", "inet", "fnosvpn"},
@@ -103,13 +122,13 @@ func TestLoadSuccessHasNoExtraCommands(t *testing.T) {
 		t.Fatalf("want exactly 3 commands, got %d: %v", got, runLines(ex))
 	}
 	for _, line := range runLines(ex) {
-		if strings.Contains(line, ".rollback") {
-			t.Fatalf("success path must not issue rollback: %v", runLines(ex))
+		if strings.Contains(line, ".rollback") || strings.Contains(line, "delete table") {
+			t.Fatalf("success path must not issue rollback/delete: %v", runLines(ex))
 		}
 	}
 }
 
-// 规则集内容必须逐字节落到 ruleset.nft（DropRun 的影子路径 = root + 原绝对路径）。
+// 规则集内容必须逐字节落到 ruleset.nft（DryRun 的影子路径 = root + 原绝对路径）。
 func TestLoadWritesRulesetBytes(t *testing.T) {
 	l, ex, root := loader(t)
 	ex.SetRunOutput([]string{"/usr/sbin/nft", "list", "table", "inet", "fnosvpn"},
@@ -126,36 +145,49 @@ func TestLoadWritesRulesetBytes(t *testing.T) {
 	}
 }
 
-// 预检失败 → 不装载；表本来不存在 ⇒ 没有可回滚的东西（错误串必须说清，不谎称已回滚）。
-func TestLoadStopsWhenCheckFails(t *testing.T) {
+// 预检失败 → 不回滚、不提交；错误串带 `precheck failed` 前缀与完整 stderr（C3）。
+func TestLoadPrecheckFailureDoesNotRollBack(t *testing.T) {
 	l, ex, _ := loader(t)
 	ex.SetRunOutput([]string{"/usr/sbin/nft", "list", "table", "inet", "fnosvpn"},
 		exec.Result{ExitCode: 1, Stderr: "No such file or directory"})
 	ex.SetRunOutput([]string{"/usr/sbin/nft", "-c", "-f", RulesetPath(testRunDir)},
-		exec.Result{ExitCode: 1, Stderr: "syntax error"})
+		exec.Result{ExitCode: 1, Stderr: "syntax error\n  line 3: unexpected '}'"})
 	_, err := l.Load(context.Background(), sample)
 	if !errors.Is(err, ErrLoadFailed) {
 		t.Fatalf("want ErrLoadFailed, got %v", err)
 	}
-	if !strings.Contains(err.Error(), "syntax error") {
-		t.Fatalf("check stderr must be carried verbatim: %v", err)
+	if !strings.Contains(err.Error(), "precheck failed") {
+		t.Fatalf("error must be prefixed with `precheck failed`: %v", err)
 	}
-	if !strings.Contains(err.Error(), "no rollback") {
-		t.Fatalf("error must state that nothing was rolled back: %v", err)
+	if !strings.Contains(err.Error(), "line 3: unexpected") {
+		t.Fatalf("check stderr must be carried verbatim (no truncation): %v", err)
 	}
 	if errors.Is(err, ErrRollbackFailed) {
-		t.Fatalf("must not claim a failed rollback: %v", err)
+		t.Fatalf("a failed precheck must not report a rollback: %v", err)
 	}
 	assertSequence(t, ex, "apply_sequence_nft_check_fail_absent.txt")
 }
 
-// 预检失败但这个表**原本存在** ⇒ 依然按快照回滚（契约：任何一步失败都按快照恢复）。
-func TestLoadRollsBackAfterCheckFailureWhenTableExisted(t *testing.T) {
+// 预检失败即使表**原本存在**也不回滚：内核从未被触碰（C3，覆盖旧行为）。
+func TestLoadPrecheckFailureNeverRollsBackEvenIfTableExisted(t *testing.T) {
 	l, ex, _ := loader(t)
 	ex.SetRunOutput([]string{"/usr/sbin/nft", "list", "table", "inet", "fnosvpn"},
 		exec.Result{Stdout: sampleNftList})
 	ex.SetRunOutput([]string{"/usr/sbin/nft", "-c", "-f", RulesetPath(testRunDir)},
 		exec.Result{ExitCode: 1, Stderr: "syntax error"})
+	if _, err := l.Load(context.Background(), sample); !errors.Is(err, ErrLoadFailed) {
+		t.Fatalf("got %v", err)
+	}
+	assertSequence(t, ex, "apply_sequence_nft_check_fail_absent.txt")
+}
+
+// 提交失败 → 先 `nft delete table` 再 `nft -f <快照脚本>`（C1：两步，都走 Executor）。
+func TestLoadRollsBackWithSnapshot(t *testing.T) {
+	l, ex, _ := loader(t)
+	ex.SetRunOutput([]string{"/usr/sbin/nft", "list", "table", "inet", "fnosvpn"},
+		exec.Result{Stdout: sampleNftList})
+	ex.SetRunOutput([]string{"/usr/sbin/nft", "-f", RulesetPath(testRunDir)},
+		exec.Result{ExitCode: 1, Stderr: "boom"})
 	_, err := l.Load(context.Background(), sample)
 	if !errors.Is(err, ErrLoadFailed) {
 		t.Fatalf("got %v", err)
@@ -163,20 +195,68 @@ func TestLoadRollsBackAfterCheckFailureWhenTableExisted(t *testing.T) {
 	if !strings.Contains(err.Error(), "rolled back to snapshot") {
 		t.Fatalf("error must say it rolled back: %v", err)
 	}
-	assertSequence(t, ex, "apply_sequence_nft_check_fail_rollback.txt")
+	assertSequence(t, ex, "apply_sequence_nft_load_fail_rollback.txt")
 }
 
-// 装载失败 → 用快照文本回滚（`nft -f` 一份恢复文件，绝不重装那份坏文件）。
-func TestLoadRollsBackWithSnapshot(t *testing.T) {
-	l, ex, _ := loader(t)
+// 快照脚本必须能在「表已存在」时重放：先 delete 再 load，缺一不可（C1）。
+func TestRollbackScriptIsReplayableAfterDelete(t *testing.T) {
+	l, ex, root := loader(t)
 	ex.SetRunOutput([]string{"/usr/sbin/nft", "list", "table", "inet", "fnosvpn"},
 		exec.Result{Stdout: sampleNftList})
 	ex.SetRunOutput([]string{"/usr/sbin/nft", "-f", RulesetPath(testRunDir)},
 		exec.Result{ExitCode: 1, Stderr: "boom"})
 	if _, err := l.Load(context.Background(), sample); !errors.Is(err, ErrLoadFailed) {
-		t.Fatalf("got %v", err)
+		t.Fatal(err)
 	}
-	assertSequence(t, ex, "apply_sequence_nft_load_fail_rollback.txt")
+	// 回滚脚本：首个有效行就是表声明（不是 `add`/空片段），且带来源注释头。
+	b, err := os.ReadFile(filepath.Join(root, "var", "lib", "fnosvpn", "run", "ruleset.nft.rollback"))
+	if err != nil {
+		t.Fatalf("rollback script: %v", err)
+	}
+	script := string(b)
+	if !strings.HasPrefix(script, "# fnosvpn rollback snapshot") {
+		t.Fatalf("rollback script must carry a provenance header:\n%s", script)
+	}
+	if got := firstExecutableLine(script); got != "table inet fnosvpn {" {
+		t.Fatalf("first executable line = %q, want %q:\n%s", got, "table inet fnosvpn {", script)
+	}
+	// 注释头里的 replay 说明会提到 delete table；这里只校验**可执行行**不含 delete。
+	for _, ln := range strings.Split(script, "\n") {
+		tok := strings.TrimSpace(ln)
+		if tok == "" || strings.HasPrefix(tok, "#") {
+			continue
+		}
+		if strings.HasPrefix(tok, "delete ") {
+			t.Fatalf("snapshot script must not delete (delete is step 1, separately):\n%s", script)
+		}
+	}
+}
+
+// 快照「此前没有我们的表」时，回滚只执行 delete table（ExpectAbsent），不喂空文件（C1③）。
+func TestRestoreDeletesTableWhenSnapshotAbsent(t *testing.T) {
+	l, ex, root := loader(t)
+	if err := l.Restore(context.Background(), Snapshot{Existed: false}); err != nil {
+		t.Fatal(err)
+	}
+	assertSequence(t, ex, "apply_sequence_restore_absent.txt")
+	for _, r := range ex.Records() {
+		if r.Kind == "write" {
+			t.Fatalf("absent snapshot must not write a replay file: %+v", r)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(root, "var", "lib", "fnosvpn", "run", "ruleset.nft.rollback")); err == nil {
+		t.Fatal("absent snapshot must not produce a replay file")
+	}
+}
+
+// delete table 的 ExpectAbsent 同样必须匹配 stderr：权限类失败不许当「已删除」。
+func TestRestoreDeleteTablePermissionDeniedFails(t *testing.T) {
+	l, ex, _ := loader(t)
+	ex.SetRunOutput([]string{"/usr/sbin/nft", "delete", "table", "inet", "fnosvpn"},
+		exec.Result{ExitCode: 1, Stderr: "Error: Could not process rule: Operation not permitted"})
+	if err := l.Restore(context.Background(), Snapshot{Existed: false}); err == nil {
+		t.Fatal("EPERM on delete table must be an error, not a silent success")
+	}
 }
 
 // 回滚失败必须**单独标记**（ErrRollbackFailed 同时成立），绝不谎称已回滚。
@@ -235,7 +315,25 @@ func TestSnapshotPermissionDeniedIsUnobserved(t *testing.T) {
 	}
 }
 
-// 未观测的快照 ⇒ Restore 什么都不做（硬猜一个状态再覆盖会抹掉用户的规则）。
+// 输出拿到但拼不出可重放脚本（首行不是我们的表声明）⇒ 未观测（C1：不可重放不是基线）。
+func TestSnapshotNonReplayableOutputIsUnobserved(t *testing.T) {
+	l, ex, _ := loader(t)
+	ex.SetRunOutput([]string{"/usr/sbin/nft", "list", "table", "inet", "fnosvpn"},
+		exec.Result{Stdout: "No, this is not a ruleset\n"})
+	snap, err := l.Snapshot(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if snap.Existed || !snap.Unobserved {
+		t.Fatalf("non-replayable output must be unobserved: %+v", snap)
+	}
+	// 原始输出仍要留存（审计/排障用），但它**不能**被当成可重放脚本。
+	if snap.Raw != "No, this is not a ruleset\n" || snap.Text != "" {
+		t.Fatalf("raw text must be kept for audit, Text must stay empty: %+v", snap)
+	}
+}
+
+// 未观测的快照 ⇒ Restore 什么都不做（盲删表是危险操作）。
 func TestRestoreSkipsUnobservedSnapshot(t *testing.T) {
 	l, ex, _ := loader(t)
 	if err := l.Restore(context.Background(), Snapshot{Unobserved: true}); err != nil {
@@ -246,16 +344,10 @@ func TestRestoreSkipsUnobservedSnapshot(t *testing.T) {
 	}
 }
 
-// 快照状态：nft 文本 + ip 规则 + 我方路由表，三样都要落盘到**注入的**目录。
+// 快照状态：nft 脚本 + ip 规则（结构化 JSON）+ 我方路由表，三样都要落盘到**注入的**目录。
 func TestSnapshotStateWritesInjectedDir(t *testing.T) {
 	l, ex, root := loader(t)
-	ex.SetRunOutput([]string{"/usr/sbin/nft", "list", "table", "inet", "fnosvpn"},
-		exec.Result{Stdout: sampleNftList})
-	ex.SetRunOutput([]string{"/usr/sbin/ip", "-4", "rule", "show"}, exec.Result{Stdout: sampleIPRules})
-	for _, table := range []string{"1001", "1002"} {
-		ex.SetRunOutput([]string{"/usr/sbin/ip", "-4", "route", "show", "table", table},
-			exec.Result{Stdout: strings.ReplaceAll(sampleRoute, "1001", table)})
-	}
+	injectSnapshotReads(t, ex)
 	// 表号乱序 + 重复，验证归一（升序去重）后命令顺序稳定。
 	snap, err := l.SnapshotState(context.Background(), []int{1002, 1001, 1001})
 	if err != nil {
@@ -264,28 +356,57 @@ func TestSnapshotStateWritesInjectedDir(t *testing.T) {
 	if !snap.Observed() {
 		t.Fatalf("all inputs injected, state must be observed: %+v", snap)
 	}
-	if !snap.Nft.Existed || !snap.Rules.Observed {
+	if !snap.Nft.Existed || !snap.Rules.Observed || !snap.Rules.JSON {
 		t.Fatalf("snapshot: %+v", snap)
 	}
-	if n := len(snap.Rules.Rules); n == 0 {
-		t.Fatalf("ip rules must be parsed: %+v", snap.Rules)
+	if len(snap.Rules.Rules) != 2 {
+		t.Fatalf("ip rules must be parsed: %+v", snap.Rules.Rules)
 	}
 	assertSequence(t, ex, "apply_sequence_snapshot_ok.txt")
 
 	dir := filepath.Join(root, "snap")
-	for name, want := range map[string]string{
-		"nft.txt":        sampleNftList,
-		"iprule.txt":     sampleIPRules,
-		"route-1001.txt": "default dev fnv-wg0 table 1001\n",
-		"route-1002.txt": "default dev fnv-wg0 table 1002\n",
-	} {
-		b, err := os.ReadFile(filepath.Join(dir, name))
-		if err != nil {
-			t.Fatalf("snapshot file %s: %v", name, err)
-		}
-		if string(b) != want {
-			t.Fatalf("%s: got %q want %q", name, b, want)
-		}
+	nft, err := os.ReadFile(filepath.Join(dir, "nft.txt"))
+	if err != nil {
+		t.Fatalf("nft.txt: %v", err)
+	}
+	// 快照落盘的是**可重放脚本**：首个有效行是表声明，原样输出不会被直接喂给 nft。
+	if got := firstExecutableLine(string(nft)); got != "table inet fnosvpn {" {
+		t.Fatalf("nft.txt first executable line = %q", got)
+	}
+	if got := readFile(t, RulesSnapFileJSON(dir)); got != sampleRulesJSON {
+		t.Fatalf("rules.json = %q", got)
+	}
+	if got := readFile(t, RouteSnapFileJSON(dir, 1001)); got != `[{"dst":"default","dev":"fnv-wg0","table":1001}]` {
+		t.Fatalf("routes-1001.json = %q", got)
+	}
+	if _, err := os.Stat(RouteSnapFileJSON(dir, 1002)); err != nil {
+		t.Fatalf("routes-1002.json: %v", err)
+	}
+	// 结构化路径不该留下文本快照（否则会让人以为走了回退）。
+	if _, err := os.Stat(RulesSnapFileText(dir)); err == nil {
+		t.Fatal("JSON path must not also write rules.txt")
+	}
+}
+
+func readFile(t *testing.T, path string) string {
+	t.Helper()
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("%s: %v", path, err)
+	}
+	return string(b)
+}
+
+// injectSnapshotReads 注入「变更前」的三项观测（全部走 `-j` 结构化路径）。
+func injectSnapshotReads(t *testing.T, ex *exec.DryRun) {
+	t.Helper()
+	ex.SetRunOutput([]string{"/usr/sbin/nft", "list", "table", "inet", "fnosvpn"},
+		exec.Result{Stdout: sampleNftList})
+	ex.SetRunOutput([]string{"/usr/sbin/ip", "-4", "-j", "rule", "show"},
+		exec.Result{Stdout: sampleRulesJSON})
+	for _, table := range []string{"1001", "1002"} {
+		ex.SetRunOutput([]string{"/usr/sbin/ip", "-4", "-j", "route", "show", "table", table},
+			exec.Result{Stdout: `[{"dst":"default","dev":"fnv-wg0","table":` + table + `}]`})
 	}
 }
 
@@ -316,9 +437,40 @@ func TestSnapshotStateUnobservedWritesNothing(t *testing.T) {
 // ip rule show 非零退出（且不是「不存在」）⇒ fail-closed：读不到现状就不许继续变更。
 func TestSnapshotStateFailsClosedWhenRuleShowFails(t *testing.T) {
 	l, ex, _ := loader(t)
+	ex.SetRunOutput([]string{"/usr/sbin/ip", "-4", "-j", "rule", "show"},
+		exec.Result{ExitCode: 2, Stderr: "Option \"-j\" is unknown"})
 	ex.SetRunOutput([]string{"/usr/sbin/ip", "-4", "rule", "show"},
 		exec.Result{ExitCode: 2, Stderr: "RTNETLINK answers: Operation not permitted"})
 	if _, err := l.SnapshotState(context.Background(), nil); !errors.Is(err, ErrLoadFailed) {
 		t.Fatalf("want ErrLoadFailed, got %v", err)
+	}
+}
+
+// `-j` 不可用 ⇒ 回退文本解析，并在快照上标注 Fallback（字段可能不全，不许静默）。
+func TestRulesTextFallbackIsMarked(t *testing.T) {
+	l, ex, root := loader(t)
+	ex.SetRunOutput([]string{"/usr/sbin/nft", "list", "table", "inet", "fnosvpn"},
+		exec.Result{ExitCode: 1, Stderr: "No such file or directory"})
+	ex.SetRunOutput([]string{"/usr/sbin/ip", "-4", "-j", "rule", "show"},
+		exec.Result{ExitCode: 2, Stderr: `Option "-j" is unknown`})
+	ex.SetRunOutput([]string{"/usr/sbin/ip", "-4", "rule", "show"},
+		exec.Result{Stdout: "10001:\tfrom 192.168.10.0/24 fwmark 0x5601/0xffff lookup 1001\n"})
+	snap, err := l.SnapshotState(context.Background(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !snap.Rules.Observed || !snap.Rules.Fallback || snap.Rules.JSON {
+		t.Fatalf("fallback must be marked: %+v", snap.Rules)
+	}
+	if len(snap.Rules.Rules) != 1 || snap.Rules.Rules[0].From != "192.168.10.0/24" {
+		t.Fatalf("text fallback must keep `from`: %+v", snap.Rules.Rules)
+	}
+	if _, err := os.Stat(RulesSnapFileText(filepath.Join(root, "snap"))); err != nil {
+		t.Fatalf("fallback snapshot must be written as rules.txt: %v", err)
+	}
+	// 回退路径的风险必须能被上层看见（不许静默降级）。
+	risks := snap.Risks()
+	if len(risks) != 1 || !strings.Contains(risks[0], "ip -j unavailable") {
+		t.Fatalf("fallback risk must be reported: %v", risks)
 	}
 }

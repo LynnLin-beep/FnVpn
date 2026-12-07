@@ -4,9 +4,11 @@ import (
 	"context"
 	"errors"
 	"net/netip"
+	"strings"
 	"testing"
 
 	"github.com/fnosvpn/fnosvpn/internal/exec"
+	"github.com/fnosvpn/fnosvpn/internal/policy"
 )
 
 func TestVerifyRouteParsesDev(t *testing.T) {
@@ -47,21 +49,6 @@ func TestVerifyRouteUnobservedIsNotPass(t *testing.T) {
 	}
 	if chk.Observed || chk.OK {
 		t.Fatalf("unobserved must not pass: %+v", chk)
-	}
-}
-
-// 管理面自检：`ip route get <mgmt>` 命中任何 fnv-* 都算失败。
-func TestVerifyManagementRejectsTunnelDev(t *testing.T) {
-	ex := exec.NewDryRun(t.TempDir())
-	ex.SetRunOutput([]string{"/usr/sbin/ip", "-4", "route", "get", "192.168.10.133"},
-		exec.Result{Stdout: "192.168.10.133 dev fnv-wg1 src 10.181.0.2 uid 0\n"})
-	if _, err := VerifyManagement(context.Background(), ex, netip.MustParseAddr("192.168.10.133")); err == nil {
-		t.Fatal("management hit a tunnel dev — must fail")
-	}
-	ex.SetRunOutput([]string{"/usr/sbin/ip", "-4", "route", "get", "192.168.10.133"},
-		exec.Result{Stdout: "192.168.10.133 dev eth0 src 192.168.10.133 uid 0\n"})
-	if chk, err := VerifyManagement(context.Background(), ex, netip.MustParseAddr("192.168.10.133")); err != nil || !chk.OK {
-		t.Fatalf("%+v %v", chk, err)
 	}
 }
 
@@ -121,14 +108,113 @@ func TestVerifyRouteRejectsIPv6(t *testing.T) {
 	}
 }
 
-// 未观测时管理面自检也不算通过（但不算失败）。
-func TestVerifyManagementUnobservedIsNotPass(t *testing.T) {
+// 管理面自检（C2）：带该 mark 时命中 fnv-* 隧道 ⇒ 失败。
+func TestVerifyManagementRejectsTunnelDev(t *testing.T) {
 	ex := exec.NewDryRun(t.TempDir())
-	chk, err := VerifyManagement(context.Background(), ex, netip.MustParseAddr("192.168.10.133"))
+	mgmt := netip.MustParseAddr("192.168.10.133")
+	ex.SetRunOutput([]string{"/usr/sbin/ip", "-4", "route", "get", "192.168.10.133", "mark", "0x5601"},
+		exec.Result{Stdout: "192.168.10.133 dev fnv-wg1 src 10.181.0.2 mark 0x5601 uid 0\n"})
+	chk, err := VerifyManagement(context.Background(), ex, mgmt, []uint32{0x5601})
+	if err == nil {
+		t.Fatal("management hit a tunnel dev — must fail")
+	}
+	if !errors.Is(err, ErrRouteVerifyFailed) {
+		t.Fatalf("want ErrRouteVerifyFailed, got %v", err)
+	}
+	if chk.OK || !chk.Observed || chk.Iface != "fnv-wg1" {
+		t.Fatalf("%+v", chk)
+	}
+	if !strings.Contains(err.Error(), "管理流量") || !strings.Contains(err.Error(), "隧道") {
+		t.Fatalf("detail must explain the tunnel risk: %v", err)
+	}
+}
+
+// 管理面自检：命中 lo / local 表 ⇒ 通过（本机地址不经隧道）。
+func TestVerifyManagementPassesOnLocalLo(t *testing.T) {
+	ex := exec.NewDryRun(t.TempDir())
+	mgmt := netip.MustParseAddr("192.168.10.133")
+	ex.SetRunOutput([]string{"/usr/sbin/ip", "-4", "route", "get", "192.168.10.133", "mark", "0x5601"},
+		exec.Result{Stdout: "local 192.168.10.133 dev lo table local src 192.168.10.133 uid 0\n"})
+	chk, err := VerifyManagement(context.Background(), ex, mgmt, []uint32{0x5601})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if chk.Observed || chk.OK {
+	if !chk.OK || !chk.Observed || chk.Iface != "lo" || chk.Table != 255 {
+		t.Fatalf("%+v", chk)
+	}
+}
+
+// C2 反回归：管理面自检的命令行必须**真的带 mark**（不带 mark 是恒真断言）。
+func TestVerifyManagementAlwaysCarriesMark(t *testing.T) {
+	ex := exec.NewDryRun(t.TempDir())
+	mgmt := netip.MustParseAddr("192.168.10.133")
+	ex.SetRunOutput([]string{"/usr/sbin/ip", "-4", "route", "get", "192.168.10.133", "mark", "0x5601"},
+		exec.Result{Stdout: sampleRouteGetMgmtOK + "\n"})
+	ex.SetRunOutput([]string{"/usr/sbin/ip", "-4", "route", "get", "192.168.10.133", "mark", "0x5603"},
+		exec.Result{Stdout: sampleRouteGetMgmtOK + "\n"})
+	if _, err := VerifyManagement(context.Background(), ex, mgmt, []uint32{0x5601, 0x5603}); err != nil {
+		t.Fatal(err)
+	}
+	lines := runLines(ex)
+	if len(lines) != 2 {
+		t.Fatalf("want one probe per online mark, got %v", lines)
+	}
+	for _, line := range lines {
+		if !strings.Contains(line, " mark 0x56") {
+			t.Fatalf("management probe must carry a mark: %v", line)
+		}
+		if strings.Contains(line, "192.168.10.133") && !strings.Contains(line, " mark ") {
+			t.Fatalf("unmarked management probe is vacuous: %v", line)
+		}
+	}
+}
+
+// 没有任何已上线隧道 ⇒ 空真（Vacuous），不是「查过没问题」，且一条命令都不发。
+func TestVerifyManagementVacuousWithoutMarks(t *testing.T) {
+	ex := exec.NewDryRun(t.TempDir())
+	chk, err := VerifyManagement(context.Background(), ex, netip.MustParseAddr("192.168.10.133"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !chk.Vacuous || !chk.OK || chk.Observed || chk.Checked != 0 {
+		t.Fatalf("%+v", chk)
+	}
+	if got := runLines(ex); len(got) != 0 {
+		t.Fatalf("vacuous check must not run commands: %v", got)
+	}
+}
+
+// 未观测时管理面自检也不算通过（但不算失败）。
+func TestVerifyManagementUnobservedIsNotPass(t *testing.T) {
+	ex := exec.NewDryRun(t.TempDir())
+	chk, err := VerifyManagement(context.Background(), ex, netip.MustParseAddr("192.168.10.133"), []uint32{0x5601})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if chk.Observed || chk.OK || chk.Vacuous {
 		t.Fatalf("unobserved management check must not pass: %+v", chk)
+	}
+}
+
+// 超过 8 个 mark 时等距抽样，并如实标记 Sampled（未抽到的不许当成验证过）。
+func TestVerifyManagementSamplesAtMostEightMarks(t *testing.T) {
+	ex := exec.NewDryRun(t.TempDir())
+	marks := make([]uint32, 0, 12)
+	for i := 1; i <= 12; i++ {
+		marks = append(marks, 0x5600|uint32(i))
+	}
+	for _, m := range marks {
+		ex.SetRunOutput([]string{"/usr/sbin/ip", "-4", "route", "get", "192.168.10.133", "mark", policy.MarkString(m)},
+			exec.Result{Stdout: sampleRouteGetMgmtOK + "\n"})
+	}
+	chk, err := VerifyManagement(context.Background(), ex, netip.MustParseAddr("192.168.10.133"), marks)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if chk.Checked != maxMgmtMarkProbes {
+		t.Fatalf("want %d probes, got %d", maxMgmtMarkProbes, chk.Checked)
+	}
+	if !chk.Sampled || chk.Total != 12 {
+		t.Fatalf("sampling must be reported: %+v", chk)
 	}
 }

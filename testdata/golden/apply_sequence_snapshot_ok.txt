@@ -1,4 +1,4 @@
 /usr/sbin/nft list table inet fnosvpn
-/usr/sbin/ip -4 rule show
-/usr/sbin/ip -4 route show table 1001
-/usr/sbin/ip -4 route show table 1002
+/usr/sbin/ip -4 -j rule show
+/usr/sbin/ip -4 -j route show table 1001
+/usr/sbin/ip -4 -j route show table 1002

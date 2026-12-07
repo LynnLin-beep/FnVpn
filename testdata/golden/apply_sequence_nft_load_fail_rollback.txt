@@ -1,4 +1,5 @@
 /usr/sbin/nft list table inet fnosvpn
 /usr/sbin/nft -c -f /var/lib/fnosvpn/run/ruleset.nft
 /usr/sbin/nft -f /var/lib/fnosvpn/run/ruleset.nft
+/usr/sbin/nft delete table inet fnosvpn
 /usr/sbin/nft -f /var/lib/fnosvpn/run/ruleset.nft.rollback

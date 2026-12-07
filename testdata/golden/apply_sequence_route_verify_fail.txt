@@ -1,12 +1,13 @@
 /usr/sbin/nft list table inet fnosvpn
-/usr/sbin/ip -4 rule show
-/usr/sbin/ip -4 route show table 1001
+/usr/sbin/ip -4 -j rule show
+/usr/sbin/ip -4 -j route show table 1001
 /usr/sbin/nft -c -f /var/lib/fnosvpn/run/ruleset.nft
 /usr/sbin/nft -f /var/lib/fnosvpn/run/ruleset.nft
 /usr/sbin/ip -4 rule add to 127.0.0.0/8 lookup main priority 9900
 /usr/sbin/ip -4 route replace default dev fnv-wg1 table 1001
 /usr/sbin/ip -4 rule add fwmark 0x5601/0xffff lookup 1001 priority 10001
 /usr/sbin/ip -4 route get 1.1.1.1 mark 0x5601
-/usr/sbin/ip -4 rule show
-/usr/sbin/ip -4 route replace default dev fnv-wg0 table 1001
+/usr/sbin/ip -4 -j rule show
+/usr/sbin/ip -4 route replace default via 10.0.0.1 dev fnv-wg0 src 10.181.0.2 metric 100 table 1001
+/usr/sbin/nft delete table inet fnosvpn
 /usr/sbin/nft -f /var/lib/fnosvpn/run/ruleset.nft.rollback
