@@ -19,6 +19,9 @@ var (
 	// ErrDuplicatePolicy：同一个 policy ID 出现两次。两个同名集合会让 `nft -f`
 	// 直接语法错，整表装载失败 —— 必须在编译层就断，而不是在装载层炸。
 	ErrDuplicatePolicy = errors.New("policy: duplicate policy id")
+	// ErrGuardOverflow：管理面目标集超过守卫优先级的档位数（9900..9915）。
+	// 超出就会与隧道规则（10001+）抢优先级，管理面可能被带进隧道 → 拒绝编译。
+	ErrGuardOverflow = errors.New("policy: too many management prefixes for guard priorities")
 )
 
 const (
@@ -134,6 +137,10 @@ type hopChoice struct {
 //     （转发流量没有 socket，放进去只会误伤全部转发流量）。
 func Compile(in CompileInput) (Ruleset, error) {
 	rs := Ruleset{Generation: in.Generation, Guard: in.Guard}
+	if n := len(guardPrefixes(in.Guard)); n > maxGuardPrefixes {
+		return Ruleset{}, fmt.Errorf("%w: %d prefixes, guard priorities %d..%d",
+			ErrGuardOverflow, n, GuardPrioBase, GuardPrioBase+maxGuardPrefixes-1)
+	}
 	tuns, err := tunnelIndex(in.Tunnels)
 	if err != nil {
 		return Ruleset{}, err

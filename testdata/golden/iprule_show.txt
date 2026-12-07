@@ -1,0 +1,4 @@
+0:	from all lookup local
+9900:	from all to 127.0.0.0/8 lookup main
+10003:	from all fwmark 0x5603 lookup 1003
+32766:	from all lookup main

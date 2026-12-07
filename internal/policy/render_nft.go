@@ -2,7 +2,6 @@ package policy
 
 import (
 	"fmt"
-	"net/netip"
 	"strings"
 )
 
@@ -26,11 +25,10 @@ func RenderNft(rs Ruleset) (string, error) {
 	b.WriteString("table inet fnosvpn {\n")
 
 	// 管理面集合恒定存在（即便没有任何策略）：guard 规则要靠它。
-	// 回环前缀在这里再合并一次（复用 MgmtLoopbackPrefix，不写字面量）：
+	// 元素由 guardPrefixes 给出（恒含回环，与 ip rule 守卫同一来源）：
 	// NewGuard 已经保证含回环，但 Guard 也可能是零值/外部拼装，渲染层不能假设。
-	mgmt := MergePrefixes(append(append([]netip.Prefix{}, rs.Guard.Prefixes...), MgmtLoopbackPrefix()))
 	fmt.Fprintf(&b, "\tset fnv_mgmt {\n\t\ttype ipv4_addr\n\t\tflags interval\n\t\telements = { %s }\n\t}\n",
-		strings.Join(PrefixStrings(mgmt), ", "))
+		strings.Join(PrefixStrings(guardPrefixes(rs.Guard)), ", "))
 	for _, s := range rs.Sets {
 		if len(s.Elements) == 0 {
 			continue

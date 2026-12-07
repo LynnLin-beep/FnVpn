@@ -25,6 +25,20 @@ var mgmtLoopback = netip.MustParsePrefix("127.0.0.0/8")
 // MgmtLoopbackPrefix 返回管理面回环前缀（Task 6 渲染 guard 链豁免时要用同一个值）。
 func MgmtLoopbackPrefix() netip.Prefix { return mgmtLoopback }
 
+// maxGuardPrefixes 是守卫规则的数量上限：守卫优先级 9900..9915 必须严格小于 10001，
+// 否则隧道规则（10001..10254）会和守卫抢同一个优先级 —— 谁先匹配谁定路由，
+// 管理面可能因此被带进隧道。越过上限由 Compile 直接拒绝（见 ErrGuardOverflow）。
+const maxGuardPrefixes = 16
+
+// guardPrefixes 返回归一后的管理面目标集，**恒含回环**。
+//
+// nft 的 @fnv_mgmt 与 ip rule 的守卫规则都必须用这一个函数：两处各写一份
+// "Guard.Prefixes + 127.0.0.0/8" 的合并逻辑，迟早有一处忘了加回环，
+// 而回环自连是 boot_guard 的检查项。
+func guardPrefixes(g Guard) []netip.Prefix {
+	return MergePrefixes(append(append([]netip.Prefix{}, g.Prefixes...), MgmtLoopbackPrefix()))
+}
+
 // GuardExemptPort 返回"管理面豁免"要用的端口（0 → 8099）。
 //
 // 编译期守卫（本文件）与运行期 guard 链（Task 6）必须用**同一个**端口来源：
