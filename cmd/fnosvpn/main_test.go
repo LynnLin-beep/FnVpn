@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"strings"
 	"testing"
+
+	"github.com/fnosvpn/fnosvpn/internal/pki"
 )
 
 func TestVersionString(t *testing.T) {
@@ -87,4 +89,79 @@ func TestRun(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestRunGenkeyPrintsKeyPair 锁定 genkey 的流向契约：
+// 密钥只走 stdout（含私钥），stderr 必须为空——stderr 会进日志。
+// 断言失败时**绝不回显 stdout**：那里面有私钥。
+func TestRunGenkeyPrintsKeyPair(t *testing.T) {
+	var stdout, stderr bytes.Buffer
+	if code := run([]string{"genkey"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("genkey exit = %d, want 0 (stderr length=%d)", code, stderr.Len())
+	}
+	if stderr.Len() != 0 {
+		t.Fatalf("genkey must not write to stderr (got %d bytes)", stderr.Len())
+	}
+	lines := strings.Split(strings.TrimRight(stdout.String(), "\n"), "\n")
+	if len(lines) != 2 {
+		t.Fatalf("genkey must print exactly 2 lines, got %d", len(lines))
+	}
+	priv, ok := cutPrefix(strings.TrimSpace(lines[0]), "private:")
+	if !ok {
+		t.Fatal("first line must start with \"private: \"")
+	}
+	pub, ok := cutPrefix(strings.TrimSpace(lines[1]), "public:")
+	if !ok {
+		t.Fatal("second line must start with \"public: \"")
+	}
+	priv, pub = strings.TrimSpace(priv), strings.TrimSpace(pub)
+	if err := pki.ValidateKey(priv); err != nil {
+		t.Fatal("printed private key is not a valid WireGuard key shape")
+	}
+	if err := pki.ValidateKey(pub); err != nil {
+		t.Fatal("printed public key is not a valid WireGuard key shape")
+	}
+	derived, err := pki.PublicFromPrivate(priv)
+	if err != nil {
+		t.Fatal("printed private key cannot be derived")
+	}
+	if derived != pub {
+		t.Fatal("printed public key does not match the printed private key")
+	}
+}
+
+// TestRunGenkeyPubOnly 锁定 --pub：只打印一行公钥，且不泄漏私钥。
+func TestRunGenkeyPubOnly(t *testing.T) {
+	var stdout, stderr bytes.Buffer
+	if code := run([]string{"genkey", "--pub"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("genkey --pub exit = %d, want 0", code)
+	}
+	if stderr.Len() != 0 || strings.Contains(stdout.String(), "private:") {
+		t.Fatal("genkey --pub must print only the public key on stdout")
+	}
+	out := strings.TrimRight(stdout.String(), "\n")
+	if strings.Contains(out, "\n") {
+		t.Fatalf("genkey --pub must print a single line, got %d lines", strings.Count(out, "\n")+1)
+	}
+	if err := pki.ValidateKey(out); err != nil {
+		t.Fatal("genkey --pub output is not a valid WireGuard key shape")
+	}
+}
+
+// TestRunGenkeyRejectsUnknownOption 未知选项必须退出 2，并且不打印任何密钥。
+func TestRunGenkeyRejectsUnknownOption(t *testing.T) {
+	var stdout, stderr bytes.Buffer
+	if code := run([]string{"genkey", "--secret"}, &stdout, &stderr); code != 2 {
+		t.Fatalf("genkey --secret exit = %d, want 2", code)
+	}
+	if !strings.Contains(stderr.String(), "unknown option") {
+		t.Fatal("stderr must explain the unknown option")
+	}
+	if stdout.Len() != 0 {
+		t.Fatal("rejected genkey must not print key material")
+	}
+}
+
+func cutPrefix(s, prefix string) (string, bool) {
+	return strings.CutPrefix(s, prefix)
 }

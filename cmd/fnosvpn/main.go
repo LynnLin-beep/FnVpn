@@ -4,8 +4,10 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"strings"
 
 	"github.com/fnosvpn/fnosvpn/internal/config"
+	"github.com/fnosvpn/fnosvpn/internal/pki"
 )
 
 // version 由 -ldflags "-X main.version=..." 覆盖。
@@ -15,6 +17,7 @@ func versionString() string { return version }
 
 const usageText = `usage:
   fnosvpn serve [flags]   启动服务（真实接线见后续任务）
+  fnosvpn genkey [--pub]  生成一对 WireGuard 密钥（--pub 只打印公钥）
   fnosvpn version         打印版本
 
 serve flags:
@@ -50,6 +53,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 		_ = cfg // 后续任务接线
 		fmt.Fprintln(stderr, "serve: not implemented yet")
 		return 1
+	case "genkey":
+		return runGenkey(args[1:], stdout, stderr)
 	default:
 		fmt.Fprintf(stderr, "fnosvpn: unknown command %q\n", args[0])
 		usage(stderr)
@@ -58,3 +63,31 @@ func run(args []string, stdout, stderr io.Writer) int {
 }
 
 func main() { os.Exit(run(os.Args[1:], os.Stdout, os.Stderr)) }
+
+// runGenkey 实现 `fnosvpn genkey [--pub]`。
+//
+// 密钥只写 stdout（终端/管道，由用户自己决定去向），永不写 stderr：
+// stderr 会进日志。错误消息里也不回显密钥内容。
+func runGenkey(args []string, stdout, stderr io.Writer) int {
+	pubOnly := false
+	switch {
+	case len(args) == 0:
+	case len(args) == 1 && args[0] == "--pub":
+		pubOnly = true
+	default:
+		fmt.Fprintf(stderr, "genkey: unknown option %q\n", strings.Join(args, " "))
+		usage(stderr)
+		return 2
+	}
+	priv, pub, err := pki.GenerateKeyPair()
+	if err != nil {
+		fmt.Fprintf(stderr, "genkey: %v\n", err)
+		return 1
+	}
+	if pubOnly {
+		fmt.Fprintln(stdout, pub)
+		return 0
+	}
+	fmt.Fprintf(stdout, "private: %s\npublic:  %s\n", priv, pub)
+	return 0
+}
