@@ -3,6 +3,7 @@ package probe
 import (
 	"context"
 	"io/fs"
+	"strings"
 	"testing"
 
 	"github.com/fnosvpn/fnosvpn/internal/exec"
@@ -141,23 +142,42 @@ func (s stubExec) Run(ctx context.Context, cmd exec.Command) (exec.Result, error
 	return s.res, s.err
 }
 
-// TestLiveEmptyDumpIsAbsent 记录 Live 语义：`wg show <iface> dump` 对不存在的接口
-// 会以非零退出码结束并给空输出。空输出 + 非零退出码是「观测到不存在」，
-// 因此不置 Unobserved（Unobserved 只描述 DryRun 下拿不到真实观测的场景）。
-func TestLiveEmptyDumpIsAbsent(t *testing.T) {
-	p := NewWireGuard(stubExec{mode: exec.ModeLive, res: exec.Result{ExitCode: 1}})
+// TestLiveNonZeroExitIsUnobserved 覆盖 I3：非零退出码 = 我们没有可信观测。
+// wg 未安装 / 权限不足 / 内核模块不可读都会落到这里，绝不能报「观测到不存在」。
+func TestLiveNonZeroExitIsUnobserved(t *testing.T) {
+	p := NewWireGuard(stubExec{mode: exec.ModeLive, res: exec.Result{
+		ExitCode: 1,
+		Stderr:   "Unable to access interface: Operation not permitted\n",
+	}})
 	st, err := p.Collect(context.Background(), "fnv-wg1")
-	if err != nil {
-		t.Fatal(err)
+	if err == nil {
+		t.Fatal("non-zero exit must return an error, not a fake 'absent'")
 	}
-	if st.Simulated {
-		t.Fatal("live probe must not be simulated")
+	if !st.Unobserved || st.Present || st.Simulated {
+		t.Fatalf("non-zero exit status: %+v", st)
 	}
-	if st.Unobserved {
-		t.Fatal("live failure is an observation, not an unobserved dry-run")
+	if st.Iface != "fnv-wg1" || st.CollectedAt.IsZero() {
+		t.Fatalf("status metadata: %+v", st)
 	}
-	if st.Present {
-		t.Fatal("empty dump in live mode means absent")
+	if !strings.Contains(err.Error(), "Operation not permitted") {
+		t.Fatalf("error should carry a stderr summary: %v", err)
+	}
+}
+
+// TestNonZeroExitDoesNotLeakStdout 是 I3 的安全半边：错误信息只取 stderr。
+// stdout 里可能有 `wg show … dump` 的 interface 行（含私钥），绝不能进错误链。
+func TestNonZeroExitDoesNotLeakStdout(t *testing.T) {
+	p := NewWireGuard(stubExec{mode: exec.ModeLive, res: exec.Result{
+		ExitCode: 2,
+		Stdout:   "SECRET-PRIVATE-KEY\n",
+		Stderr:   "boom",
+	}})
+	_, err := p.Collect(context.Background(), "fnv-wg1")
+	if err == nil {
+		t.Fatal("non-zero exit must return an error")
+	}
+	if strings.Contains(err.Error(), "SECRET-PRIVATE-KEY") {
+		t.Fatalf("error must not quote stdout: %v", err)
 	}
 }
 

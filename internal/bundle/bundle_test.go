@@ -3,6 +3,7 @@ package bundle
 import (
 	"archive/zip"
 	"bytes"
+	"errors"
 	"io"
 	"strings"
 	"testing"
@@ -172,5 +173,64 @@ func TestClientBundlePNGEntryIsPNG(t *testing.T) {
 	}
 	if !bytes.HasPrefix(b, []byte{0x89, 'P', 'N', 'G'}) {
 		t.Fatalf("png entry is not a png (%d bytes)", len(b))
+	}
+}
+
+// TestQRPNGSizeBounds 覆盖 M1：size 的语义写死在这里。
+//   - size <= 0（含 0 与负数）→ 用默认值，不报错；
+//   - 正数但不在 [MinQRSize, MaxQRSize] → ErrBadSize。
+func TestQRPNGSizeBounds(t *testing.T) {
+	for _, size := range []int{0, -1, -4096, MinQRSize, 256, MaxQRSize} {
+		if _, err := QRPNG("payload", size); err != nil {
+			t.Fatalf("size %d must be accepted: %v", size, err)
+		}
+	}
+	for _, size := range []int{1, 63, MaxQRSize + 1, 100000} {
+		if _, err := QRPNG("payload", size); !errors.Is(err, ErrBadSize) {
+			t.Fatalf("size %d must be rejected with ErrBadSize, got %v", size, err)
+		}
+	}
+}
+
+// TestClientBundleNameEdgeCases 覆盖 I4：名字以点结尾/只有点/全是分隔符/为空时，
+// 拼上扩展名后**不得**再生出 `..`，也不得出现 `/`、`\`，且条目名非空。
+func TestClientBundleNameEdgeCases(t *testing.T) {
+	profiles := []string{".", "a.", "..", "a/b", "../../etc", "", "   ", "...", `..\..`}
+	for _, profile := range profiles {
+		for _, peer := range []string{"p", ".", "..", ""} {
+			z, err := ClientBundle(BundleInput{
+				ProfileName: profile, PeerName: peer,
+				ConfText: "[Interface]\nPrivateKey = secret\n",
+			})
+			if err != nil {
+				t.Fatalf("profile %q peer %q: %v", profile, peer, err)
+			}
+			r, err := zip.NewReader(bytes.NewReader(z), int64(len(z)))
+			if err != nil {
+				t.Fatalf("profile %q peer %q: %v", profile, peer, err)
+			}
+			if len(r.File) != 3 {
+				t.Fatalf("profile %q peer %q: entries = %d, want 3", profile, peer, len(r.File))
+			}
+			seen := map[string]bool{}
+			for _, f := range r.File {
+				if f.Name == "" {
+					t.Fatalf("profile %q peer %q: empty entry name", profile, peer)
+				}
+				if strings.ContainsAny(f.Name, `/\`) {
+					t.Fatalf("profile %q peer %q: entry %q has a path separator", profile, peer, f.Name)
+				}
+				if strings.Contains(f.Name, "..") {
+					t.Fatalf("profile %q peer %q: entry %q re-created ..", profile, peer, f.Name)
+				}
+				if strings.ContainsAny(f.Name, "\x00\n\r") {
+					t.Fatalf("profile %q peer %q: entry %q has a control char", profile, peer, f.Name)
+				}
+				if seen[f.Name] {
+					t.Fatalf("profile %q peer %q: duplicate entry %q", profile, peer, f.Name)
+				}
+				seen[f.Name] = true
+			}
+		}
 	}
 }
