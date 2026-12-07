@@ -201,10 +201,12 @@ type Command struct {
     Env      []string          // 白名单键
     Timeout  time.Duration
     Stdin    []byte
-    BindTo   string            // 可选：SO_BINDTODEVICE 绑定的接口（探测用）
 }
 ```
 
+- `BindTo` 曾计划放在 `Command` 里，**已移除**（2026-12-07，P2 实现期发现与事实冲突）：
+  `SO_BINDTODEVICE` 是 **socket 选项**而非进程属性，无法给子进程设置。健康探测的接口
+  绑定落在 `internal/netctl.Dialer`（socket 层）；探测不经过 `Executor`，因为它只读观测。
 - `Live`：真执行。
 - `DryRun`：记录为 `RecordedChange`，写入 `--exec-root` 指定的影子根目录，供测试断言；探针在 DryRun 下由**意图推导**状态并附 `simulated=true`。
 - 命令白名单（硬编码）：`ip`、`nft`、`wg`、`wg-quick`、`openvpn`、`swanctl`、`ipsec`、`sysctl`、`modprobe`、`dnsmasq`、`resolvectl`、`kill`（仅限本进程树 pid）。**拒绝**任何 `sh -c`、管道、重定向。
@@ -427,7 +429,7 @@ table inet fnosvpn {
   chain mark_out {                                          # 本机出向流量打标
     type route hook output priority mangle; policy accept;
     # 按 policy 顺序求值，命中即 mark + return
-    meta l4proto tcp tcp dport 51413 socket cgroupv2 level 3 "system.slice/qbittorrent.service" meta mark set 0x5601 return
+    meta l4proto tcp tcp dport 51413 socket cgroupv2 level 2 "system.slice/qbittorrent.service" meta mark set 0x5601 return
     ip daddr @fnv_dst_10 meta mark set 0x5602 return
     ...
   }
@@ -448,6 +450,9 @@ table inet fnosvpn {
   }
 }
 ```
+
+> `level` 必须等于 cgroup 路径的**分量数**（示例 2 段 → 正确写法 `level 2`）；且
+> `socket cgroupv2` 只在 `output` 钩子可用，转发链（prerouting）无法按进程匹配。
 
 - **原子更新**：整表写临时文件 → `nft -f` 一次装载（nft 自身保证同一事务内原子替换），绝不逐条 `nft add` 造成中间态。
 - **不 flush 他人表**：仅 `table inet fnosvpn`。
