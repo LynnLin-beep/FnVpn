@@ -172,17 +172,6 @@ func hasDefaultRoute(recs []RouteRecord) bool {
 	return false
 }
 
-// isOurPrio 与 policy.isOurPrio 同判据：隧道规则 10001..10254、守卫 9900..9999。
-//
-// 守卫上界用 RuleBase（而不是 9915 这类魔法数）：9900..9999 与 10001.. 不相交，
-// 且「守卫必须严格小于第一条隧道规则」这个不变式在这里是显然的。
-func isOurPrio(p int) bool {
-	if p >= policy.RuleBase+policy.MinIdx && p <= policy.RuleBase+policy.MaxIdx {
-		return true
-	}
-	return p >= policy.GuardPrioBase && p < policy.RuleBase
-}
-
 // tablesFromOps 从「铺默认路由」的 op 里反解需要收藏/回滚的路由表号（升序去重）。
 //
 // 只认 `route replace … table N`：`lookup main` 的守卫规则不产表；规则类 op 的 table

@@ -913,6 +913,10 @@ func (e *Engine) inputs(ctx context.Context) ([]*policy.Policy, []policy.Tunnel,
 // Masquerade 由 spec.NoMasquerade 决定，见 C2）。State 与 inputs 都必须走这里 ——
 // 早先 State 只读 TunnelSource，装配层给 ProfileSource 时观测面就看不到任何隧道，
 // 等于把 T13 的价值归零。
+//
+// PeerSource 也在这里消费：服务端实例的 AllowedIPs 由它的对端决定（F2 的探测可达性
+// 检查需要这份输入）。对端读失败**不**让计划失败 —— 站点冲突门禁与策略编译各自会
+// 报出真正的原因；这里退化成"可达集未知"，不会把一次读库抖动放大成整表不可用。
 func (e *Engine) tunnelSet(ctx context.Context) ([]policy.Tunnel, []domain.Issue, error) {
 	if e.d.TunnelSource != nil {
 		tunnels, err := e.d.TunnelSource(ctx)
@@ -925,7 +929,15 @@ func (e *Engine) tunnelSet(ctx context.Context) ([]policy.Tunnel, []domain.Issue
 	if err != nil {
 		return nil, nil, err
 	}
-	tunnels, issues := ProjectTunnels(profiles, e.d.TunnelUp)
+	var peers []domain.Peer
+	if e.d.PeerSource != nil {
+		if list, perr := e.d.PeerSource(ctx); perr == nil {
+			peers = list
+		} else {
+			e.d.Logger.Warn("routing: 读取对端失败（AllowedIPs 可达性本次不判定）", "error", perr)
+		}
+	}
+	tunnels, issues := ProjectTunnelsWithPeers(profiles, peers, e.d.TunnelUp)
 	return tunnels, issues, nil
 }
 

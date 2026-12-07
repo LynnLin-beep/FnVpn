@@ -280,10 +280,19 @@ func (f *invFixture) ranContains(sub string) []string {
 	return out
 }
 
-// createProfile 建一个服务端实例。
+// createProfile 建一个服务端实例，并把它置为**启用**。
+//
+// F1 之后策略路由只投影启用实例（未启用 = 没有应当存在的接口，不得铺路由）。
+// POST /profiles 建出来的是 draft（enabled=false），而本文件的用例要的是
+// "一条在跑的隧道"，所以这里直接置位 —— 刻意不走 /enable 的 apply 流程：
+// 那会真的跑一遍命令，把被测的编译/装载语义掩盖掉。
 func (f *invFixture) createProfile(name string) createResp {
 	f.t.Helper()
-	return mustCreateProfile(f.t, f.h, f.hdr(), name)
+	cr := mustCreateProfile(f.t, f.h, f.hdr(), name)
+	if err := f.st.SetProfileEnabled(context.Background(), cr.ID, true); err != nil {
+		f.t.Fatalf("enable profile: %v", err)
+	}
+	return cr
 }
 
 // createPolicy 建一条策略，返回 (id, plan_hash)。

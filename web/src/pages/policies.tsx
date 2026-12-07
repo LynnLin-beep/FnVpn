@@ -1,6 +1,6 @@
 import { useEffect, useState } from "preact/hooks";
 import * as api from "../api";
-import { applyBlockReason, applyReady, refreshPlanAfterStale, useRoutingGate } from "../gate";
+import { applyBlockReason, applyReady, previewedHashAfterPreview, refreshPlanAfterStale, useRoutingGate } from "../gate";
 import { Action, Badge, ErrorBox, Notice, ReadOnlyHint } from "../ui";
 import { useSession } from "../session";
 import {
@@ -83,6 +83,9 @@ export function Policies() {
   // previewedHash 记录"最近一次**成功预览**的哈希"（审查 F2）：
   // 应用的前置条件是它 === hash。列表顶层的 plan_hash 不算 —— 用户没看过那份规则集。
   const [previewedHash, setPreviewedHash] = useState("");
+  // dirty = 编辑器里有**未保存**的改动（F4）。它参与 applyReady 的判定：
+  // 带未保存 override 的预览 hash 与库里的规则集不是同一份，用它 apply 必然 409。
+  const [dirty, setDirty] = useState(false);
   const [err, setErr] = useState<api.ApiError | null>(null);
   const [notice, setNotice] = useState("");
   const [busy, setBusy] = useState(false);
@@ -112,6 +115,7 @@ export function Policies() {
     setPreview(null);
     setGlobalPreview(null);
     setPreviewedHash("");
+    setDirty(false);
     setNotice("");
     setErr(null);
   }
@@ -121,12 +125,14 @@ export function Policies() {
     setPreview(null);
     setGlobalPreview(null);
     setPreviewedHash("");
+    setDirty(false);
     setNotice("");
     setErr(null);
   }
 
   function patch(fn: (f: PolicyForm) => PolicyForm) {
     setForm((cur) => (cur ? fn(cur) : cur));
+    setDirty(true);
   }
 
   // doPreview 预览"表单里这份（未必保存过的）配置"。
@@ -162,8 +168,14 @@ export function Policies() {
         return null;
       }
       setHash(fresh);
-      setPreviewedHash(fresh);
-      setNotice(`已生成预览（哈希 ${fresh.slice(0, 12)}…）：确认规则集后再点应用。`);
+      // F4：预览照常可用（用户要看到改完的效果），但**有未保存编辑时不得**把它
+      // 当成应用凭据 —— 那份 hash 对应的是 override，不是库里的规则集。
+      setPreviewedHash(previewedHashAfterPreview({ dirty, hash: fresh }));
+      setNotice(
+        dirty
+          ? "预览包含未保存改动，应用前请先保存：保存后需要重新预览一次。"
+          : `已生成预览（哈希 ${fresh.slice(0, 12)}…）：确认规则集后再点应用。`,
+      );
       return fresh;
     } catch (e) {
       setErr(api.toApiError(e));
@@ -184,7 +196,9 @@ export function Policies() {
       setPreview(saved);
       setGlobalPreview(null);
       // 保存**不算**预览（F2）：用户还没看过这份规则集，必须显式点一次预览才能应用。
+      // 同时清掉"未保存"标记（F4）：库与表单已经一致，下一次预览的 hash 才是可应用的。
       setPreviewedHash("");
+      setDirty(false);
       setForm({ ...form, id: saved.id });
       setNotice(
         `已保存到库（仍未生效）。下一步请点「预览」看一眼规则集（哈希 ${(saved.plan_hash ?? "").slice(0, 12)}…），确认后再应用。`,
@@ -203,7 +217,7 @@ export function Policies() {
     setNotice("");
     try {
       // F2：前置条件是"当前 hash 来自一次成功的预览"，不是"hash 非空"。
-      const ready = applyReady({ previewedHash, currentHash: hash });
+      const ready = applyReady({ previewedHash, currentHash: hash, dirty });
       if (!ready.ok) {
         setNotice(ready.reason);
         return;
@@ -226,7 +240,8 @@ export function Policies() {
           try {
             const fresh = await refreshPlanAfterStale(previewNow);
             setHash(fresh.hash);
-            setPreviewedHash(fresh.hash);
+            // 有未保存编辑时刷新出来的仍是 override 预览，不能当应用凭据（F4）。
+            setPreviewedHash(previewedHashAfterPreview({ dirty, hash: fresh.hash }));
             setNotice(fresh.notice);
           } catch (e2) {
             setPreviewedHash("");
@@ -270,7 +285,7 @@ export function Policies() {
   }
 
   const blocked = applyBlockReason(gate.state);
-  const ready = applyReady({ previewedHash, currentHash: hash });
+  const ready = applyReady({ previewedHash, currentHash: hash, dirty });
   // 本地预检：兜底策略忽略条件，所以兜底时不校验网段（否则会报一堆"反正不会用"的错误）。
   const localErrs = form
     ? validateLocally(
@@ -409,6 +424,7 @@ export function Policies() {
           </Action>
           <span class="mono muted small">
             待应用哈希：{hash ? `${hash.slice(0, 16)}…` : "（无）"} · 已预览：{previewedHash ? `${previewedHash.slice(0, 16)}…` : "尚未"}
+            {dirty ? " · 有未保存编辑（保存后才能应用）" : ""}
           </span>
         </div>
         {!blocked && !ready.ok && <div class="notice warn">{ready.reason}</div>}
@@ -428,8 +444,11 @@ export function Policies() {
           setDragFrom={setDragFrom}
           patch={patch}
           onCancel={() => {
+            // 关掉编辑器 = 放弃未保存改动：dirty 必须跟着清，否则「应用」会一直
+            // 被"有未保存编辑"拦住（而此时已经没有编辑器可以保存了）。
             setForm(null);
             setPreview(null);
+            setDirty(false);
           }}
           onSave={save}
           onPreview={doPreview}

@@ -104,10 +104,10 @@ func TestRunOnceRejectsLocalLANCollision(t *testing.T) {
 func TestProjectTunnelsMapsNoMasquerade(t *testing.T) {
 	key := strings.Repeat("A", 43) + "="
 	profiles := []domain.Profile{
-		{ID: profA, Name: "site", Protocol: domain.ProtoWireGuard, Role: domain.RoleServer, TableID: 1,
+		{ID: profA, Name: "site", Protocol: domain.ProtoWireGuard, Role: domain.RoleServer, Enabled: true, TableID: 1,
 			Spec: domain.WGServerSpec{Address: mustP("10.181.0.1/24"), ListenPort: 51820, MTU: 1420,
 				PrivateKey: key, NoMasquerade: true}},
-		{ID: profB, Name: "clients", Protocol: domain.ProtoWireGuard, Role: domain.RoleServer, TableID: 2,
+		{ID: profB, Name: "clients", Protocol: domain.ProtoWireGuard, Role: domain.RoleServer, Enabled: true, TableID: 2,
 			Spec: domain.WGServerSpec{Address: mustP("10.182.0.1/24"), ListenPort: 51821, MTU: 1420,
 				PrivateKey: key}},
 	}
@@ -162,13 +162,13 @@ func TestEngineProjectionHonoursNoMasquerade(t *testing.T) {
 	key := strings.Repeat("A", 43) + "="
 	// 用 ProfileSource 替换 TunnelSource：走生产路径（ProjectTunnels）。
 	f.eng.d.TunnelSource = nil
-	f.eng.d.TunnelUp = func(string) bool { return true }
+	f.eng.d.TunnelUp = func(domain.Profile) bool { return true }
 	f.eng.d.ProfileSource = func(context.Context) ([]domain.Profile, error) {
 		return []domain.Profile{
-			{ID: profA, Name: "site", Protocol: domain.ProtoWireGuard, Role: domain.RoleServer, TableID: 1,
+			{ID: profA, Name: "site", Protocol: domain.ProtoWireGuard, Role: domain.RoleServer, Enabled: true, TableID: 1,
 				Spec: domain.WGServerSpec{Address: mustP("10.181.0.1/24"), ListenPort: 51820, MTU: 1420,
 					PrivateKey: key, NoMasquerade: true}},
-			{ID: profB, Name: "clients", Protocol: domain.ProtoWireGuard, Role: domain.RoleServer, TableID: 2,
+			{ID: profB, Name: "clients", Protocol: domain.ProtoWireGuard, Role: domain.RoleServer, Enabled: true, TableID: 2,
 				Spec: domain.WGServerSpec{Address: mustP("10.182.0.1/24"), ListenPort: 51821, MTU: 1420,
 					PrivateKey: key}},
 		}, nil
@@ -237,13 +237,13 @@ func TestStateTunnelsFromProfileSource(t *testing.T) {
 	f := newBareFixture(t, twoHopPolicy())
 	key := strings.Repeat("A", 43) + "="
 	f.eng.d.TunnelSource = nil
-	f.eng.d.TunnelUp = func(profileID string) bool { return profileID == profA } // profB 接口不在
+	f.eng.d.TunnelUp = func(p domain.Profile) bool { return p.ID == profA } // profB 接口不在
 	f.eng.d.ProfileSource = func(context.Context) ([]domain.Profile, error) {
 		return []domain.Profile{
-			{ID: profA, Name: "site", Protocol: domain.ProtoWireGuard, Role: domain.RoleServer, TableID: 1,
+			{ID: profA, Name: "site", Protocol: domain.ProtoWireGuard, Role: domain.RoleServer, Enabled: true, TableID: 1,
 				Spec: domain.WGServerSpec{Address: mustP("10.181.0.1/24"), ListenPort: 51820, MTU: 1420,
 					PrivateKey: key, NoMasquerade: true}},
-			{ID: profB, Name: "clients", Protocol: domain.ProtoWireGuard, Role: domain.RoleServer, TableID: 2,
+			{ID: profB, Name: "clients", Protocol: domain.ProtoWireGuard, Role: domain.RoleServer, Enabled: true, TableID: 2,
 				Spec: domain.WGServerSpec{Address: mustP("10.182.0.1/24"), ListenPort: 51821, MTU: 1420,
 					PrivateKey: key}},
 		}, nil

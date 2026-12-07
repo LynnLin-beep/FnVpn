@@ -7,7 +7,7 @@
 //   - validateLocally 漏判管理端口 → 用户白填一次表单（后端仍会 400，所以是体验问题）；
 //   - applyBlockReason 判据写错**不是体验问题**：漏判等于 UI 绕过了后端的 fail-closed。
 import { moveHop, renumber, toReq, validateLocally, describeMatch, emptyForm } from "../src/pages/policies.logic.ts";
-import { applyBlockReason, applyReady, refreshPlanAfterStale, verifyTone } from "../src/gate-logic.ts";
+import { applyBlockReason, applyReady, previewedHashAfterPreview, refreshPlanAfterStale, verifyTone } from "../src/gate-logic.ts";
 
 function assert(cond: boolean, msg: string): void {
   if (!cond) {
@@ -143,4 +143,33 @@ function assert(cond: boolean, msg: string): void {
   assert(failed, "预览失败时必须抛给调用方，不能吞成「已刷新」");
 }
 
-console.log("check-policies: OK（moveHop/validateLocally/toReq/gate/verify/applyReady/staleRefresh 九组断言全过）");
+// ⑩ F4：预览门禁必须认识"未保存编辑"，否则会进 409 死循环。
+//
+//   dirty + previewed  → 不可应用（预览带的是 override，hash 对不上库里的规则集）；
+//   saved + previewed  → 可应用；
+//   saved 未预览       → 不可应用（没看过要装的那一份）。
+//   previewedHashAfterPreview 是"这次预览能不能当凭据"的唯一判据：dirty 时必须为空。
+{
+  const dirtyCase = applyReady({ previewedHash: "h1", currentHash: "h1", dirty: true });
+  assert(!dirtyCase.ok && /未保存/.test(dirtyCase.reason), "dirty+previewed 必须不可应用，实际：" + JSON.stringify(dirtyCase));
+  assert(
+    previewedHashAfterPreview({ dirty: true, hash: "h1" }) === "",
+    "有未保存编辑时预览不得成为应用凭据（previewedHash 必须为空）",
+  );
+
+  const savedPreviewed = applyReady({ previewedHash: "h1", currentHash: "h1", dirty: false });
+  assert(savedPreviewed.ok && savedPreviewed.reason === "", "saved+previewed 必须可应用，实际：" + JSON.stringify(savedPreviewed));
+  assert(
+    previewedHashAfterPreview({ dirty: false, hash: "h1" }) === "h1",
+    "无未保存编辑的预览必须成为应用凭据",
+  );
+
+  const savedUnpreviewed = applyReady({ previewedHash: "", currentHash: "h1", dirty: false });
+  assert(!savedUnpreviewed.ok && /预览/.test(savedUnpreviewed.reason), "saved 未预览必须不可应用，实际：" + JSON.stringify(savedUnpreviewed));
+
+  // 未保存编辑 + 保存后的"新哈希"也不放过：dirty 的优先级高于哈希一致。
+  const dirtyStale = applyReady({ previewedHash: "h2", currentHash: "h2", dirty: true });
+  assert(!dirtyStale.ok, "dirty 时必须不可应用（哪怕哈希看起来一致）");
+}
+
+console.log("check-policies: OK（moveHop/validateLocally/toReq/gate/verify/applyReady/staleRefresh/预览门禁 十组断言全过）");

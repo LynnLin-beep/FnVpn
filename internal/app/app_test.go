@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"log/slog"
 	"net/http"
@@ -16,6 +17,8 @@ import (
 
 	"github.com/fnosvpn/fnosvpn/internal/auth"
 	"github.com/fnosvpn/fnosvpn/internal/config"
+	"github.com/fnosvpn/fnosvpn/internal/domain"
+	"github.com/fnosvpn/fnosvpn/internal/exec"
 	"github.com/fnosvpn/fnosvpn/internal/store"
 )
 
@@ -673,4 +676,198 @@ func TestBuildFeedsGuardPortAndSitePeers(t *testing.T) {
 				prof.Iface, strings.Join(joined, "\n"))
 		}
 	})
+}
+
+// ①F1 tunnelUpProbe 必须 fail-closed：没观测到/命令失败/输出里没有该接口 = down。
+//
+// 这条函数是"接口是否在"的唯一判据，写错的两个方向代价极不对称：
+// 乐观（把没观测当在）→ 停用实例也铺默认路由 → apply 必失败并整表回滚；
+// 保守（把在当不在）→ 这一轮少铺几条路由，下一轮还能恢复。
+func TestTunnelUpProbeFailsClosed(t *testing.T) {
+	argv := []string{"/usr/sbin/ip", "-br", "link", "show", "fnv-wg1"}
+	p := domain.Profile{ID: "prof_aaaaaaaa", Iface: "fnv-wg1", TableID: 1, Enabled: true}
+
+	t.Run("unobserved-is-down", func(t *testing.T) {
+		dry := exec.NewDryRun(t.TempDir())
+		if tunnelUpProbe(dry)(p) {
+			t.Fatal("空输出（未观测）必须判 down")
+		}
+	})
+
+	t.Run("non-zero-exit-is-down", func(t *testing.T) {
+		dry := exec.NewDryRun(t.TempDir())
+		dry.SetRunOutput(argv, exec.Result{ExitCode: 1, Stderr: "Device \"fnv-wg1\" does not exist."})
+		if tunnelUpProbe(dry)(p) {
+			t.Fatal("ip link show 非零退出必须判 down")
+		}
+	})
+
+	t.Run("other-iface-in-output-is-down", func(t *testing.T) {
+		dry := exec.NewDryRun(t.TempDir())
+		// 整字段比较：查 fnv-wg1 不能被 fnv-wg10 的输出现"命中"。
+		dry.SetRunOutput(argv, exec.Result{Stdout: "fnv-wg10 UP  aa:bb:cc:dd:ee:ff <BROADCAST,MULTICAST,UP>\n"})
+		if tunnelUpProbe(dry)(p) {
+			t.Fatal("输出里只有 fnv-wg10 时必须判 down（不能按子串匹配）")
+		}
+	})
+
+	t.Run("present-is-up", func(t *testing.T) {
+		dry := exec.NewDryRun(t.TempDir())
+		dry.SetRunOutput(argv, exec.Result{Stdout: "fnv-wg1 UP aa:bb:cc:dd:ee:ff <POINTOPOINT,UP>\n"})
+		up := tunnelUpProbe(dry)
+		if !up(p) {
+			t.Fatal("接口在输出里（第一列精确匹配）必须判 up")
+		}
+		// 断言的 argv 是**绝对路径 + 数组**（不经 shell，且在 exec 白名单内）。
+		var saw bool
+		for _, r := range dry.Records() {
+			if r.Kind == "run" && strings.Join(r.Argv, " ") == strings.Join(argv, " ") {
+				saw = true
+			}
+		}
+		if !saw {
+			t.Fatalf("必须用 %v 探测接口存在性，实际记录：%+v", argv, dry.Records())
+		}
+	})
+
+	t.Run("run-error-is-down", func(t *testing.T) {
+		// 命令根本没跑起来（二进制不存在/超时）：绝不能乐观当成在。
+		if tunnelUpProbe(errExecutor{})(p) {
+			t.Fatal("Exec.Run 返回 error 时必须判 down")
+		}
+	})
+
+	t.Run("iface-from-idx", func(t *testing.T) {
+		dry := exec.NewDryRun(t.TempDir())
+		dry.SetRunOutput(argv, exec.Result{Stdout: "fnv-wg1 UP aa:bb:cc:dd:ee:ff <POINTOPOINT,UP>\n"})
+		// 老数据可能没有 iface 列：按 idx 投影（接口名格式的唯一实现是 policy.IfaceFor）。
+		noIface := domain.Profile{ID: "prof_aaaaaaaa", TableID: 1, Enabled: true}
+		if !tunnelUpProbe(dry)(noIface) {
+			t.Fatal("缺 iface 时应按 idx 投影出 fnv-wg1")
+		}
+		if tunnelUpProbe(dry)(domain.Profile{TableID: 999}) {
+			t.Fatal("idx 越界必须判 down（不猜接口名）")
+		}
+	})
+}
+
+// errExecutor 模拟"命令根本跑不起来"（!= 非零退出）。
+type errExecutor struct{}
+
+func (errExecutor) Mode() exec.Mode { return exec.ModeDryRun }
+func (errExecutor) WriteFile(context.Context, string, []byte, os.FileMode) (exec.Change, error) {
+	return exec.Change{}, errors.New("boom")
+}
+func (errExecutor) RemovePath(context.Context, string, bool) (exec.Change, error) {
+	return exec.Change{}, errors.New("boom")
+}
+func (errExecutor) Run(context.Context, exec.Command) (exec.Result, error) {
+	return exec.Result{}, errors.New("cannot start")
+}
+
+// ②F1 端到端：draft/停用实例不作为路由输入；启用且接口在时才铺路由。
+//
+// 这是 F1 的**生产路径**：装配（build）→ ProjectTunnels → Compile → RuleOps。
+// 断言的是"plan 里有没有那条命令"，而不是某个函数的返回值 —— 因为线上的事故
+// 正是"plan 里有 route replace default dev fnv-wgN，而接口不存在"。
+func TestRoutingPlanSkipsDisabledProfilesAndHonoursLinkProbe(t *testing.T) {
+	ctx := context.Background()
+	cfg := testConfig(t)
+	cfg.DevAdminPassword = "pw-123456"
+	a, err := build(ctx, cfg, quietLogger(), io.Discard)
+	if err != nil {
+		t.Fatalf("build: %v", err)
+	}
+	defer func() { _ = a.Close() }()
+	hdr := loginHeaders(t, a.Handler, "pw-123456")
+	dry, ok := a.ex.(*exec.DryRun)
+	if !ok {
+		t.Fatalf("dry-run build must use exec.DryRun, got %T", a.ex)
+	}
+
+	rec := doJSON(t, a.Handler, "POST", "/api/v1/profiles", map[string]any{
+		"name": "home", "protocol": "wireguard", "role": "server",
+		"spec": map[string]any{"listen_port": 51820, "address": "10.181.0.1/24", "mtu": 1420},
+	}, hdr)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("create profile: %d %s", rec.Code, rec.Body)
+	}
+	var prof struct {
+		ID    string `json:"id"`
+		Iface string `json:"iface"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &prof); err != nil || prof.ID == "" || prof.Iface == "" {
+		t.Fatalf("bad create body: %s", rec.Body)
+	}
+	argv := []string{"/usr/sbin/ip", "-br", "link", "show", prof.Iface}
+
+	preview := func() (ops []string, ifaces []string) {
+		t.Helper()
+		rec := doJSON(t, a.Handler, "POST", "/api/v1/routing/preview", nil,
+			map[string]string{"Cookie": hdr["Cookie"]})
+		if rec.Code != http.StatusOK {
+			t.Fatalf("routing preview: %d %s", rec.Code, rec.Body)
+		}
+		var pv struct {
+			Ops     []string `json:"ops"`
+			Tunnels []struct {
+				ProfileID string `json:"profile_id"`
+				Iface     string `json:"iface"`
+			} `json:"tunnels"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &pv); err != nil {
+			t.Fatalf("bad preview body: %s", rec.Body)
+		}
+		for _, tn := range pv.Tunnels {
+			ifaces = append(ifaces, tn.Iface)
+		}
+		return pv.Ops, ifaces
+	}
+	hasRoute := func(ops []string, iface string) bool {
+		for _, op := range ops {
+			if strings.Contains(op, "route replace default dev "+iface) {
+				return true
+			}
+		}
+		return false
+	}
+
+	// ① 新建的实例 = draft 且 enabled=false：**不产出任何路由输入**（接口不存在）。
+	//    这条断言直接钉住"未启用实例也铺路由 → live 下每次 apply 都回滚"的缺陷。
+	ops, ifaces := preview()
+	if hasRoute(ops, prof.Iface) {
+		t.Fatalf("draft/停用实例不得铺默认路由（iface=%s）：\n%s", prof.Iface, strings.Join(ops, "\n"))
+	}
+	if len(ifaces) != 0 {
+		t.Fatalf("draft/停用实例不得出现在编译产物的 tunnels 里：%v", ifaces)
+	}
+
+	// ② 启用，但 `ip link show` 非零退出（接口仍不在）→ 依然不铺路由（fail-closed）。
+	if err := a.Store.SetProfileEnabled(ctx, prof.ID, true); err != nil {
+		t.Fatalf("enable profile: %v", err)
+	}
+	dry.SetRunOutput(argv, exec.Result{ExitCode: 1, Stderr: `Device "` + prof.Iface + `" does not exist.`})
+	ops, _ = preview()
+	if hasRoute(ops, prof.Iface) {
+		t.Fatalf("接口不在时不得铺路由（ip link show 非零退出）：\n%s", strings.Join(ops, "\n"))
+	}
+
+	// ③ 启用 + 接口存在 → 正常铺（默认路由 + fwmark 规则）。
+	dry.SetRunOutput(argv, exec.Result{Stdout: prof.Iface + " UP aa:bb:cc:dd:ee:ff <POINTOPOINT,UP>\n"})
+	ops, ifaces = preview()
+	if !hasRoute(ops, prof.Iface) {
+		t.Fatalf("启用且接口存在时必须铺默认路由（iface=%s）：\n%s", prof.Iface, strings.Join(ops, "\n"))
+	}
+	if len(ifaces) != 1 || ifaces[0] != prof.Iface {
+		t.Fatalf("启用且接口存在时必须出现在 tunnels 里，got %v", ifaces)
+	}
+	hasMarkRule := false
+	for _, op := range ops {
+		if strings.Contains(op, "rule add fwmark") && strings.Contains(op, "lookup") {
+			hasMarkRule = true
+		}
+	}
+	if !hasMarkRule {
+		t.Fatalf("铺默认路由的同时必须装 fwmark 规则（否则打标后查不到表）：\n%s", strings.Join(ops, "\n"))
+	}
 }

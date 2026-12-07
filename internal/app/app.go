@@ -67,7 +67,10 @@ type App struct {
 	Store   *store.Store
 	// Engine 是策略路由的收敛引擎（LoopStarted 可断言"dry-run 下没有后台循环"）。
 	Engine *routing.Engine
-	Close  func() error
+	// ex 是副作用唯一通道。只在包内测试里用（注入 DryRun 的伪命令输出，例如
+	// `ip -br link show` 的接口存在性）；生产代码一律通过注入的依赖使用它。
+	ex   exec.Executor
+	Close func() error
 }
 
 // Stderr 是"首次启动生成的口令"的唯一出口。
@@ -169,7 +172,7 @@ func build(ctx context.Context, cfg config.Config, logger *slog.Logger, stderr i
 	logger.Info("app: 装配完成",
 		"data_dir", cfg.DataDir, "exec_mode", cfg.ExecMode, "dry_run", ex.Mode() == exec.ModeDryRun,
 		"routing_loop", ex.Mode() == exec.ModeLive)
-	return &App{Handler: handler, Store: st, Engine: engine, Close: st.Close}, nil
+	return &App{Handler: handler, Store: st, Engine: engine, ex: ex, Close: st.Close}, nil
 }
 
 // 首次启动竞争的有界重试参数（见 loadMasterKey）。
@@ -331,6 +334,10 @@ func newRoutingEngine(ctx context.Context, cfg config.Config, st *store.Store, e
 		},
 		LocalCIDRs: localCIDRs,
 		Guard:      guard,
+		// F1：接口是否在必须**真实观测**。nil 会被按"期望在"处理（全部 tunnel 都当 Up），
+		// 于是 draft/停用实例（有 idx、没有接口）也会铺 `route replace default dev fnv-wgN`，
+		// live 下每次 apply 都因接口不存在而整表回滚。见 tunnelUpProbe 的 fail-closed 语义。
+		TunnelUp: tunnelUpProbe(ex),
 		// Now 留空 = time.Now（生产装配；单测必须注入自己的时钟）。
 		Logger: logger,
 		Emit: func(ctx context.Context, kind, severity, policyID, message, detail string) error {
@@ -339,6 +346,60 @@ func newRoutingEngine(ctx context.Context, cfg config.Config, st *store.Store, e
 		},
 	})
 	return engine, guard, localCIDRs
+}
+
+// tunnelProbeIPBin 是接口存在性探测用的 ip 路径。
+//
+// 用 /usr/sbin/ip（与 netctl 的 ipBin 同一路径，也是 iproute2 在 Debian/fnOS 上的
+// 安装位置）：写错路径的代价不是"少一条日志"，而是每条隧道都被判为 down ——
+// fail-closed 会把整份规则集变成没有默认路由。该路径已在 exec 白名单内。
+const (
+	tunnelProbeIPBin   = "/usr/sbin/ip"
+	tunnelProbeTimeout = 3 * time.Second
+)
+
+// tunnelUpProbe 返回"接口是否在"的**真实观测**（F1）。
+//
+// 判据（fail-closed）：`ip -br link show <iface>` 退出码 0 **且** 输出里有一行的
+// 第一列恰好等于接口名 → true；命令没跑起来 / 非零退出 / 输出里没有该接口 → false。
+//
+// 为什么不能乐观：把"没观测到"当成 Up，会让没有接口的实例也铺默认路由（apply 必失败
+// 并回滚）；而把"观测到"错判成"不在"的代价只是这一轮不铺路由（更保守、可恢复）。
+func tunnelUpProbe(ex exec.Executor) routing.TunnelUpFunc {
+	return func(p domain.Profile) bool {
+		iface := strings.TrimSpace(p.Iface)
+		if iface == "" {
+			// 老数据/手写 profile 可能没有 iface 列：按 idx 投影一次（接口名格式的
+			// 唯一实现是 policy.IfaceFor，不在这里另写一份）。
+			if policy.ValidateIdx(p.TableID) != nil {
+				return false
+			}
+			iface = policy.IfaceFor(p.TableID)
+		}
+		res, err := ex.Run(context.Background(), exec.Command{
+			Argv:    []string{tunnelProbeIPBin, "-br", "link", "show", iface},
+			Timeout: tunnelProbeTimeout,
+		})
+		if err != nil || res.ExitCode != 0 {
+			return false
+		}
+		return outputHasIface(res.Stdout, iface)
+	}
+}
+
+// outputHasIface 判定 `ip -br link show` 的输出里是否真的有这个接口。
+//
+// 必须有这一道：`ip link show <缺失接口>` 的退出码并不可靠（不同版本/不同写法下
+// 可能是 0），而空输出/别的接口名绝不能算"在"。按整字段比较而不是 strings.Contains：
+// 否则查 fnv-wg1 会被 fnv-wg10 的输出现"命中"。
+func outputHasIface(out, iface string) bool {
+	for _, line := range strings.Split(out, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) > 0 && fields[0] == iface {
+			return true
+		}
+	}
+	return false
 }
 
 // profilesWithSpecs 取全部实例并解封规格（编译的唯一实例来源）。

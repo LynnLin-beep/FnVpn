@@ -234,6 +234,13 @@ func (e *Engine) buildPlan(ctx context.Context, active map[string]policy.ActiveH
 		policies = withOverride(policies, override)
 	}
 
+	// 活动出口指向**不参与编译**的实例（停用/删除）：按"没有活动出口"处理。
+	//
+	// 为什么不能留给 Compile 的 ErrNoTunnel：那会让一条被停用的实例把**整份**规则集
+	// 变成不可编译（所有策略都无法 apply，连预览都 422）—— 比 F1 本身更糟。
+	// 投影层已经决定"停用实例不产出任何路由/标记输入"，这里只是让活动表同意这个结论。
+	active = activeWithoutMissing(active, tunnelIndex(tunnels))
+
 	// 编译输入里的 Egress 要按决策结果裁剪：编译层只能看到"接口在不在"（Tunnel.Up），
 	// 看不到"健康不健康"。不裁剪的话，一条健康为 down 但接口还在的隧道会被 pickHop
 	// 重新选中 —— 故障切换与 on_all_down=block/direct（R1）就都失效了。
@@ -260,6 +267,28 @@ func (e *Engine) buildPlan(ctx context.Context, active map[string]policy.ActiveH
 		ops: policy.RuleOps(rs), tables: tablesOf(rs), probes: probesOf(rs),
 		warnings: rs.Warnings,
 	}, nil
+}
+
+// activeWithoutMissing 丢掉指向"不在编译输入里的实例"的活动出口。
+//
+// 单条策略的活动出口若是已停用/已删除的实例，它在规则集里**没有可用出口**：
+// 保留它只会让 Compile 按 ErrNoTunnel 拒绝整表。丢弃后该策略按正常语义
+// （优先候选 / on_all_down）重新收敛 —— 这正是用户停用实例时期望的行为。
+func activeWithoutMissing(active map[string]policy.ActiveHop, tuns map[string]policy.Tunnel) map[string]policy.ActiveHop {
+	if len(active) == 0 {
+		return active
+	}
+	out := make(map[string]policy.ActiveHop, len(active))
+	for pid, h := range active {
+		if h.ProfileID == "" {
+			out[pid] = h
+			continue
+		}
+		if _, ok := tuns[h.ProfileID]; ok {
+			out[pid] = h
+		}
+	}
+	return out
 }
 
 // loadPlan 把一份**已计算好**的规则集原子装载（必要时跳过零抖动）。

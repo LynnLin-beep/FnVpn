@@ -109,12 +109,11 @@ func (rt RouteRecord) replayArgv() []string {
 }
 
 // isOurs 判定一条规则记录是不是我们自己装的（回滚只重建/只删自己的）。
-func (r RuleRecord) isOurs() bool {
-	if mark, ok := parseFwmark(r.Fwmark); ok && policy.MarkMatches(mark) {
-		return true
-	}
-	return r.To != "" && r.Table == tableMainNumber && isOurPrio(r.Priority)
-}
+//
+// **委托 policy.IsOurRule**（F3）：判据只能有一份。此前本文件另有一份 isOurPrio，
+// 守卫窗取 9900..9999，而 policy.IsOurPrio 取 9900..9915 —— 回滚重放会把 9916..9999
+// 的外部规则当成我方条目重新装回去（等于把别人的规则抄一份进内核）。
+func (r RuleRecord) isOurs() bool { return policy.IsOurRule(r.toExisting()) }
 
 // parseFwmark 解析 "0x5601/0xffff"（或裸值）里的 mark 值；掩码不参与判定。
 func parseFwmark(s string) (uint32, bool) {

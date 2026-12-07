@@ -22,6 +22,11 @@ var (
 	// ErrGuardOverflow：管理面目标集超过守卫优先级的档位数（9900..9915）。
 	// 超出就会与隧道规则（10001+）抢优先级，管理面可能被带进隧道 → 拒绝编译。
 	ErrGuardOverflow = errors.New("policy: too many management prefixes for guard priorities")
+	// ErrProbeUnreachable：on_all_down=block 的策略，其**所有**候选隧道的 AllowedIPs
+	// 都不覆盖任何探测目标。此时探针会永久失败（wg 的 crypto-routing 直接丢包），
+	// 引擎判定"全候选不可用"→ 永久阻断且不会自愈：真实断网，只能人工改配置。
+	// 这是**编译期**拒绝：一条命令都不发、库里活动出口也不动。
+	ErrProbeUnreachable = errors.New("policy: probe target unreachable from every candidate tunnel")
 )
 
 const (
@@ -48,6 +53,7 @@ const (
 	codeHopProfileMissng = "HOP_PROFILE_MISSING"
 	codeCgroupLocalOnly  = "CLASSIFIER_CGROUP_LOCAL_ONLY"
 	codeCgroupMulti      = "CLASSIFIER_CGROUP_MULTI_UNSUPPORTED"
+	codeProbeUnreachable = "PROBE_TARGET_UNREACHABLE"
 )
 
 // Tunnel 是编译期看到的隧道视图（engine 从 profiles 表投影而来）。
@@ -67,6 +73,12 @@ type Tunnel struct {
 	// Source 是本隧道用来出网的源地址（探测时绑定它，否则回包路由不对）。
 	// 由 app.tunnelsFromStore 从 spec 的 Address 投影而来。
 	Source netip.Addr
+	// AllowedIPs 是该隧道这一侧的 wg 可达集（crypto-routing：目的地址不在其中的包
+	// 会被直接丢弃，不会出现在网络上）。探测可达性检查用它判定"探针能不能真的通"。
+	//
+	// 空切片 = **未声明**（老调用方/单测的 Tunnel 字面量）：此时不判定可达性，
+	// 因为"不知道"不等于"不可达"。生产投影（routing.ProjectTunnel）总会填它。
+	AllowedIPs []netip.Prefix
 }
 
 // Set 是一个 nft interval 集合（IPv4）。
@@ -185,6 +197,25 @@ func Compile(in CompileInput) (Ruleset, error) {
 		// 候选里引用了已删除的实例：只是这条候选不可用，不该让整表编译失败。
 		// （Active 指向已删除实例是数据完整性问题 → 上面已按 ErrNoTunnel 拒绝。）
 		rs.Warnings = append(rs.Warnings, missingHopWarnings(p, tuns)...)
+
+		// F2：探测目标必须落在候选隧道的 AllowedIPs 内，否则探针永远 down ——
+		// on_all_down=block 时会变成"真实断网且不会自愈"。error 级 → 拒绝编译
+		// （apply 前硬失败，一条命令都不发）；warning 级只提示（见函数注释）。
+		for _, i := range probeReachabilityIssues(p, tuns) {
+			if i.Severity == domain.SeverityError {
+				// Hint 必须进错误文本：编译错误最终只以 error 的形式到达 API
+				// （detail 字段），Issue.Hint 在那条路径上没有承载者 —— 用户看到的
+				// 必须包含"该怎么改"，否则只知道被拒绝了。
+				msg := i.Message
+				if i.Hint != "" {
+					msg += "（" + i.Hint + "）"
+				}
+				errs = errors.Join(errs, fmt.Errorf("%w: policy %s %s: %s",
+					ErrProbeUnreachable, p.ID, i.Field, msg))
+				continue
+			}
+			rs.Warnings = append(rs.Warnings, i)
+		}
 
 		hop, direct, ok := pickHop(p, in.Active[p.ID], tuns)
 		blocked := false
@@ -318,6 +349,103 @@ func missingHopWarnings(p Policy, tuns map[string]Tunnel) []domain.Issue {
 
 func allDownIssue(p Policy, sev domain.Severity, code, msg, hint string) domain.Issue {
 	return domain.Issue{Field: "egress", Code: code, Severity: sev, Message: msg, Hint: hint}
+}
+
+// probeReachabilityIssues 报告"探针不可能成功"的策略（F2）。
+//
+// 判据：策略的健康探测目标（Normalize 之后的 1..4 个 IPv4）里，至少有一个必须落在
+// **每个**候选隧道的 AllowedIPs 内；否则那条隧道的探针会一直失败。
+//
+// 严重度分两档（不是一刀切 error）：
+//   - error：on_all_down=block **且没有直连候选** **且没有任何候选可达**。
+//     这是唯一会"永久断网且不会自愈"的形态，必须在编译期拒绝 apply。
+//   - warning：其余不可达的候选（含 on_all_down=direct）。它们只是"永远不会被选中"，
+//     不会造成永久阻断（有直连候选 / 允许明文回落），但用户该知道自己的探测白配了。
+//
+// 未声明 AllowedIPs（空切片）的隧道不参与判定：那是"不知道"，不是"不可达"。
+func probeReachabilityIssues(p Policy, tuns map[string]Tunnel) []domain.Issue {
+	targets := p.Health.Normalize().Targets
+	if len(targets) == 0 {
+		return nil
+	}
+	hasDirect := false
+	declared := 0
+	anyReachable := false
+	var unreachable []string
+	for _, h := range p.HopsSorted() {
+		if h.ProfileID == "" {
+			hasDirect = true // 直连候选永远"可用"，block 分支不会被触发
+			continue
+		}
+		t, ok := tuns[h.ProfileID]
+		if !ok || len(t.AllowedIPs) == 0 {
+			continue // 实例已删除 / 未声明可达集：无从判定
+		}
+		declared++
+		if prefixSetCoversAny(t.AllowedIPs, targets) {
+			anyReachable = true
+			continue
+		}
+		unreachable = append(unreachable, t.Iface)
+	}
+	if declared == 0 {
+		return nil
+	}
+	targetText := joinTargets(targets)
+	if p.DownMode() == OnAllDownBlock && !hasDirect && !anyReachable {
+		return []domain.Issue{{
+			Field: "health.targets", Code: codeProbeUnreachable, Severity: domain.SeverityError,
+			Message: "策略 " + p.Name + " 的候选隧道（" + joinComma(unreachable) + "）的 AllowedIPs 都不覆盖任何探测目标（" +
+				targetText + "）：探针会一直失败，on_all_down=block 会把这些流量永久阻断且不会自愈",
+			Hint: "把探测目标加入该隧道的 AllowedIPs（客户端：分流网段；服务端：对端 allowed_cidrs），或把 on_all_down 改为 direct",
+		}}
+	}
+	out := make([]domain.Issue, 0, len(unreachable))
+	for _, iface := range unreachable {
+		out = append(out, domain.Issue{
+			Field: "health.targets", Code: codeProbeUnreachable, Severity: domain.SeverityWarning,
+			Message: "策略 " + p.Name + " 的候选隧道 " + iface + " 的 AllowedIPs 不覆盖任何探测目标（" +
+				targetText + "）：该候选的探针会一直失败，永远不会被选中",
+			Hint: "把探测目标加入该隧道的 AllowedIPs，或改用能覆盖探测目标的健康检查目标",
+		})
+	}
+	return out
+}
+
+// prefixSetCoversAny 报告 targets 中是否有任一地址落在 prefixes 内。
+func prefixSetCoversAny(prefixes []netip.Prefix, targets []netip.Addr) bool {
+	for _, t := range targets {
+		if !t.IsValid() {
+			continue
+		}
+		for _, p := range prefixes {
+			if p.IsValid() && p.Contains(t) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func joinTargets(targets []netip.Addr) string {
+	out := make([]string, 0, len(targets))
+	for _, t := range targets {
+		if t.IsValid() {
+			out = append(out, t.String())
+		}
+	}
+	return joinComma(out)
+}
+
+func joinComma(in []string) string {
+	msg := ""
+	for i, s := range in {
+		if i > 0 {
+			msg += "、"
+		}
+		msg += s
+	}
+	return msg
 }
 
 // pickHop 按优先级挑第一个「隧道存在且 up」的候选；active 优先（它是健康决策的结果），

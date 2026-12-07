@@ -270,3 +270,74 @@ func TestCompileEmptyInput(t *testing.T) {
 		t.Fatalf("%+v", rs)
 	}
 }
+
+// F2：探测目标必须落在候选隧道的 AllowedIPs 内，否则探针永远 down。
+//
+// 三种形态是这条规则的完整边界：
+//
+//	① block（默认）+ 没有任何候选覆盖探测目标 → **编译期 error**（拒绝 apply，
+//	   否则会变成"永久阻断且不会自愈"的真实断网）；
+//	② block + 覆盖 → 通过；
+//	③ direct + 不覆盖 → 只告警（用户明确接受明文回落，不阻断）。
+func TestCompileProbeTargetReachability(t *testing.T) {
+	base := func(allowed []netip.Prefix) CompileInput {
+		in := input()
+		in.Policies = []Policy{{
+			ID: "pol_a1b2c3d4", Name: "all", Enabled: true,
+			Match:  Classifier{Fallback: true},
+			Egress: []EgressHop{{Priority: 1, ProfileID: "prof_aaaaaaaa"}},
+		}}
+		tun := tun("prof_aaaaaaaa", 1, true)
+		tun.AllowedIPs = allowed
+		in.Tunnels = []Tunnel{tun}
+		in.Active = nil
+		return in
+	}
+	split := []netip.Prefix{netip.MustParsePrefix("192.168.50.0/24"), netip.MustParsePrefix("10.181.0.0/24")}
+
+	// ① block + 不覆盖 → error（默认 on_all_down 就是 block，空值也算）。
+	_, err := Compile(base(split))
+	if !errors.Is(err, ErrProbeUnreachable) {
+		t.Fatalf("want ErrProbeUnreachable, got %v", err)
+	}
+
+	// ①b 服务端角色的真实形态：AllowedIPs 只有远端子网（这正是线上踩到的坑）。
+	in := base([]netip.Prefix{netip.MustParsePrefix("192.168.50.0/24")})
+	in.Policies[0].Health = HealthPolicy{Targets: []netip.Addr{netip.MustParseAddr("192.168.50.1")}}
+	if _, err := Compile(in); err != nil {
+		t.Fatalf("探测目标在 AllowedIPs 内时必须通过：%v", err)
+	}
+
+	// ② block + 目标在 AllowedIPs 内 → 通过（0.0.0.0/0 也是覆盖）。
+	if _, err := Compile(base([]netip.Prefix{netip.MustParsePrefix("0.0.0.0/0")})); err != nil {
+		t.Fatalf("全量隧道必须覆盖默认探测目标：%v", err)
+	}
+
+	// ③ direct + 不覆盖 → warning，但可 apply。
+	direct := base(split)
+	direct.Policies[0].OnAllDown = OnAllDownDirect
+	rs, err := Compile(direct)
+	if err != nil {
+		t.Fatalf("on_all_down=direct 不得拒绝编译：%v", err)
+	}
+	if !hasWarn(rs.Warnings, codeProbeUnreachable) {
+		t.Fatalf("direct + 不覆盖必须给出 %s 告警：%v", codeProbeUnreachable, rs.Warnings)
+	}
+
+	// ④ block + 不覆盖，但有直连候选 → block 永远不会触发，只告警。
+	withDirect := base(split)
+	withDirect.Policies[0].Egress = []EgressHop{{Priority: 1, ProfileID: "prof_aaaaaaaa"}, {Priority: 2}}
+	rs, err = Compile(withDirect)
+	if err != nil {
+		t.Fatalf("有直连候选时不得拒绝编译：%v", err)
+	}
+	if !hasWarn(rs.Warnings, codeProbeUnreachable) {
+		t.Fatalf("有直连候选时必须给出告警：%v", rs.Warnings)
+	}
+
+	// ⑤ 未声明 AllowedIPs（空切片）= "不知道"，不判定（老调用方/单测的字面量）。
+	in = base(nil)
+	if _, err := Compile(in); err != nil {
+		t.Fatalf("未声明可达集时不得拒绝：%v", err)
+	}
+}

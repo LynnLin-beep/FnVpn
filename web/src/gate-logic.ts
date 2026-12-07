@@ -45,9 +45,15 @@ export function verifyTone(v: RouteVerify): { tone: "ok" | "warn" | "fail"; text
 // 因此前置条件是"当前待应用的 hash 来自一次**成功的预览**"，不是"hash 非空"：
 //   - previewedHash 为空 → 从来没预览过（哪怕列表已经给了 plan_hash）；
 //   - previewedHash ≠ currentHash → 预览之后库又变了（保存/删除/别人改过），
-//     用户看过的已经不是要装的那一份 → 重新预览。
-// 两条都必须禁用而不是"点了再报错"：报错发生在装载前，但用户已经以为点完就生效了。
-export function applyReady(input: { previewedHash: string; currentHash: string }): { ok: boolean; reason: string } {
+//     用户看过的已经不是要装的那一份 → 重新预览；
+//   - dirty（有未保存编辑）→ **不可应用**（F4）。预览可以带未保存的 override，
+//     那种预览的 hash 永远不会等于库里的 currentHash：用它 apply 只会得到
+//     `409 PLAN_STALE` → 自动刷新 → 再 409 的死循环。必须先保存再预览。
+// 三条都必须禁用而不是"点了再报错"：报错发生在装载前，但用户已经以为点完就生效了。
+export function applyReady(input: { previewedHash: string; currentHash: string; dirty?: boolean }): { ok: boolean; reason: string } {
+  if (input.dirty) {
+    return { ok: false, reason: "有未保存的编辑：请先保存，再预览并应用（预览包含未保存改动时无法应用）" };
+  }
   if (!input.previewedHash) {
     return { ok: false, reason: "请先预览：应用会一次性装载全量规则集，装载前必须先看过它" };
   }
@@ -55,6 +61,15 @@ export function applyReady(input: { previewedHash: string; currentHash: string }
     return { ok: false, reason: "规则集已变化（不是你看过的那一份）：请重新预览后再应用" };
   }
   return { ok: true, reason: "" };
+}
+
+// previewedHashAfterPreview 是"这次预览能不能充当应用凭据"的**唯一**判据（F4）。
+//
+// 有未保存编辑时预览仍然可用（用户要看到自己改完的效果），但它带的是**未保存的
+// override**：hash 不对应库里的规则集，拿它 apply 必然 `409 PLAN_STALE`。因此
+// 这种情况下 previewedHash 必须保持为空 —— "看过"和"看过要装的那一份"不是一回事。
+export function previewedHashAfterPreview(input: { dirty: boolean; hash: string }): string {
+  return input.dirty ? "" : input.hash;
 }
 
 // refreshPlanAfterStale 是 `409 PLAN_STALE` 的**唯一**处置路径（审查 F1）。
