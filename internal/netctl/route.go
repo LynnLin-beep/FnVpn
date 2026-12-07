@@ -97,9 +97,10 @@ func applyOne(ctx context.Context, ex exec.Executor, op policy.IPOp) error {
 
 // 回滚路径用的 Kind 标签（policy 的 Kind 常量未导出；执行只看 Argv，Kind 仅用于日志）。
 const (
-	opRestoreRule   = "rollback-rule-add"
-	opRestoreRoute  = "rollback-route-replace"
-	tableMainNumber = 254 // `lookup main`
+	opRestoreRule     = "rollback-rule-add"
+	opRestoreRoute    = "rollback-route-replace"
+	opRestoreRouteDel = "rollback-route-del"
+	tableMainNumber   = 254 // `lookup main`
 )
 
 // restoreRuleOps 把快照里的**我方**规则逐条重建成「重新安装」的命令（审查裁定 C4）。
@@ -126,16 +127,29 @@ func deleteRuleOps(current []policy.ExistingRule) []policy.IPOp {
 	return policy.DiffRuleOps(nil, current)
 }
 
-// restoreRouteOps 把快照里的路由表逐条重建成「重新安装」的命令。
+// restoreRouteOps 把快照里的路由表还原成「重新安装」的命令。
 //
-// 每张已观测的表都会重放：dst / via / dev / src / metric 全保留（C4：只还原
-// `default dev` 会丢掉 `via`，把经网关的默认路由变成直连 —— 数据面直接断）。
-// 未观测的表不猜：宁可留一条新路由，也不删用户的东西。
+// 两条支路（审查裁定 N1）：
+//
+//	① 快照里该表**没有 default** → 先补一条 `ip -4 route del default table <N>`
+//	   （ExpectAbsent：本来就没有也算收敛）。少了这条，apply 铺下的 default 会在回滚后
+//	   残留成「幽灵默认路由」—— 它指向一条已被撤销的接口，流量进去就是黑洞。
+//	② 快照里有的每条路由都重放：dst / via / dev / src / metric 全保留
+//	   （C4：只还原 `default dev` 会丢掉 `via`，把经网关的默认路由变成直连 —— 数据面直接断）。
+//
+// 顺序：先删幽灵 default，再重放（重放里如果本来就有 default，replace 会把它换回来）。
+// 判定用的是「快照里有没有 default 记录」而不是「表是不是空的」：表里只有非 default 路由
+// 时同样可能被 apply 塞进一条 default，只看「空/非空」会漏掉这种残留。
+// 未观测的表整张跳过：没有基线就不猜（restoreIP 在基线不完整时已经先报错）。
 func restoreRouteOps(routes []TableRouteSnapshot) []policy.IPOp {
 	var ops []policy.IPOp
 	for _, rt := range routes {
 		if !rt.Observed {
 			continue
+		}
+		if !hasDefaultRoute(rt.Routes) {
+			ops = append(ops, policy.IPOp{Kind: opRestoreRouteDel, Timeout: ipTimeout, ExpectAbsent: true, Argv: []string{
+				ipBin, "-4", "route", "del", "default", "table", strconv.Itoa(rt.Table)}})
 		}
 		for _, rec := range rt.Routes {
 			r := rec
@@ -146,6 +160,16 @@ func restoreRouteOps(routes []TableRouteSnapshot) []policy.IPOp {
 		}
 	}
 	return ops
+}
+
+// hasDefaultRoute 报告快照里的记录是否已包含该表的默认路由。
+func hasDefaultRoute(recs []RouteRecord) bool {
+	for _, r := range recs {
+		if r.Dst == "" || r.Dst == "default" {
+			return true
+		}
+	}
+	return false
 }
 
 // isOurPrio 与 policy.isOurPrio 同判据：隧道规则 10001..10254、守卫 9900..9999。

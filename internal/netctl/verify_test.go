@@ -97,6 +97,43 @@ func TestVerifyRouteLookupFailure(t *testing.T) {
 	}
 }
 
+// N3：输出拿到了但解析不出 dev ⇒ 失败（fail-closed，不许 Observed=true/OK=true 假绿）。
+func TestVerifyRouteUnparseableOutputFails(t *testing.T) {
+	ex := exec.NewDryRun(t.TempDir())
+	ex.SetRunOutput([]string{"/usr/sbin/ip", "-4", "route", "get", "1.1.1.1", "mark", "0x5601"},
+		exec.Result{Stdout: "1.1.1.1 via 10.0.0.1 src 10.181.0.2\n"})
+	chk, err := VerifyRoute(context.Background(), ex, netip.MustParseAddr("1.1.1.1"), 0x5601, "fnv-wg1")
+	if err == nil {
+		t.Fatalf("output without dev must fail: %+v", chk)
+	}
+	if !errors.Is(err, ErrRouteVerifyFailed) {
+		t.Fatalf("want ErrRouteVerifyFailed, got %v", err)
+	}
+	if chk.OK {
+		t.Fatalf("chk.OK must be false: %+v", chk)
+	}
+	if !chk.Observed {
+		t.Fatalf("we did observe output; Observed must be true: %+v", chk)
+	}
+}
+
+// N3：管理面自检同样 fail-closed —— 无 dev 的输出 = 失败，不是通过。
+func TestVerifyManagementUnparseableOutputFails(t *testing.T) {
+	ex := exec.NewDryRun(t.TempDir())
+	ex.SetRunOutput([]string{"/usr/sbin/ip", "-4", "route", "get", "192.168.10.133", "mark", "0x5601"},
+		exec.Result{Stdout: "192.168.10.133 via 192.168.10.1 src 192.168.10.133\n"})
+	chk, err := VerifyManagement(context.Background(), ex, netip.MustParseAddr("192.168.10.133"), []uint32{0x5601})
+	if err == nil {
+		t.Fatalf("unparseable management output must fail: %+v", chk)
+	}
+	if !errors.Is(err, ErrRouteVerifyFailed) {
+		t.Fatalf("want ErrRouteVerifyFailed, got %v", err)
+	}
+	if chk.OK || !chk.Observed {
+		t.Fatalf("Observed=true / OK=false required: %+v", chk)
+	}
+}
+
 // 非 IPv4 的探测地址是调用方误用，必须在**下发命令之前**拒绝。
 func TestVerifyRouteRejectsIPv6(t *testing.T) {
 	ex := exec.NewDryRun(t.TempDir())

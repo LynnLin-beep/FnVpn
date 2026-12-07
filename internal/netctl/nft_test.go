@@ -71,16 +71,17 @@ func assertSequence(t *testing.T, ex *exec.DryRun, golden string) {
 	}
 }
 
-// firstExecutableLine 返回脚本里第一条非注释、非空行（nft 会跳过 # 注释与空行）。
-func firstExecutableLine(script string) string {
+// executableLines 返回脚本里所有非注释、非空行（nft 会跳过 # 注释与空行）。
+func executableLines(script string) []string {
+	var out []string
 	for _, ln := range strings.Split(script, "\n") {
 		t := strings.TrimSpace(ln)
 		if t == "" || strings.HasPrefix(t, "#") {
 			continue
 		}
-		return t
+		out = append(out, t)
 	}
-	return ""
+	return out
 }
 
 // 装载必须恰好三条命令：快照(list) → 预检(-c -f) → 装载(-f)，且顺序固定。
@@ -181,7 +182,34 @@ func TestLoadPrecheckFailureNeverRollsBackEvenIfTableExisted(t *testing.T) {
 	assertSequence(t, ex, "apply_sequence_nft_check_fail_absent.txt")
 }
 
-// 提交失败 → 先 `nft delete table` 再 `nft -f <快照脚本>`（C1：两步，都走 Executor）。
+// N3：写规则集文件失败也属于「还没提交」阶段，前缀统一为 `precheck failed:`，且不回滚。
+func TestLoadWriteFailureUsesPrecheckPrefix(t *testing.T) {
+	l, ex, root := loader(t)
+	ex.SetRunOutput([]string{"/usr/sbin/nft", "list", "table", "inet", "fnosvpn"},
+		exec.Result{ExitCode: 1, Stderr: "No such file or directory"})
+	// 在理应写入 ruleset.nft 的位置放一个目录：os.WriteFile 必然失败（EISDIR）。
+	dir := filepath.Join(root, "var", "lib", "fnosvpn", "run")
+	if err := os.MkdirAll(filepath.Join(dir, "ruleset.nft"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	_, err := l.Load(context.Background(), sample)
+	if !errors.Is(err, ErrLoadFailed) {
+		t.Fatalf("want ErrLoadFailed, got %v", err)
+	}
+	if !strings.Contains(err.Error(), "precheck failed: write ruleset") {
+		t.Fatalf("write failure must use the unified precheck prefix: %v", err)
+	}
+	if errors.Is(err, ErrRollbackFailed) {
+		t.Fatalf("nothing was committed; no rollback: %v", err)
+	}
+	for _, line := range runLines(ex) {
+		if strings.Contains(line, "nft -f") || strings.Contains(line, "nft -c") {
+			t.Fatalf("write failure must not reach nft -c/-f: %v", runLines(ex))
+		}
+	}
+}
+
+// 提交失败 → 用**一次** `nft -f` 重放快照脚本（脚本首条语句就是 delete，单事务，N2）。
 func TestLoadRollsBackWithSnapshot(t *testing.T) {
 	l, ex, _ := loader(t)
 	ex.SetRunOutput([]string{"/usr/sbin/nft", "list", "table", "inet", "fnosvpn"},
@@ -198,8 +226,9 @@ func TestLoadRollsBackWithSnapshot(t *testing.T) {
 	assertSequence(t, ex, "apply_sequence_nft_load_fail_rollback.txt")
 }
 
-// 快照脚本必须能在「表已存在」时重放：先 delete 再 load，缺一不可（C1）。
-func TestRollbackScriptIsReplayableAfterDelete(t *testing.T) {
+// 快照脚本必须能在「表已存在」时重放，且**一次事务**完成（N2）：
+// delete table 是脚本首条语句，紧随其后的表定义在同一个 batch 里提交。
+func TestRollbackScriptIsSingleTransaction(t *testing.T) {
 	l, ex, root := loader(t)
 	ex.SetRunOutput([]string{"/usr/sbin/nft", "list", "table", "inet", "fnosvpn"},
 		exec.Result{Stdout: sampleNftList})
@@ -217,18 +246,27 @@ func TestRollbackScriptIsReplayableAfterDelete(t *testing.T) {
 	if !strings.HasPrefix(script, "# fnosvpn rollback snapshot") {
 		t.Fatalf("rollback script must carry a provenance header:\n%s", script)
 	}
-	if got := firstExecutableLine(script); got != "table inet fnosvpn {" {
-		t.Fatalf("first executable line = %q, want %q:\n%s", got, "table inet fnosvpn {", script)
+	exec := executableLines(script)
+	if len(exec) < 2 || exec[0] != "delete table inet fnosvpn" {
+		t.Fatalf("first executable line must be the delete (single transaction): %v", exec)
 	}
-	// 注释头里的 replay 说明会提到 delete table；这里只校验**可执行行**不含 delete。
-	for _, ln := range strings.Split(script, "\n") {
-		tok := strings.TrimSpace(ln)
-		if tok == "" || strings.HasPrefix(tok, "#") {
-			continue
+	if exec[1] != "table inet fnosvpn {" {
+		t.Fatalf("second executable line must be the table definition: %v", exec)
+	}
+	// 一次事务：整次回滚只有一条 nft 命令（不许「先 delete 再 -f」两发）。
+	nftCmds := 0
+	for _, line := range runLines(ex) {
+		if strings.Contains(line, "/usr/sbin/nft") {
+			nftCmds++
 		}
-		if strings.HasPrefix(tok, "delete ") {
-			t.Fatalf("snapshot script must not delete (delete is step 1, separately):\n%s", script)
+	}
+	for _, line := range runLines(ex) {
+		if strings.Contains(line, "delete table") {
+			t.Fatalf("delete must live inside the replay script, not as its own command: %v", runLines(ex))
 		}
+	}
+	if nftCmds != 4 { // list + -c -f + -f + 单事务回滚 -f；没有独立的 delete 命令
+		t.Fatalf("want 4 nft commands with no standalone delete, got %d: %v", nftCmds, runLines(ex))
 	}
 }
 
@@ -369,9 +407,10 @@ func TestSnapshotStateWritesInjectedDir(t *testing.T) {
 	if err != nil {
 		t.Fatalf("nft.txt: %v", err)
 	}
-	// 快照落盘的是**可重放脚本**：首个有效行是表声明，原样输出不会被直接喂给 nft。
-	if got := firstExecutableLine(string(nft)); got != "table inet fnosvpn {" {
-		t.Fatalf("nft.txt first executable line = %q", got)
+	// 快照落盘的是**单事务可重放脚本**：首条可执行行是 delete，其后是表定义。
+	exec := executableLines(string(nft))
+	if len(exec) < 2 || exec[0] != "delete table inet fnosvpn" || exec[1] != "table inet fnosvpn {" {
+		t.Fatalf("nft.txt must be a single-transaction script, got %v", exec)
 	}
 	if got := readFile(t, RulesSnapFileJSON(dir)); got != sampleRulesJSON {
 		t.Fatalf("rules.json = %q", got)

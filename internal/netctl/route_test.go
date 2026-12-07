@@ -70,8 +70,9 @@ func TestApplySequenceFullGolden(t *testing.T) {
 	if rcpt.RolledBack {
 		t.Fatal("success path must not claim a rollback")
 	}
-	if got := firstExecutableLine(rcpt.Snapshot.Nft.Text); got != "table inet fnosvpn {" {
-		t.Fatalf("snapshot must be a replayable script, got %q", got)
+	if exec := executableLines(rcpt.Snapshot.Nft.Text); len(exec) < 2 ||
+		exec[0] != "delete table inet fnosvpn" || exec[1] != "table inet fnosvpn {" {
+		t.Fatalf("snapshot must be a single-transaction replay script, got %v", exec)
 	}
 }
 
@@ -183,6 +184,16 @@ func TestApplyRollbackPreservesRuleAndRouteFields(t *testing.T) {
 	}
 }
 
+// lastIndexOf 返回最后一次出现的下标（不存在时 -1，配合 +1 得到「之后的全部」）。
+func lastIndexOf(lines []string, want string) int {
+	for i := len(lines) - 1; i >= 0; i-- {
+		if lines[i] == want {
+			return i
+		}
+	}
+	return -1
+}
+
 func containsLine(lines []string, want string) bool {
 	for _, l := range lines {
 		if l == want {
@@ -190,6 +201,111 @@ func containsLine(lines []string, want string) bool {
 		}
 	}
 	return false
+}
+
+// N1：变更前该表**没有默认路由**（这里是全空表）⇒ 回滚必须删掉 apply 铺下的 default，
+// 否则会留下一条指向已撤接口的「幽灵默认路由」（黑洞）。
+func TestApplyRollbackDeletesGhostDefaultWhenTableWasEmpty(t *testing.T) {
+	l, ex, _ := loader(t)
+	injectHappyState(t, ex)
+	ex.SetRunOutput([]string{"/usr/sbin/ip", "-4", "-j", "route", "show", "table", "1001"},
+		exec.Result{Stdout: `[]`})
+	ex.SetRunOutput([]string{"/usr/sbin/ip", "-4", "route", "get", "1.1.1.1", "mark", "0x5601"},
+		exec.Result{Stdout: goldenText(t, "route_get_wrong_dev.txt")})
+	rcpt, err := l.Apply(context.Background(), fullApplyPlan())
+	if !errors.Is(err, ErrRouteVerifyFailed) {
+		t.Fatalf("want ErrRouteVerifyFailed, got %v", err)
+	}
+	if !rcpt.RolledBack {
+		t.Fatalf("rollback must succeed: %+v", rcpt)
+	}
+	got := runLines(ex)
+	want := "/usr/sbin/ip -4 route del default table 1001"
+	if !containsLine(got, want) {
+		t.Fatalf("ghost default must be deleted on rollback, missing %q:\n%s", want, strings.Join(got, "\n"))
+	}
+	// 回滚段（最后一次 `-j rule show` 之后）不得重放任何路由：快照里本来就没有。
+	rollback := got[lastIndexOf(got, "/usr/sbin/ip -4 -j rule show")+1:]
+	if len(rollback) == 0 {
+		t.Fatalf("rollback segment missing: %v", got)
+	}
+	for _, line := range rollback {
+		if strings.HasPrefix(line, "/usr/sbin/ip -4 route replace") {
+			t.Fatalf("empty-table snapshot must not replay routes: %v", rollback)
+		}
+	}
+	if !containsLine(rollback, want) {
+		t.Fatalf("del must be part of the rollback segment: %v", rollback)
+	}
+}
+
+// N1：变更前该表**已有默认路由** ⇒ 只重放记录，不发 del。
+func TestApplyRollbackKeepsDefaultWhenSnapshotHadIt(t *testing.T) {
+	l, ex, _ := loader(t)
+	injectHappyState(t, ex) // sampleRoutesJSON 里就有 default via 10.0.0.1
+	ex.SetRunOutput([]string{"/usr/sbin/ip", "-4", "route", "get", "1.1.1.1", "mark", "0x5601"},
+		exec.Result{Stdout: goldenText(t, "route_get_wrong_dev.txt")})
+	if _, err := l.Apply(context.Background(), fullApplyPlan()); !errors.Is(err, ErrRouteVerifyFailed) {
+		t.Fatal(err)
+	}
+	for _, line := range runLines(ex) {
+		if strings.Contains(line, "route del") {
+			t.Fatalf("snapshot already had a default route; must not delete: %v", runLines(ex))
+		}
+	}
+	if !containsLine(runLines(ex),
+		"/usr/sbin/ip -4 route replace default via 10.0.0.1 dev fnv-wg0 src 10.181.0.2 metric 100 table 1001") {
+		t.Fatalf("snapshot routes must be replayed: %v", runLines(ex))
+	}
+}
+
+// N1③：删幽灵 default 失败（EPERM）⇒ 回滚不算成功（RolledBack=false + ErrRollbackFailed）。
+func TestApplyRollbackDeleteDefaultEPERMFails(t *testing.T) {
+	l, ex, _ := loader(t)
+	injectHappyState(t, ex)
+	ex.SetRunOutput([]string{"/usr/sbin/ip", "-4", "-j", "route", "show", "table", "1001"},
+		exec.Result{Stdout: `[]`})
+	ex.SetRunOutput([]string{"/usr/sbin/ip", "-4", "route", "get", "1.1.1.1", "mark", "0x5601"},
+		exec.Result{Stdout: goldenText(t, "route_get_wrong_dev.txt")})
+	ex.SetRunOutput([]string{"/usr/sbin/ip", "-4", "route", "del", "default", "table", "1001"},
+		exec.Result{ExitCode: 2, Stderr: "RTNETLINK answers: Operation not permitted"})
+	rcpt, err := l.Apply(context.Background(), fullApplyPlan())
+	if !errors.Is(err, ErrRollbackFailed) {
+		t.Fatalf("want ErrRollbackFailed, got %v", err)
+	}
+	if rcpt.RolledBack {
+		t.Fatalf("RolledBack must be false: %+v", rcpt)
+	}
+	if !strings.Contains(err.Error(), "Operation not permitted") {
+		t.Fatalf("cause must be carried: %v", err)
+	}
+}
+
+// N1 单元：没有 default 记录的表才会产生 del，且必须标 ExpectAbsent。
+func TestRestoreRouteOpsDeleteBranch(t *testing.T) {
+	empty := restoreRouteOps([]TableRouteSnapshot{{Table: 1001, Observed: true}})
+	if len(empty) != 1 || !empty[0].ExpectAbsent {
+		t.Fatalf("empty table must produce exactly one ExpectAbsent delete: %+v", empty)
+	}
+	if got := strings.Join(empty[0].Argv, " "); got != "/usr/sbin/ip -4 route del default table 1001" {
+		t.Fatalf("argv = %q", got)
+	}
+	// 只有非 default 路由的表：仍然要删 default（apply 可能塞进来的一条），再重放记录。
+	nonDefault := restoreRouteOps([]TableRouteSnapshot{{Table: 1001, Observed: true, Routes: []RouteRecord{
+		{Dst: "10.0.0.0/8", Dev: "fnv-wg0", Table: 1001}}}})
+	if len(nonDefault) != 2 || nonDefault[0].Kind != "rollback-route-del" || nonDefault[1].Kind != "rollback-route-replace" {
+		t.Fatalf("want del then replace: %+v", nonDefault)
+	}
+	// 已有 default 的表：只重放。
+	withDefault := restoreRouteOps([]TableRouteSnapshot{{Table: 1001, Observed: true, Routes: []RouteRecord{
+		{Dst: "default", Dev: "fnv-wg0", Table: 1001}}}})
+	if len(withDefault) != 1 || withDefault[0].Kind != "rollback-route-replace" {
+		t.Fatalf("want replay only: %+v", withDefault)
+	}
+	// 未观测的表：整张跳过（restoreIP 已在基线不完整时先报错）。
+	if ops := restoreRouteOps([]TableRouteSnapshot{{Table: 1001}}); len(ops) != 0 {
+		t.Fatalf("unobserved table must be skipped: %+v", ops)
+	}
 }
 
 // ip 收敛失败（如 EPERM）→ 回滚并报错；错误串必须带 argv 与 stderr。

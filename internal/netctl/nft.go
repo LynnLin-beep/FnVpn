@@ -172,10 +172,11 @@ func (l *Loader) Snapshot(ctx context.Context) (Snapshot, error) {
 //  1. 丢弃表声明之前的空白/注释行（`nft list` 正常不会产出，但不要假设）；
 //  2. 校验首个有效行确实是我们这张表的声明（`table inet fnosvpn {` 或 `add table …`）；
 //     不是就返回 ok=false —— 拼不出脚本就不许当基线；
-//  3. 加来源注释头（谁在什么时候抓的、怎么重放）。注释在 nft 脚本里合法。
-//
-// 首个**有效行**（非注释/非空行）恒为 `table inet fnosvpn {`：审计要能一眼看出
-// 这份文件是「我们这张表」的声明，而不是一段无法定位的片段。
+//  3. 加来源注释头（谁在什么时候抓的、怎么重放）。注释在 nft 脚本里合法；
+//  4. 把 `delete table inet fnosvpn` 作为**脚本的第一条语句**（审查裁定 N2）。
+//     回滚必须一次 `nft -f` 完成：分成「先 delete 再 -f」两次事务会在中间留下
+//     「表已删未重建」的毫秒窗口，数据面会回落到 main 表（= 明文出口）。
+//     同一个 batch 里 delete + 定义是原子提交的，中间态对数据面不可见。
 func normalizeNftSnapshot(raw string, at time.Time) (string, bool) {
 	lines := strings.Split(raw, "\n")
 	start := -1
@@ -200,7 +201,9 @@ func normalizeNftSnapshot(raw string, at time.Time) (string, bool) {
 	var b strings.Builder
 	fmt.Fprintf(&b, "# fnosvpn rollback snapshot — source: nft list table inet %s\n", tableName)
 	fmt.Fprintf(&b, "# captured: %s\n", at.UTC().Format(time.RFC3339))
-	fmt.Fprintf(&b, "# replay: nft delete table inet %s && nft -f <this file>\n", tableName)
+	fmt.Fprintf(&b, "# replay: single transaction — nft -f <this file> (delete table + table definition)\n")
+	// 单事务：先删再建，都在这一份脚本里。
+	fmt.Fprintf(&b, "delete table inet %s\n", tableName)
 	b.WriteString(body)
 	return b.String(), true
 }
@@ -231,7 +234,7 @@ func (l *Loader) Load(ctx context.Context, text string) (Receipt, error) {
 func (l *Loader) loadFrom(ctx context.Context, text string, snap Snapshot) (Receipt, error) {
 	p := RulesetPath(l.runDir)
 	if _, err := l.ex.WriteFile(ctx, p, []byte(text), 0o600); err != nil {
-		return Receipt{}, fmt.Errorf("%w: write ruleset failed: %v", ErrLoadFailed, err)
+		return Receipt{}, fmt.Errorf("%w: precheck failed: write ruleset %s: %v", ErrLoadFailed, p, err)
 	}
 	if err := l.run(ctx, []string{nftBin, "-c", "-f", p}, nftTimeout); err != nil {
 		// 预检失败 = 内核未被触碰：不回滚（回滚会写文件、发命令，且可能因表不存在而
@@ -285,11 +288,11 @@ func (l *Loader) Restore(ctx context.Context, snap Snapshot) error {
 	if snap.Unobserved {
 		return nil
 	}
-	if err := l.runExpectAbsent(ctx, []string{nftBin, "delete", "table", "inet", tableName}); err != nil {
-		return fmt.Errorf("delete table: %v", err)
-	}
 	if !snap.replayable() {
 		// 观测到「此前没有我们的表」：删掉即恢复原状，绝不喂一个空文件给 nft。
+		if err := l.runExpectAbsent(ctx, deleteTableArgv()); err != nil {
+			return fmt.Errorf("delete table: %v", err)
+		}
 		return nil
 	}
 	p := rollbackPath(l.runDir)
@@ -300,6 +303,11 @@ func (l *Loader) Restore(ctx context.Context, snap Snapshot) error {
 		return fmt.Errorf("restore: %v", err)
 	}
 	return nil
+}
+
+// deleteTableArgv 是「删掉我们自己那张表」的 argv（唯一允许我们删的表）。
+func deleteTableArgv() []string {
+	return []string{nftBin, "delete", "table", "inet", tableName}
 }
 
 // runRaw 只把「executor 层面的失败」翻译成 error；非零退出码照原样返回给调用方判断。

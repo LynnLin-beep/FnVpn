@@ -9,5 +9,4 @@
 /usr/sbin/ip -4 route get 1.1.1.1 mark 0x5601
 /usr/sbin/ip -4 -j rule show
 /usr/sbin/ip -4 route replace default via 10.0.0.1 dev fnv-wg0 src 10.181.0.2 metric 100 table 1001
-/usr/sbin/nft delete table inet fnosvpn
 /usr/sbin/nft -f /var/lib/fnosvpn/run/ruleset.nft.rollback

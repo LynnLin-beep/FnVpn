@@ -82,9 +82,12 @@ func VerifyRoute(ctx context.Context, ex exec.Executor, probe netip.Addr, mark u
 	if chk.Raw == "" {
 		return chk, nil // DryRun 未注入：Observed=false（不算通过，也不算失败）
 	}
-	chk.Iface, chk.Table, chk.Observed = parseRouteGet(chk.Raw)
+	iface, table, parsed := parseRouteGet(chk.Raw)
+	// 拿到了输出就是「观测到了」；解析不出 dev 说明输出形态不在预期内，判失败（fail-closed，
+	// N3）：把「看不懂的输出」当成通过，是自检最典型的假绿。
+	chk.Iface, chk.Table, chk.Observed = iface, table, true
 	chk.Checked = 1
-	chk.OK = chk.Observed && chk.Iface == wantIface
+	chk.OK = parsed && iface == wantIface
 	if !chk.OK {
 		return chk, fmt.Errorf("%w: probe %s mark %s went via %q (want %q); raw: %s",
 			ErrRouteVerifyFailed, probe, policy.MarkString(mark), chk.Iface, wantIface, rawSummary(chk.Raw))
@@ -137,7 +140,13 @@ func VerifyManagement(ctx context.Context, ex exec.Executor, mgmt netip.Addr, ma
 		iface, table, ok := parseRouteGet(raw)
 		chk.Iface, chk.Table, chk.Observed, chk.Raw = iface, table, true, raw
 		chk.Checked++
-		if ok && strings.HasPrefix(iface, tunnelIfacePrefix) {
+		if !ok {
+			// 观测到了输出、但解析不出 dev（N3：fail-closed，不许 Observed=true/OK=true）。
+			chk.OK = false
+			return chk, fmt.Errorf("%w: management lookup with mark %s produced output without a dev (unparseable); raw: %s",
+				ErrRouteVerifyFailed, policy.MarkString(m), rawSummary(raw))
+		}
+		if strings.HasPrefix(iface, tunnelIfacePrefix) {
 			chk.OK = false
 			return chk, fmt.Errorf("%w: mark %s 会把管理流量带进隧道 %q（management %s would leave via %q, dev must not be %s*）; raw: %s",
 				ErrRouteVerifyFailed, policy.MarkString(m), iface, mgmt, iface, tunnelIfacePrefix, rawSummary(raw))
