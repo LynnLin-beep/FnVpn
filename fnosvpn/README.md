@@ -37,6 +37,8 @@
 3. 「实例 → 新建」→ WireGuard → 服务端 → 设端口与网段 → 预览 → 应用。
 4. 「对端 → 新增设备」→ 扫码连接（配置只显示一次，请立即保存）。
 
-## 反馈
+## 作者与反馈
+
+作者 / 维护者 / 发布者：**LynnLin-beep**（https://github.com/LynnLin-beep）
 
 问题与建议：<https://github.com/LynnLin-beep/FnVpn/issues>

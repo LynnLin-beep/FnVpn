@@ -4,7 +4,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-informational.svg)](LICENSE)
 [![Go](https://img.shields.io/badge/Go-1.22%2B-00ADD8.svg)](https://go.dev)
 
-把飞牛 NAS 变成一个**能当服务端、也能当客户端**的 VPN 中枢：选协议 → 选角色 → 起停，
+作者：[LynnLin-beep](https://github.com/LynnLin-beep)　·　把飞牛 NAS 变成一个**能当服务端、也能当客户端**的 VPN 中枢：选协议 → 选角色 → 起停，
 再用策略路由决定「哪类流量走哪条隧道」。多隧道并存，不抢默认路由。
 
 桌面端形态是 fnOS 应用（`.fpk`），控制台在浏览器里；数据面直接跑在宿主内核（**不使用 Docker**）。
@@ -66,17 +66,17 @@
 内容与仓库一致，实测下载的 fpk 与仓库字节相同）：
 
 ```
-https://cdn.jsdelivr.net/gh/LynnLin-beep/FnVpn@v0.1.0/fnpack.json
+https://cdn.jsdelivr.net/gh/LynnLin-beep/FnVpn@v0.1.1/fnpack.json
 ```
 
 `fnpack.json` 里的包路径是相对路径，客户端会按同一基址解析，因此镜像源能完整取到图标、README 与 `.fpk`。
-若之后更新版本，把 URL 里的 `@v0.1.0` 换成新 tag（或 `@master` 跟随最新提交，但不建议用于生产）。
+若之后更新版本，把 URL 里的 `@v0.1.1` 换成新 tag（或 `@master` 跟随最新提交，但不建议用于生产）。
 
 ### 方式 B：手动安装 fpk
 
 ```bash
 # 从 Releases 下载对应架构的 fpk，然后在 NAS 上：
-sudo appcenter-cli install-fpk fnosvpn_v0.1.0_amd64.fpk
+sudo appcenter-cli install-fpk fnosvpn_v0.1.1_amd64.fpk
 ```
 
 ### 方式 C：源码安装
@@ -250,7 +250,7 @@ Release 不再重新构建，只校验哈希后发布仓库内的 fpk —— 保
 1. 改 `packaging/fpk/manifest` 与 `fnpack.json` 的版本号（保持一致）。
 2. 本地验证：`make test && (cd web && npm ci && npm run build) && make fpk`。
 3. 更新 `fnpack.json` 的 `releases.<version>.packages.{x86,arm}`：`download_url`、`sha256`、`size`（脚本会打印）。
-4. 打 tag 并推送：`git tag v0.1.0 && git push origin v0.1.0` → Release 工作流跑测试、打双架构 fpk、创建 Release。
+4. 打 tag 并推送：`git tag v0.1.1 && git push origin v0.1.1` → Release 工作流跑测试、打双架构 fpk、创建 Release。
 5. 若仓库归属变化，先跑一次：`scripts/rename-module.sh github.com/<you>/<repo>`。
 
 ---
@@ -266,7 +266,7 @@ git remote add origin git@github.com:<you>/<repo>.git
 git push -u origin master
 
 # 3) 打首个版本标签，触发 Release 工作流（跑测试 → 打双架构 fpk → 创建 Release）
-git tag v0.1.0 && git push origin v0.1.0
+git tag v0.1.1 && git push origin v0.1.1
 ```
 
 推送前建议自检（CI 会做的事，本地都能跑）：

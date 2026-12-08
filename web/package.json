@@ -1,7 +1,7 @@
 {
   "name": "fnosvpn-web",
   "private": true,
-  "version": "0.1.0",
+  "version": "0.1.1",
   "type": "module",
   "scripts": {
     "dev": "vite",
@@ -18,5 +18,7 @@
     "@preact/preset-vite": "^2.9.0",
     "typescript": "^5.5.0",
     "vite": "^5.4.0"
-  }
+  },
+  "author": "LynnLin-beep",
+  "license": "MIT"
 }

@@ -1,3 +1,11 @@
+# 0.1.1
+
+元数据与署名调整，无功能变化。
+
+- 开发者 / 发布者 / 源作者 / LICENSE 版权人统一为 **LynnLin-beep**
+- 打包链路固定工具链（Go 1.23.4 + Node 24），版本号单一来源（`scripts/version.sh` 读 `fnpack.json`）
+- 构建产物可复现：CI 会比对「源码构建」与「仓库内 fpk」；Release 只发布仓库内 fpk
+
 # 0.1.0
 
 首个公开版本。
