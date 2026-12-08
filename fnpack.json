@@ -41,13 +41,13 @@
           "packages": {
             "x86": {
               "download_url": "./fnosvpn/fpk/fnosvpn_v0.1.0_amd64.fpk",
-              "sha256": "26a87397df0b21af4676ada7a119db51b53f851404ff4538c382ea392db925a3",
-              "size": 4924664
+              "sha256": "6166ff7cdcaa5af23f9efc9e177ca83ad5b68d51c387c61ffc9fb91003ecd83a",
+              "size": 4925040
             },
             "arm": {
               "download_url": "./fnosvpn/fpk/fnosvpn_v0.1.0_arm64.fpk",
-              "sha256": "6be9950a386b7be64ae03cdd39e3745e635fdcb52ff9535fa107af622bf5bfe9",
-              "size": 4532844
+              "sha256": "3d1426c42e8ba306291ed7a56abd9d34d8c555ae67611349ea4467a2f97eaada",
+              "size": 4533208
             }
           }
         }
