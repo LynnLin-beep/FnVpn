@@ -77,7 +77,7 @@ pack_one() {
   # fpk 载荷：二进制 + root 侧安装材料（用户装完后按 README 跑一次）
   cp -r packaging/systemd "${appdir}/systemd"
   mkdir -p "${appdir}/scripts"
-  cp scripts/install.sh scripts/uninstall.sh "${appdir}/scripts/"
+  cp scripts/install.sh scripts/uninstall.sh scripts/reset-password.sh "${appdir}/scripts/"
   cp LICENSE "${appdir}/LICENSE"
   [ -d docs ] && mkdir -p "${appdir}/docs" && cp -r docs/superpowers/specs "${appdir}/docs/" || true
 

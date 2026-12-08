@@ -1,6 +1,6 @@
 #!/bin/bash
-# 卸载前：先停服务，避免卸载过程中数据面仍在跑。
+# 卸载前：停进程（数据留待 fnOS 处理应用数据目录）。
 set -uo pipefail
-sudo -n /usr/bin/systemctl stop fnosvpn 2>/dev/null || true
-sudo -n /usr/bin/systemctl disable fnosvpn 2>/dev/null || true
+APPDEST="${TRIM_APPDEST:-/var/apps/fnosvpn/target}"
+"${APPDEST}/cmd/main" stop >/dev/null 2>&1 || true
 exit 0

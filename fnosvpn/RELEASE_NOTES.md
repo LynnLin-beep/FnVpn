@@ -1,3 +1,13 @@
+# 0.1.3
+
+**原生直装直启，不用 Docker**：应用声明 `run-as: root`，由应用自己管理守护进程
+（`pidfile` + 看门狗，异常退出 2 秒自愈），因此不再需要 systemd unit、sudoers 或用户进 SSH。
+
+- 安装完成即启动，管理员口令在安装结束时弹一次（`TRIM_TEMP_LOGFILE`）
+- 数据、配置、主密钥全部放在应用数据目录（`TRIM_PKGVAR`），升级不丢
+- 忘记口令：`sudo <应用目录>/scripts/reset-password.sh`
+- 兼容兜底：若某版 fnOS 不允许 root 模式，自动退回"极窄 sudo + systemd unit"路径
+
 # 0.1.2
 
 **装完即可启用**：安装钩子如果以 root 运行，会自动完成 systemd unit 与 sudoers 安装、

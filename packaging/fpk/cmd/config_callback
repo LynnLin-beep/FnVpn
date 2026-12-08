@@ -1,5 +1,7 @@
 #!/bin/bash
-# 配置变更后重启服务使监听地址等生效（失败不阻断，用户可在 UI 内改）。
+# 配置变更：重启即可（自管模式下 stop+start）。
 set -uo pipefail
-sudo -n /usr/bin/systemctl restart fnosvpn 2>/dev/null || true
+APPDEST="${TRIM_APPDEST:-/var/apps/fnosvpn/target}"
+"${APPDEST}/cmd/main" stop >/dev/null 2>&1 || true
+"${APPDEST}/cmd/main" start >/dev/null 2>&1 || true
 exit 0

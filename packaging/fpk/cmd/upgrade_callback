@@ -1,18 +1,7 @@
 #!/bin/bash
-# 升级后：重跑一次安装（幂等：保留配置与口令，只刷新二进制/unit/sudoers），然后启动。
+# 升级后：保留数据与口令，直接拉起新版本。
 set -uo pipefail
-LOGFILE="${TRIM_TEMP_LOGFILE:-/dev/null}"
 APPDEST="${TRIM_APPDEST:-/var/apps/fnosvpn/target}"
-INSTALLER="${APPDEST}/scripts/install.sh"
-log() { echo "$(date '+%F %T') $*" >>"${TRIM_PKGVAR:-/tmp}/fnosvpn-lifecycle.log" 2>/dev/null || true; }
-
-if [ "$(id -u)" -eq 0 ] && [ -x "${INSTALLER}" ]; then
-  if out=$("${INSTALLER}" --non-interactive 2>&1); then
-    log "upgrade_callback: setup ok"
-    exit 0
-  fi
-  log "upgrade_callback: setup failed: ${out}"
-fi
-sudo -n /usr/bin/systemctl daemon-reload 2>/dev/null || true
-sudo -n /usr/bin/systemctl start fnosvpn 2>/dev/null || true
+"${APPDEST}/cmd/main" prepare >/dev/null 2>&1 || true
+"${APPDEST}/cmd/main" start >/dev/null 2>&1 || true
 exit 0

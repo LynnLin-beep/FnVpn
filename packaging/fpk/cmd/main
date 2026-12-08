@@ -1,55 +1,202 @@
 #!/bin/bash
-# fnosvpn 生命周期入口（fnOS 在启用/停用/轮询时调用）。
+# FnVPN 生命周期入口（fnOS 启用/停用/轮询时调用）。
 #
-# 分工：
-#   - 控制面是 **root 常驻服务**（数据面需要 CAP_NET_ADMIN）；
-#   - 本脚本以 package 身份运行，只经 /etc/sudoers.d/fnosvpn 的四条白名单命令启停它；
-#   - 若 sudo 不可用（root 侧安装没做过），会退回直接调用 systemctl（仅在脚本本身是 root 时有效），
-#     并在失败时给出**可直接复制**的修复命令。
+# 为什么不再依赖 systemd 与 sudo：
+#   VPN 数据面必须有 CAP_NET_ADMIN，而 fpk 以 package 运行时拿不到；
+#   社区实践（自动开关机 fpk 等）证明"手动/第三方源安装"的 fpk 用 run-as: root 是能生效的。
+#   因此本应用声明 run-as: root，并由**自己**管理守护进程：pidfile + 看门狗循环。
+#   —— 不装 unit、不写 sudoers、不需要用户在 SSH 里做任何事。
+#
+# 兼容：若某版 fnOS 把 root 模式拒绝、应用仍以 package 运行，则退回
+#   "sudo -n systemctl" 的旧路径（unit 已在该环境下由脚本安装），行为与 0.1.2 一致。
 set -uo pipefail
 
-UNIT="fnosvpn"
-LOGFILE="${TRIM_TEMP_LOGFILE:-/dev/null}"
 APPDEST="${TRIM_APPDEST:-/var/apps/fnosvpn/target}"
-INSTALLER="${APPDEST}/scripts/install.sh"
+PKGVAR="${TRIM_PKGVAR:-/var/apps/fnosvpn/var}"
+BIN="${APPDEST}/fnosvpn"
+ETC="${PKGVAR}/etc"
+DATA="${PKGVAR}/data"
+LOGDIR="${PKGVAR}/logs"
+RUNDIR="${PKGVAR}/run"
+PIDFILE="${RUNDIR}/fnosvpn.pid"
+CONFIG="${ETC}/config.toml"
+SERVLOG="${LOGDIR}/serve.log"
+LOGFILE="${TRIM_TEMP_LOGFILE:-/dev/null}"
+LISTEN="${FNOSVPN_LISTEN:-0.0.0.0:8099}"
+PORT="${LISTEN##*:}"
+UNIT="fnosvpn"
 
-log() { echo "$(date '+%F %T') $*" >>"${TRIM_PKGVAR:-/tmp}/fnosvpn-lifecycle.log" 2>/dev/null || true; }
+log() { echo "$(date '+%F %T') $*" >>"${PKGVAR}/lifecycle.log" 2>/dev/null || true; }
 fail() { echo "$*" >"${LOGFILE}" 2>/dev/null || true; log "ERROR: $*"; exit 1; }
 
-# 启停：优先用极窄 sudo；失败则尝试直接调用（root 场景），最后给出修复命令。
+# 自管模式：root 身份，或显式测试开关（本地验证用，不影响生产）
+self_managed() { [ "$(id -u)" -eq 0 ] || [ "${FNOSVPN_SELF_MANAGED:-0}" = "1" ]; }
+
+SUPERVISOR_MARK="fnosvpn-supervisor"
+
+# 精确进程查找：扫 /proc/*/cmdline 逐字段比对 argv，而不是 pkill -f 的正则匹配。
+# 为什么：pkill -f 会命中任何"命令行里含该字符串"的进程——包括正在 tail/grep 这个路径的
+# 运维 shell，甚至脚本自己（实测踩过）。argv 精确比对没有这个问题。
+pids_with_argv() {
+  local want="$1" f pid
+  for f in /proc/[0-9]*/cmdline; do
+    [ -r "${f}" ] || continue
+    pid=${f#/proc/}; pid=${pid%/cmdline}
+    [ "${pid}" = "$$" ] && continue
+    tr '\0' '\n' <"${f}" 2>/dev/null | grep -Fxq -- "${want}" && printf '%s\n' "${pid}"
+  done
+}
+
+# serve 进程：argv = <BIN> serve --config ...
+serve_pids() {
+  local f pid first second
+  for f in /proc/[0-9]*/cmdline; do
+    [ -r "${f}" ] || continue
+    pid=${f#/proc/}; pid=${pid%/cmdline}
+    [ "${pid}" = "$$" ] && continue
+    { IFS= read -r first; IFS= read -r second; } < <(tr '\0' '\n' <"${f}" 2>/dev/null)
+    [ "${first}" = "${BIN}" ] && [ "${second}" = "serve" ] && printf '%s\n' "${pid}"
+  done
+}
+
+supervisor_alive() { [ -n "$(pids_with_argv "${SUPERVISOR_MARK}")" ]; }
+
+pid_alive() {
+  local pid
+  pid=$(cat "${PIDFILE}" 2>/dev/null) || return 1
+  [ -n "${pid}" ] || return 1
+  kill -0 "${pid}" 2>/dev/null
+}
+
+port_open() { (exec 3<>"/dev/tcp/127.0.0.1/${PORT}") >/dev/null 2>&1; }
+
+# 端口必须与"实际生效的配置"一致：配置可能来自上一版安装或用户手改，
+# 用环境默认值去探活会白等 20 秒并误报启动失败（0.1.2 实测踩过）。
+refresh_port() {
+  local line
+  line=$(grep -E '^[[:space:]]*listen[[:space:]]*=' "${CONFIG}" 2>/dev/null | head -n1 || true)
+  if [ -n "${line}" ]; then
+    LISTEN=$(printf '%s' "${line}" | sed -E 's/^[^"]*"([^"]*)".*/\1/')
+    PORT="${LISTEN##*:}"
+  fi
+}
+
+prepare() {
+  mkdir -p "${ETC}" "${DATA}" "${LOGDIR}" "${RUNDIR}" 2>/dev/null || true
+  chmod 700 "${ETC}" "${DATA}" 2>/dev/null || true
+  if [ ! -f "${CONFIG}" ]; then
+    cat >"${CONFIG}" <<CFG
+# FnVPN 主配置（应用数据目录内，升级不覆盖）。改后重启应用即可生效。
+listen = "${LISTEN}"
+data_dir = "${DATA}"
+exec_mode = "live"
+log_level = "info"
+master_key_path = "${ETC}/master.key"
+CFG
+    chmod 600 "${CONFIG}" 2>/dev/null || true
+    log "wrote default config: ${CONFIG} (listen=${LISTEN})"
+  fi
+  refresh_port
+}
+
+start_direct() {
+  prepare
+  [ -x "${BIN}" ] || fail "启动失败：找不到可执行文件 ${BIN}"
+
+  # 已经在跑：先看端口（最可靠），再看 pidfile/看门狗，避免重复拉起导致端口打架。
+  if port_open; then log "start: port ${PORT} already open"; return 0; fi
+  if pid_alive; then log "start: pid alive, waiting"; else
+    # 有看门狗但还没起来（可能正在退避重启）：等一会儿再看，仍不行就清掉重来。
+    if supervisor_alive; then
+      for _ in $(seq 1 10); do port_open && return 0; sleep 0.5; done
+      log "start: stale supervisor, killing"
+      local sp
+      for sp in $(pids_with_argv "${SUPERVISOR_MARK}"); do kill -TERM "${sp}" 2>/dev/null || true; done
+      for sp in $(serve_pids); do kill -TERM "${sp}" 2>/dev/null || true; done
+      sleep 0.5
+    fi
+  fi
+
+  # 看门狗：serve 异常退出（非 0）时 2s 后重启；正常退出（SIGTERM → 0）则结束循环。
+  # 用 argv[0]=fnosvpn-supervisor 作为可精确匹配的进程名（便于去重与清理）。
+  setsid bash -c '
+    bin="$1"; cfg="$2"; logfile="$3"
+    while :; do
+      "$bin" serve --config "$cfg" >>"$logfile" 2>&1
+      rc=$?
+      [ "$rc" -eq 0 ] && exit 0
+      echo "$(date "+%F %T") serve exited rc=$rc, restart in 2s" >>"$logfile"
+      sleep 2
+    done
+  ' "${SUPERVISOR_MARK}" "${BIN}" "${CONFIG}" "${SERVLOG}" >>"${SERVLOG}" 2>&1 &
+  local pid=$!
+  echo "${pid}" >"${PIDFILE}"
+  refresh_port
+  log "start: spawned supervisor pid=${pid}"
+  for _ in $(seq 1 40); do
+    if port_open; then log "start: ready on :${PORT}"; return 0; fi
+    sleep 0.5
+  done
+  fail "启动失败：${PORT} 端口 20 秒内未就绪。
+
+最近日志（${SERVLOG}）：
+$(tail -n 20 "${SERVLOG}" 2>/dev/null)"
+}
+
+stop_direct() {
+  local pid
+  pid=$(cat "${PIDFILE}" 2>/dev/null || true)
+  if [ -n "${pid}" ]; then
+    kill -TERM -- "-${pid}" 2>/dev/null || kill -TERM "${pid}" 2>/dev/null || true
+    for _ in $(seq 1 20); do pid_alive || break; sleep 0.5; done
+    kill -KILL -- "-${pid}" 2>/dev/null || true
+  fi
+  local sp
+  for sp in $(pids_with_argv "${SUPERVISOR_MARK}"); do kill -TERM "${sp}" 2>/dev/null || true; done
+  for sp in $(serve_pids); do kill -KILL "${sp}" 2>/dev/null || true; done
+  rm -f "${PIDFILE}"
+  log "stop: done"
+}
+
+# ---- 旧路径（run-as=package 的环境）：极窄 sudo + systemd unit ----
 ctl() {
-  local action="$1"; shift
-  local out
+  local action="$1"; shift; local out
   if out=$(sudo -n /usr/bin/systemctl "${action}" "${UNIT}" "$@" 2>&1); then return 0; fi
   if [ "$(id -u)" -eq 0 ] && out=$(/usr/bin/systemctl "${action}" "${UNIT}" "$@" 2>&1); then return 0; fi
-  printf '%s' "${out}"
-  return 1
+  printf '%s' "${out}"; return 1
+}
+legacy_hint() {
+  printf '%s' "启动失败：$1
+
+本机未能以 root 运行（run-as 未生效）。若要让 VPN 工作，需要一次 root 侧安装：
+  sudo ${APPDEST}/scripts/install.sh --non-interactive"
 }
 
 case "${1:-}" in
+  prepare)
+    # 仅供安装/升级钩子调用：准备目录与默认配置，不启动进程。
+    prepare; exit 0 ;;
   start)
-    log "start requested"
+    log "start requested (uid=$(id -u))"
+    if self_managed; then start_direct; exit $?; fi
     if out=$(ctl start); then exit 0; fi
-    if ! systemctl cat "${UNIT}" >/dev/null 2>&1; then
-      fail "启动失败：系统服务 ${UNIT} 尚未安装。
-
-请以 root 执行一次（安装包内已带）：
-  sudo ${INSTALLER} --non-interactive
-
-它会安装二进制、systemd unit 与 sudoers，并生成本次管理员口令。"
-    fi
-    fail "启动失败：${out}
-请以 root 执行一次：sudo ${INSTALLER} --non-interactive
-或手动：sudo systemctl start ${UNIT}"
+    fail "$(legacy_hint "${out}")"
     ;;
   stop)
-    log "stop requested"
-    if out=$(ctl stop); then exit 0; fi
-    fail "停止失败：${out}"
+    log "stop requested (uid=$(id -u))"
+    if self_managed; then stop_direct; exit 0; fi
+    out=$(ctl stop) || true
+    exit 0
     ;;
   status)
-    # 状态查询不需要特权：unprivileged 也能读 unit 状态，避免只读场景误报"未运行"。
-    if /usr/bin/systemctl is-active --quiet "${UNIT}" 2>/dev/null; then exit 0; fi
+    if self_managed; then
+      pid_alive && exit 0
+      supervisor_alive && port_open && exit 0
+      # 进程在但 pidfile 丢了（例如被人手动起过）：按端口兜底判断
+      port_open && exit 0
+      exit 3
+    fi
+    /usr/bin/systemctl is-active --quiet "${UNIT}" 2>/dev/null && exit 0
     exit 3
     ;;
   *)

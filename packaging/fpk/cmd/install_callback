@@ -1,41 +1,48 @@
 #!/bin/bash
-# 安装后：**在这里完成 root 侧安装**，目标是"装完即可启用"。
+# 安装后：准备运行环境 + 生成本次管理员口令（安装结束即弹窗显示），并直接启动。
 #
-# 关键点：fnOS 的应用中心以 root 执行 install_* 钩子（本脚本会先判断 id -u）。
-# 若确实是 root，就直接调用包内安装器：装 unit/sudoers、设好一次性口令并启动服务；
-# 若因 fnOS 版本差异不是 root，则退化为提示（不阻断安装），用户执行一条命令即可。
+# 前提：config/privilege 声明 run-as: root，因此本脚本以 root 运行，
+# 不需要 systemd unit、不需要 sudoers、不需要用户进 SSH。
 set -uo pipefail
-LOGFILE="${TRIM_TEMP_LOGFILE:-/dev/null}"
 APPDEST="${TRIM_APPDEST:-/var/apps/fnosvpn/target}"
-INSTALLER="${APPDEST}/scripts/install.sh"
-
-log() { echo "$(date '+%F %T') $*" >>"${TRIM_PKGVAR:-/tmp}/fnosvpn-lifecycle.log" 2>/dev/null || true; }
+PKGVAR="${TRIM_PKGVAR:-/var/apps/fnosvpn/var}"
+BIN="${APPDEST}/fnosvpn"
+CONFIG="${PKGVAR}/etc/config.toml"
+LOGFILE="${TRIM_TEMP_LOGFILE:-/dev/null}"
+log() { echo "$(date '+%F %T') $*" >>"${PKGVAR}/lifecycle.log" 2>/dev/null || true; }
 
 if [ "$(id -u)" -ne 0 ]; then
-  echo "FnVPN 已安装。
-要让 VPN 真正工作，需要一次 root 侧安装（安装包内已带）：
-  sudo ${INSTALLER} --non-interactive
-装完会显示一次管理员口令。" >>"${LOGFILE}" 2>/dev/null || true
-  log "install_callback: not root (uid=$(id -u))，已提示手动安装"
+  echo "FnVPN 已安装，但本机未以 root 运行安装钩子（uid=$(id -u)）。
+需要一次 root 侧安装：
+  sudo ${APPDEST}/scripts/install.sh --non-interactive" >>"${LOGFILE}" 2>/dev/null || true
+  log "install_callback: not root"
   exit 0
 fi
 
-if [ ! -x "${INSTALLER}" ]; then
-  echo "安装器缺失：${INSTALLER}" >>"${LOGFILE}" 2>/dev/null || true
-  exit 0
+"${APPDEST}/cmd/main" prepare || true
+
+PW=""
+if [ ! -s "${PKGVAR}/data/state.db" ]; then
+  PW=$("${BIN}" admin reset-password --config "${CONFIG}" 2>/dev/null || true)
 fi
 
-log "install_callback: running privileged installer"
-if out=$("${INSTALLER}" --non-interactive 2>&1); then
-  log "install_callback: setup ok"
-  exit 0
+if "${APPDEST}/cmd/main" start; then
+  STATE="已启动"
+else
+  STATE="启动失败（日志：${PKGVAR}/logs/serve.log）"
 fi
 
-echo "自动初始化失败，请手动执行：
-  sudo ${INSTALLER} --non-interactive
-
-错误摘要：
-${out}" >>"${LOGFILE}" 2>/dev/null || true
-log "install_callback: setup failed: ${out}"
-# 不阻断安装：应用仍可见，用户按提示补一步即可
+IP=$(hostname -I 2>/dev/null | awk '{print $1}')
+[ -n "${IP}" ] || IP='<NAS 地址>'
+MSG="FnVPN 安装完成：服务${STATE}"
+if [ -n "${PW}" ]; then
+  MSG="${MSG}
+管理员口令（只显示这一次，请立即保存）：${PW}"
+fi
+MSG="${MSG}
+控制台：http://${IP}:8099
+忘记口令：sudo ${APPDEST}/scripts/reset-password.sh"
+printf '%s\n' "${MSG}" >>"${LOGFILE}" 2>/dev/null || true
+printf '%s\n' "${MSG}"
+log "install_callback: ${STATE}"
 exit 0

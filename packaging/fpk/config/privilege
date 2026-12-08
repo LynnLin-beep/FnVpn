@@ -1,7 +1,5 @@
 {
   "defaults": {
-    "run-as": "package"
-  },
-  "username": "fnosvpn",
-  "groupname": "fnosvpn"
+    "run-as": "root"
+  }
 }
