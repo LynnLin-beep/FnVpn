@@ -21,6 +21,7 @@ RUNDIR="${PKGVAR}/run"
 PIDFILE="${RUNDIR}/fnosvpn.pid"
 CONFIG="${ETC}/config.toml"
 SERVLOG="${LOGDIR}/serve.log"
+GATEWAY_SOCK="${APPDEST}/app.sock"
 LOGFILE="${TRIM_TEMP_LOGFILE:-/dev/null}"
 LISTEN="${FNOSVPN_LISTEN:-0.0.0.0:8099}"
 PORT="${LISTEN##*:}"
@@ -120,15 +121,15 @@ start_direct() {
   # 看门狗：serve 异常退出（非 0）时 2s 后重启；正常退出（SIGTERM → 0）则结束循环。
   # 用 argv[0]=fnosvpn-supervisor 作为可精确匹配的进程名（便于去重与清理）。
   setsid bash -c '
-    bin="$1"; cfg="$2"; logfile="$3"
+    bin="$1"; cfg="$2"; logfile="$3"; sock="$4"
     while :; do
-      "$bin" serve --config "$cfg" >>"$logfile" 2>&1
+      "$bin" serve --config "$cfg" --listen-unix "$sock" >>"$logfile" 2>&1
       rc=$?
       [ "$rc" -eq 0 ] && exit 0
       echo "$(date "+%F %T") serve exited rc=$rc, restart in 2s" >>"$logfile"
       sleep 2
     done
-  ' "${SUPERVISOR_MARK}" "${BIN}" "${CONFIG}" "${SERVLOG}" >>"${SERVLOG}" 2>&1 &
+  ' "${SUPERVISOR_MARK}" "${BIN}" "${CONFIG}" "${SERVLOG}" "${GATEWAY_SOCK}" >>"${SERVLOG}" 2>&1 &
   local pid=$!
   echo "${pid}" >"${PIDFILE}"
   refresh_port

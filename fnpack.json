@@ -34,20 +34,20 @@
       "is_docker": false,
       "service_port": "8099",
       "releases": {
-        "0.1.4": {
-          "changelog": "修白屏：前端改为相对基址、服务端路由对网关子路径（/app/<name>/…）透明，网关挂载下页面与 API 均可正常访问；安装向导文案改为「装完即可用」。",
-          "updated_at": "2026-12-09T00:05:00+08:00",
+        "0.1.5": {
+          "changelog": "修复点图标无反应：入口改为飞牛「统一网关」(gatewayPrefix /app/fnosvpn + app.sock)，桌面/手机 App 内可直接打开且复用 NAS 登录态；同时保留独立端口入口作兜底。",
+          "updated_at": "2026-12-09T00:30:00+08:00",
           "os_min_version": "0.9.27",
           "packages": {
             "x86": {
-              "download_url": "./fnosvpn/fpk/fnosvpn_v0.1.4_amd64.fpk",
-              "sha256": "df04d18cb2d8bbe93d69d04bba11a02c478beab77c24467d04de68584690361c",
-              "size": 4936173
+              "download_url": "./fnosvpn/fpk/fnosvpn_v0.1.5_amd64.fpk",
+              "sha256": "88cca4d06cab4daf20eb2eeeea1b34f741f51909696e71748c679f7577a33a66",
+              "size": 4938165
             },
             "arm": {
-              "download_url": "./fnosvpn/fpk/fnosvpn_v0.1.4_arm64.fpk",
-              "sha256": "73b65b81ca7f5dbde199785c89ace1bf9e0489bace29c793793e417ed920fbd2",
-              "size": 4543850
+              "download_url": "./fnosvpn/fpk/fnosvpn_v0.1.5_arm64.fpk",
+              "sha256": "d78958a2ce48799af73a18c9f98f8e0449554d079d41843e5a45261adcd00ed6",
+              "size": 4545870
             }
           }
         }

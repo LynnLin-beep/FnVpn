@@ -273,3 +273,26 @@ func TestTrustProxyPrecedence(t *testing.T) {
 		}
 	})
 }
+
+// listen_unix 是 fnOS 统一网关的挂载点，必须能从配置文件读入，也必须允许命令行覆盖。
+func TestListenUnixFromFileAndFlag(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.toml")
+	if err := os.WriteFile(path, []byte(`listen_unix = "/var/apps/fnosvpn/target/app.sock"`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := Load([]string{"--config", path})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.ListenUnix != "/var/apps/fnosvpn/target/app.sock" {
+		t.Fatalf("listen_unix 未从文件读入: %q", cfg.ListenUnix)
+	}
+	cfg, err = Load([]string{"--config", path, "--listen-unix", "/tmp/x.sock"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.ListenUnix != "/tmp/x.sock" {
+		t.Fatalf("命令行应覆盖文件: %q", cfg.ListenUnix)
+	}
+}

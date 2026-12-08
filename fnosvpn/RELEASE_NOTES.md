@@ -1,3 +1,14 @@
+# 0.1.5
+
+**修复"点图标没反应"**：原来的入口是端口服务 + `type: url`（新标签页/外部 Web 视图），
+在飞牛桌面窗口与手机 App 里打不开。改为官方推荐的**统一网关**入口：
+
+- `ui/config`：`gatewayPrefix=/app/fnosvpn`、`gatewaySocket=app.sock`、`type=iframe`、`url=/app/fnosvpn`
+- 服务端新增 `--listen-unix`：监听 `${TRIM_APPDEST}/app.sock`（0660，自动清理残留 socket）
+- 生命周期脚本把它接上：`fnosvpn serve --listen-unix <target>/app.sock`
+- 保留独立端口入口 `fnosvpn.direct`（`http://<NAS>:8099`）作为排障兜底（`noDisplay` 隐藏）
+- 网关下复用 NAS 登录态，页面在桌面窗口内直接打开
+
 # 0.1.4
 
 **修复"应用在跑但打开是白屏"**：fnOS 网关可能把应用挂在子路径（`/app/<name>/…`）下转发，

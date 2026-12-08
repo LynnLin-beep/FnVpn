@@ -88,8 +88,9 @@ pack_one() {
   cp packaging/fpk/wizard/* "${outdir}/wizard/"
   cp packaging/fpk/ui/config "${outdir}/ui/config"
   cp fnosvpn/ICON.PNG fnosvpn/ICON_256.PNG "${outdir}/"
-  cp fnosvpn/ICON.PNG "${outdir}/ui/images/icon-64.png"
-  cp fnosvpn/ICON_256.PNG "${outdir}/ui/images/icon-256.png"
+  # 文档约定的尺寸占位是 icon_{0}.png → 文件名叫 icon_64.png / icon_256.png
+  cp fnosvpn/ICON.PNG "${outdir}/ui/images/icon_64.png"
+  cp fnosvpn/ICON_256.PNG "${outdir}/ui/images/icon_256.png"
   chmod +x "${outdir}/cmd/"*
 
   # manifest：填版本与 platform

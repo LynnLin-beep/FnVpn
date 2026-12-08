@@ -19,6 +19,11 @@ type Config struct {
 	MasterKeyPath    string `toml:"master_key_path"`
 	DevAdminPassword string `toml:"dev_admin_password"`
 
+	// ListenUnix 是可选 Unix Socket 路径。fnOS「统一网关」要求应用监听
+	// ${TRIM_APPDEST}/app.sock，由系统校验 NAS 登录态后转发到它；
+	// 端口服务（listen）仍然保留，供直连/排障使用。
+	ListenUnix string `toml:"listen_unix"`
+
 	// TrustProxy 表示管理服务是否部署在可信反向代理之后（决定是否采信 X-Forwarded-For）。
 	//
 	// 默认 false：XFF 是客户端完全可控的头，直连场景下采信它等于让攻击者每次请求
@@ -49,6 +54,7 @@ func Load(args []string) (Config, error) {
 	fs.StringVar(&cfg.ExecRoot, "exec-root", cfg.ExecRoot, "dry-run shadow root")
 	fs.StringVar(&cfg.LogLevel, "log-level", cfg.LogLevel, "debug|info|warn|error")
 	fs.StringVar(&cfg.MasterKeyPath, "master-key", cfg.MasterKeyPath, "master key path")
+	fs.StringVar(&cfg.ListenUnix, "listen-unix", cfg.ListenUnix, "optional unix socket path (fnOS gateway)")
 	fs.BoolVar(&cfg.TrustProxy, "trust-proxy", cfg.TrustProxy, "trust X-Forwarded-For (behind your own proxy)")
 	if err := fs.Parse(args); err != nil {
 		return Config{}, err
@@ -99,6 +105,9 @@ func merge(dst *Config, file Config, fs *flag.FlagSet) {
 	}
 	if !set["master-key"] && file.MasterKeyPath != "" {
 		dst.MasterKeyPath = file.MasterKeyPath
+	}
+	if !set["listen-unix"] && file.ListenUnix != "" {
+		dst.ListenUnix = file.ListenUnix
 	}
 	if file.DevAdminPassword != "" && dst.DevAdminPassword == "" {
 		dst.DevAdminPassword = file.DevAdminPassword

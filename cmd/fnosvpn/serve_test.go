@@ -107,3 +107,38 @@ func TestServeRunsAndShutsDownGracefully(t *testing.T) {
 		t.Fatal("serve did not shut down after SIGTERM")
 	}
 }
+
+// listenUnix 必须能处理"上次被 SIGKILL 留下的 socket 文件"，
+// 并且拒绝在另一个活实例的 socket 上再起一个（否则两个进程抢同一个网关路径）。
+func TestListenUnixReclaimsStaleSocketAndDetectsLiveOne(t *testing.T) {
+	dir := t.TempDir()
+	sock := filepath.Join(dir, "app.sock")
+
+	ln, err := listenUnix(sock)
+	if err != nil {
+		t.Fatalf("首次监听应成功: %v", err)
+	}
+	if _, err := os.Stat(sock); err != nil {
+		t.Fatalf("socket 文件应存在: %v", err)
+	}
+	if _, err := listenUnix(sock); err == nil {
+		t.Fatal("活着的 socket 上再次监听必须报错（否则两实例抢同一入口）")
+	}
+	if err := ln.Close(); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+	// Go 关闭 unix listener 时会顺手删掉 socket 文件，所以这里不存在是正常的。
+	if err := os.Remove(sock); err != nil && !os.IsNotExist(err) {
+		t.Fatalf("remove: %v", err)
+	}
+
+	// 模拟被 SIGKILL 留下的残留文件：直接用普通文件占位
+	if err := os.WriteFile(sock, []byte("stale"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ln2, err := listenUnix(sock)
+	if err != nil {
+		t.Fatalf("残留 socket 应被清理后重新监听: %v", err)
+	}
+	_ = ln2.Close()
+}
