@@ -1,0 +1,110 @@
+package api
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"time"
+
+	"github.com/fnosvpn/fnosvpn/internal/auth"
+	"github.com/fnosvpn/fnosvpn/internal/store"
+)
+
+// lockHint 用实际锁定窗口渲染提示：文案写死"15 分钟"会在调窗口（或测试注入短窗口）后误导用户。
+func lockHint(d time.Duration) string {
+	if d >= time.Minute && d%time.Minute == 0 {
+		return fmt.Sprintf("%d 分钟后自动解锁", int(d/time.Minute))
+	}
+	return fmt.Sprintf("%s 后自动解锁", d)
+}
+
+type loginReq struct {
+	Password string `json:"password"`
+}
+
+type loginResp struct {
+	CSRF     string `json:"csrf"`
+	ReadOnly bool   `json:"readonly"`
+	Version  string `json:"version"`
+	DryRun   bool   `json:"dry_run"`
+}
+
+// auditLogin 写一条登录审计（kind=audit、severity=audit）。
+//
+// 只记 IP 与**原因**（bad_credentials / locked / internal），绝不记口令：
+// events.detail 是长期留存且可被读取的表面，口令一旦进去就被永久保存。
+func (s *Server) auditLogin(ctx context.Context, ip string, ok bool, reason string) {
+	ev := store.Event{Kind: "audit", Severity: "audit", Message: "login failed", Actor: ip,
+		Detail: "ip=" + ip + " reason=" + reason}
+	if ok {
+		ev.Message = "login ok"
+		ev.Detail = "ip=" + ip + " reason=ok"
+	}
+	if err := s.d.Store.AppendEvent(ctx, ev); err != nil {
+		// 审计失败不拖垮登录，但也绝不静默：否则"没有 audit 记录"会被误读成"没发生过"。
+		s.logr.Warn("audit: append login event failed", "message", ev.Message, "error", err.Error())
+	}
+}
+
+func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
+	ip := s.clientIP(r)
+	if !s.rl.allow(ip) {
+		// 限流拒绝不是"认证结论"（它可能是任何一个请求），因此不进审计表：
+		// 被洪水打的时候每个请求写一条事件，等于用审计表放大攻击。
+		// 真正该审计的是口令错误与锁定 —— 见下面两条路径。
+		WriteErr(w, http.StatusTooManyRequests, "RATE_LIMITED", "请求过于频繁，请稍后再试", "")
+		return
+	}
+	var req loginReq
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&req); err != nil {
+		WriteErr(w, http.StatusBadRequest, "BAD_JSON", "请求体不是合法 JSON", "")
+		return
+	}
+	sess, err := s.d.Auth.Login(r.Context(), req.Password, r.UserAgent(), ip)
+	if err != nil {
+		reason := "bad_credentials"
+		switch {
+		case errors.Is(err, auth.ErrLocked):
+			reason = "locked"
+			WriteErr(w, http.StatusTooManyRequests, "AUTH_LOCKED", "尝试次数过多，已临时锁定", lockHint(s.d.Auth.LockFor()))
+		case errors.Is(err, auth.ErrBadCredentials):
+			WriteErr(w, http.StatusUnauthorized, "AUTH_BAD_CREDENTIALS", "口令不正确", "")
+		default:
+			// 其它错误（如会话落库失败）也是"没登进来"，但原因不能伪装成口令错误。
+			reason = "internal"
+			WriteErr(w, http.StatusUnauthorized, "AUTH_BAD_CREDENTIALS", "口令不正确", "")
+		}
+		s.auditLogin(r.Context(), ip, false, reason)
+		return
+	}
+	// 成功也记：审计要能回答"谁在哪台机器上登进来过"，只有失败记录是不完整的。
+	s.auditLogin(r.Context(), ip, true, "")
+	http.SetCookie(w, &http.Cookie{
+		Name: sessionCookie, Value: sess.Token, Path: "/",
+		HttpOnly: true, SameSite: http.SameSiteStrictMode,
+		Expires: sess.Expires,
+	})
+	WriteJSON(w, http.StatusOK, loginResp{CSRF: sess.CSRF, ReadOnly: sess.ReadOnly, Version: s.d.Version, DryRun: s.d.DryRun})
+}
+
+func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
+	sess := sessionFrom(r)
+	if sess != nil {
+		_ = s.d.Auth.Logout(r.Context(), sess.Token)
+	}
+	http.SetCookie(w, &http.Cookie{Name: sessionCookie, Value: "", Path: "/", MaxAge: -1, HttpOnly: true, SameSite: http.SameSiteStrictMode})
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
+	sess := sessionFrom(r)
+	WriteJSON(w, http.StatusOK, map[string]any{
+		"readonly": sess.ReadOnly,
+		"csrf":     sess.CSRF,
+		"expires":  sess.Expires.UTC().Format(time.RFC3339),
+		"version":  s.d.Version,
+		"dry_run":  s.d.DryRun,
+	})
+}
