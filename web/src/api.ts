@@ -151,6 +151,15 @@ type ErrorEnvelope = {
   issues?: Issue[];
 };
 
+// API_BASE：以"文档所在目录"为基准，而不是站点根。
+//
+// 原因：fnOS 统一网关可能把应用挂在子路径（如 /app/fnosvpn/）下，
+// 此时写死 /api/v1/... 会请求到网关根路径 → 404 → 页面白屏或登录失败。
+const API_BASE = (() => {
+  const dir = new URL(".", window.location.href).pathname; // 一定以 / 结尾
+  return dir === "/" ? "" : dir.replace(/\/+$/, "");
+})();
+
 async function req<T>(path: string, init: RequestInit = {}): Promise<T> {
   const method = (init.method ?? "GET").toUpperCase();
   const headers = new Headers(init.headers);
@@ -159,7 +168,8 @@ async function req<T>(path: string, init: RequestInit = {}): Promise<T> {
 
   let res: Response;
   try {
-    res = await fetch(path, { ...init, method, headers, credentials: "same-origin" });
+    const url = path.startsWith("/") ? API_BASE + path : path;
+    res = await fetch(url, { ...init, method, headers, credentials: "same-origin" });
   } catch {
     throw new ApiError(0, "NETWORK_ERROR", "无法连接管理服务", "确认 fnosvpn serve 仍在运行，且页面与其同源");
   }

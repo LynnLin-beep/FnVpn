@@ -34,20 +34,20 @@
       "is_docker": false,
       "service_port": "8099",
       "releases": {
-        "0.1.3": {
-          "changelog": "原生直装直启：应用声明 run-as: root（手动/第三方源安装可用），自身管理守护进程（看门狗 + pidfile），不再需要 systemd、sudo 或 Docker；装完即启动，管理员口令在安装结束时弹出一次。",
-          "updated_at": "2026-12-08T23:10:00+08:00",
+        "0.1.4": {
+          "changelog": "修白屏：前端改为相对基址、服务端路由对网关子路径（/app/<name>/…）透明，网关挂载下页面与 API 均可正常访问；安装向导文案改为「装完即可用」。",
+          "updated_at": "2026-12-09T00:05:00+08:00",
           "os_min_version": "0.9.27",
           "packages": {
             "x86": {
-              "download_url": "./fnosvpn/fpk/fnosvpn_v0.1.3_amd64.fpk",
-              "sha256": "53481bc0f24e1c6b72d30ae3c0033f54566dfa30c13ab4f108b1986f511276a1",
-              "size": 4932445
+              "download_url": "./fnosvpn/fpk/fnosvpn_v0.1.4_amd64.fpk",
+              "sha256": "df04d18cb2d8bbe93d69d04bba11a02c478beab77c24467d04de68584690361c",
+              "size": 4936173
             },
             "arm": {
-              "download_url": "./fnosvpn/fpk/fnosvpn_v0.1.3_arm64.fpk",
-              "sha256": "e5487f43dac0fe7786800cb6bfd2536af54cb6f583921ebddff6d6cc0d6faf9b",
-              "size": 4539150
+              "download_url": "./fnosvpn/fpk/fnosvpn_v0.1.4_arm64.fpk",
+              "sha256": "73b65b81ca7f5dbde199785c89ace1bf9e0489bace29c793793e417ed920fbd2",
+              "size": 4543850
             }
           }
         }

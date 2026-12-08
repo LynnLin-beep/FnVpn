@@ -355,8 +355,49 @@ func TestStaticSPAServed(t *testing.T) {
 		t.Fatalf("SPA mount point <div id=\"app\"> missing: %s", body)
 	}
 	// 构建产物必须引用打包后的资源：没有它，页面拿到了 HTML 也是白屏。
-	if !strings.Contains(body, "/assets/") {
+	// 资源用**相对**基址（./assets/…），因为应用可能被网关挂在子路径下。
+	if !strings.Contains(body, "assets/") {
 		t.Fatalf("SPA index must reference built assets (run make web): %s", body)
+	}
+	if strings.Contains(body, `src="/assets/`) {
+		t.Fatalf("SPA 资源不得使用站点根绝对路径（子路径挂载时会 404 白屏）: %s", body)
+	}
+}
+
+// 网关子路径：fnOS 可能以 /app/<name>/... 反代到本服务。此时
+//   - 页面必须能在该前缀下正常返回（否则白屏）；
+//   - /app/<name>/assets/x 必须命中静态资源；
+//   - /app/<name>/api/v1/... 必须命中 API（而不是被静态处理器兜成 HTML）。
+func TestServedUnderGatewayPrefix(t *testing.T) {
+	srv, _ := newTestServer(t, "pw-123456")
+	h := srv.Handler()
+
+	for _, p := range []string{"/app/fnosvpn/", "/app/fnosvpn", "/app/fnosvpn/index.html"} {
+		rec := doJSON(t, h, "GET", p, nil, nil)
+		if rec.Code != http.StatusOK || !strings.Contains(rec.Header().Get("Content-Type"), "text/html") {
+			t.Fatalf("%s 应返回 SPA HTML，实际 %d %q", p, rec.Code, rec.Header().Get("Content-Type"))
+		}
+	}
+
+	// API 必须穿过前缀剥离开关：未登录 → 401 JSON，而不是 HTML。
+	rec := doJSON(t, h, "GET", "/app/fnosvpn/api/v1/auth/me", nil, nil)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("前缀下的 API 应命中鉴权（401），实际 %d，body=%s", rec.Code, rec.Body.String())
+	}
+
+	// 静态资源必须真的取得到（index.html 里引用的那一个）。
+	idx := doJSON(t, h, "GET", "/app/fnosvpn/", nil, nil).Body.String()
+	start := strings.Index(idx, "assets/")
+	if start < 0 {
+		t.Fatalf("index 未引用资源: %s", idx)
+	}
+	rel := idx[start:]
+	if end := strings.IndexAny(rel, `"'`); end > 0 {
+		rel = rel[:end]
+	}
+	rec = doJSON(t, h, "GET", "/app/fnosvpn/"+rel, nil, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("前缀下的静态资源 %s 应 200，实际 %d", rel, rec.Code)
 	}
 }
 

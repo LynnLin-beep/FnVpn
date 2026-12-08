@@ -4,6 +4,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/netip"
+	"strings"
 	"time"
 
 	"github.com/LynnLin-beep/FnVpn/internal/auth"
@@ -74,11 +75,49 @@ func NewServer(d Deps) *Server {
 // Handler 组装中间件链，顺序固定：
 // requestID → recover → 访问日志 →（路由内）会话 → CSRF → 只读拦截。
 func (s *Server) Handler() http.Handler {
-	var h http.Handler = s.mux
+	var h http.Handler = mountAgnostic(s.mux)
 	h = s.logRequests(h)
 	h = recoverPanic(s.logr.Error)(h)
 	h = requestID(h)
 	return h
+}
+
+// mountAgnostic 让路由对"应用被网关挂在子路径下"保持透明。
+//
+// 场景：fnOS 统一网关把应用以 /app/<name>/... 反代到本服务（index.html 也会在该前缀下
+// 被访问）。前端按相对基址发出的 /app/<name>/assets/x.js、/app/<name>/api/v1/... 若
+// 不剥前缀，就会全部落到静态处理器 → 404 → 页面白屏（0.1.3 真机现象）。
+//
+// 规则：只认三种"已知前缀"（/、/api/、/assets/）。其余路径逐段剥离，最多 3 段；
+// 剥完仍不认识就当作 SPA 路由回退到 /（本应用是单页、无客户端路由，回退安全）。
+func mountAgnostic(next http.Handler) http.Handler {
+	known := func(p string) bool {
+		return p == "/" || strings.HasPrefix(p, "/api/") || strings.HasPrefix(p, "/assets/")
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		p := r.URL.Path
+		if known(p) {
+			next.ServeHTTP(w, r)
+			return
+		}
+		trimmed := p
+		for i := 0; i < 3; i++ {
+			idx := strings.Index(trimmed[1:], "/")
+			if idx < 0 {
+				break
+			}
+			trimmed = trimmed[idx+1:]
+			if known(trimmed) {
+				r2 := r.Clone(r.Context())
+				r2.URL.Path = trimmed
+				next.ServeHTTP(w, r2)
+				return
+			}
+		}
+		r2 := r.Clone(r.Context())
+		r2.URL.Path = "/"
+		next.ServeHTTP(w, r2)
+	})
 }
 
 func (s *Server) routes() {

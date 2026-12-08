@@ -4,7 +4,7 @@
     "items": [
       {
         "type": "tips",
-        "helpText": "FnVPN 会把 VPN 数据面运行在宿主网络命名空间，需要一次 root 侧安装（systemd unit 与极窄 sudoers）。安装完成后按 README 执行 <code>sudo ./scripts/install.sh</code>。"
+        "helpText": "装完即可用：应用以 root 运行、自带守护进程，不需要 systemd / sudo / Docker。安装结束会弹出一次管理员口令，随后直接用桌面图标打开控制台。"
       },
       {
         "type": "switch",
