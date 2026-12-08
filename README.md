@@ -60,6 +60,18 @@
 2. 安装 **FnVPN**。
 3. **按下面「root 侧安装」做一次**（fpk 以 `package` 身份运行，拿不到 `CAP_NET_ADMIN`，数据面必须由 root 服务承载）。
 
+### 方式 A′：国内网络（推荐用镜像）
+
+`raw.githubusercontent.com` 在国内常被限速或不可达，可直接把下面这个地址加为外部源（jsDelivr 镜像，
+内容与仓库一致，实测下载的 fpk 与仓库字节相同）：
+
+```
+https://cdn.jsdelivr.net/gh/LynnLin-beep/FnVpn@v0.1.0/fnpack.json
+```
+
+`fnpack.json` 里的包路径是相对路径，客户端会按同一基址解析，因此镜像源能完整取到图标、README 与 `.fpk`。
+若之后更新版本，把 URL 里的 `@v0.1.0` 换成新 tag（或 `@master` 跟随最新提交，但不建议用于生产）。
+
 ### 方式 B：手动安装 fpk
 
 ```bash
