@@ -118,6 +118,15 @@ PY
   tar tzf "${outdir}/app.tgz" | grep -qx './ui/config' \
     || die "app.tgz 缺少 ./ui/config：桌面入口必须在 app/ui/ 下（否则不注册，卡片无「打开」）"
   [ ! -e "${outdir}/ui" ] || die "包根不应存在 ui/（那是 Docker 应用布局）"
+  # 入口 ID 必须与 manifest 的 desktop_applaunchname 完全一致，
+  # 否则飞牛解析不到默认入口 → 卡片没有「打开」、图标回退占位（0.1.5/0.1.6 踩过）。
+  local launch entry_keys
+  launch=$(sed -nE 's/^[[:space:]]*desktop_applaunchname[[:space:]]*=[[:space:]]*//p' "${outdir}/manifest" | head -n1)
+  entry_keys=$(python3 -c 'import json,sys;print(" ".join(json.load(open(sys.argv[1]))[".url"].keys()))' "${appdir}/ui/config")
+  case " ${entry_keys} " in
+    *" ${launch} "*) say "入口自检通过：${launch} ∈ {${entry_keys}}" ;;
+    *) die "desktop_applaunchname=${launch} 未出现在 ui/config 的入口里（现有：${entry_keys}）" ;;
+  esac
 
   local md5
   md5=$(md5sum "${outdir}/app.tgz" | awk '{print $1}') || die "计算 app.tgz md5 失败"

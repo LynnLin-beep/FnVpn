@@ -1,3 +1,15 @@
+# 0.1.7
+
+**修复应用卡片没有「打开」（第二处，真因）**：
+
+`manifest` 的 `desktop_applaunchname = fnosvpn.Application`，而 `ui/config` 里的入口 ID 是
+`fnosvpn.main`。飞牛要求两者**逐字一致** —— 不一致时解析不到默认入口，卡片上就只剩「停用」，
+图标也回退成占位图。
+
+- `desktop_applaunchname` → `fnosvpn.main`
+- 打包自检新增：入口 ID 必须出现在 `ui/config` 的 `.url` 键里，否则构建直接失败
+- 版本号 0.1.7
+
 # 0.1.6
 
 **修复应用卡片没有「打开」按钮**（点了没反应的真因）。

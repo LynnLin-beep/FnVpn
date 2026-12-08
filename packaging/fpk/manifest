@@ -1,5 +1,5 @@
 appname         = fnosvpn
-version         = 0.1.6
+version         = 0.1.7
 display_name    = FnVPN
 desc            = 多协议 VPN 中枢：WireGuard 一键成服务端或客户端，按源/目标/端口/进程做策略路由，多隧道并存、健康探测与故障切换。OpenVPN 与 IKEv2 在后续版本开放。
 platform        = all
@@ -10,7 +10,7 @@ distributor     = LynnLin-beep
 distributor_url = https://github.com/LynnLin-beep
 os_min_version  = 0.9.27
 desktop_uidir   = ui
-desktop_applaunchname = fnosvpn.Application
+desktop_applaunchname = fnosvpn.main
 service_port    = 8099
 checkport       = true
 ctl_stop        = true
