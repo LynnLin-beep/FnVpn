@@ -15,7 +15,6 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/LynnLin-beep/FnVpn/internal/auth"
 	"github.com/LynnLin-beep/FnVpn/internal/config"
 	"github.com/LynnLin-beep/FnVpn/internal/domain"
 	"github.com/LynnLin-beep/FnVpn/internal/exec"
@@ -149,9 +148,12 @@ func TestBootstrapKeepsExistingPassword(t *testing.T) {
 	}
 }
 
-// ②b 没给 DevAdminPassword 时生成随机口令：库里有哈希、stderr 打印且明确"一次"，
-// 而且打印出来的那串明文确实能登录（否则用户拿到的是一句谎话）。
-func TestBootstrapGeneratesPasswordOnce(t *testing.T) {
+// ②b 没给 DevAdminPassword 时**不生成口令**：留给用户首次打开控制台时设置。
+//
+// 这是 0.2.0 的语义变更：安装期打印的随机口令用户根本看不到（真机反馈），
+// 改为"首次进入设置"。因此这里要证明三件事：
+// 库里没有哈希、stderr 给出引导提示、且登录一定失败（不存在的口令不能被用）。
+func TestBootstrapLeavesPasswordUnsetUntilUserSetsIt(t *testing.T) {
 	cfg := testConfig(t) // DevAdminPassword 空
 	var stderr bytes.Buffer
 	a, err := build(context.Background(), cfg, quietLogger(), &stderr)
@@ -160,43 +162,76 @@ func TestBootstrapGeneratesPasswordOnce(t *testing.T) {
 	}
 	defer func() { _ = a.Close() }()
 
-	hash, err := a.Store.GetSetting(context.Background(), settingAdminPasswordHash)
-	if err != nil || hash == "" {
-		t.Fatalf("generated hash must be stored: %v", err)
+	if _, err := a.Store.GetSetting(context.Background(), settingAdminPasswordHash); err == nil {
+		t.Fatal("引导阶段不应写入任何口令哈希")
 	}
-	if !strings.HasPrefix(hash, "$argon2id$") {
-		t.Fatalf("stored value must be an argon2id hash, got %q", hash)
+	if !strings.Contains(stderr.String(), "尚未设置管理员口令") {
+		t.Fatalf("stderr 必须提示首次访问需设置口令: %q", stderr.String())
 	}
-	out := stderr.String()
-	if !strings.Contains(out, "只显示一次") {
-		t.Fatalf("stderr must say the password is shown once: %q", out)
+	if code := loginPassword(t, a.Handler, "anything-goes-1"); code != http.StatusUnauthorized {
+		t.Fatalf("未设置口令时登录必须 401，实际 %d", code)
 	}
-	pw := extractPrintedPassword(t, out)
-	if len(pw) != randomPasswordLen {
-		t.Fatalf("generated password must be %d chars, got %d", randomPasswordLen, len(pw))
+
+	// 引导态：state 说 needs_setup，setup 能一次设好并直接拿到会话。
+	rec := doJSON(t, a.Handler, "GET", "/api/v1/auth/state", nil, nil)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"needs_setup":true`) {
+		t.Fatalf("state 应报告 needs_setup=true: %d %s", rec.Code, rec.Body.String())
 	}
-	if code := loginPassword(t, a.Handler, pw); code != http.StatusOK {
-		t.Fatalf("printed password must be the one that was stored, got %d", code)
+	rec = doJSON(t, a.Handler, "POST", "/api/v1/auth/setup",
+		map[string]string{"password": "correct-horse-9", "confirm": "correct-horse-9"}, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("setup 应成功: %d %s", rec.Code, rec.Body.String())
+	}
+	cookie := ""
+	for _, c := range rec.Result().Cookies() {
+		if c.Name == "fnv_session" {
+			cookie = c.Value
+		}
+	}
+	if cookie == "" {
+		t.Fatal("setup 必须直接下发会话，否则用户要再登录一次")
+	}
+	if rec := doJSON(t, a.Handler, "GET", "/api/v1/auth/me", nil, map[string]string{"Cookie": "fnv_session=" + cookie}); rec.Code != http.StatusOK {
+		t.Fatalf("setup 后的会话应有效: %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := doJSON(t, a.Handler, "GET", "/api/v1/auth/state", nil, nil); strings.Contains(rec.Body.String(), `"needs_setup":true`) {
+		t.Fatal("设置完成后 state 不应再报告 needs_setup")
+	}
+	// 再来一次必须 409：否则这个公开接口就是"任何人可改口令"的后门。
+	rec = doJSON(t, a.Handler, "POST", "/api/v1/auth/setup", map[string]string{"password": "another-one-9"}, nil)
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("已设置后 setup 必须 409，实际 %d", rec.Code)
+	}
+	// 太短的口令必须被拒（且不落库）。
+	cfg2 := testConfig(t)
+	a2, err := build(context.Background(), cfg2, quietLogger(), io.Discard)
+	if err != nil {
+		t.Fatalf("build2: %v", err)
+	}
+	defer func() { _ = a2.Close() }()
+	rec = doJSON(t, a2.Handler, "POST", "/api/v1/auth/setup", map[string]string{"password": "short"}, nil)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("过短口令必须 400，实际 %d", rec.Code)
 	}
 }
 
-// ③ 口令明文绝不进日志：logger 里不能出现口令（stderr 是唯一出口）。
-func TestGeneratedPasswordNeverReachesLogger(t *testing.T) {
+// ③ 用户自己设置的口令也不得进日志（logger 是会被采集的，stderr 才是当场可见的那一屏）。
+func TestSetupPasswordNeverReachesLogger(t *testing.T) {
 	cfg := testConfig(t)
 	var logBuf bytes.Buffer
 	logger := slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelDebug}))
-	var stderr bytes.Buffer
-	a, err := build(context.Background(), cfg, logger, &stderr)
+	a, err := build(context.Background(), cfg, logger, io.Discard)
 	if err != nil {
 		t.Fatalf("build: %v", err)
 	}
 	defer func() { _ = a.Close() }()
-	pw := extractPrintedPassword(t, stderr.String())
-	if pw == "" {
-		t.Fatal("expected a generated password on stderr")
+
+	const pw = "logger-must-not-see-1"
+	if rec := doJSON(t, a.Handler, "POST", "/api/v1/auth/setup", map[string]string{"password": pw}, nil); rec.Code != http.StatusOK {
+		t.Fatalf("setup: %d %s", rec.Code, rec.Body.String())
 	}
 	if strings.Contains(logBuf.String(), pw) {
-		t.Fatal("generated password leaked into the logger")
+		t.Fatal("管理员口令泄露进了 logger")
 	}
 }
 
@@ -351,16 +386,14 @@ func TestBuildWiresTrustProxyToAPI(t *testing.T) {
 	}
 }
 
-// 修复轮 1：I4 —— 并发首启只能有一个赢家。
+// 并发首启（空 DevAdminPassword）必须都成功、都不写口令、都不刷屏。
 //
-// 两个进程同时首启时，若"先查后写"，双方都会生成并打印各自的口令，而库里只留一份：
-// 用户记下的那串很可能登不进去（库里只有哈希，无从找回）。这里用
-// PutSettingIfAbsent 的 INSERT ... ON CONFLICT DO NOTHING 仲裁，只有抢赢的一方打印。
-func TestBootstrapRaceHasSingleWinner(t *testing.T) {
-	cfg := testConfig(t) // DevAdminPassword 为空 ⇒ 走"生成随机口令"这条分支
+// 旧语义是"抢一个赢家打印随机口令"；0.2.0 改为"首次访问设置"后，
+// 正确行为变成：多进程同时起来也只是各自看到 needs_setup，不产生任何库写入。
+func TestConcurrentBuildsLeaveSetupPending(t *testing.T) {
+	cfg := testConfig(t)
 	dbPath := filepath.Join(cfg.DataDir, "state.db")
 
-	// 先把 schema 建好：并发 Migrate 会争 schema_migrations 的写入，那不是本测试的目标。
 	seed, err := store.Open(dbPath)
 	if err != nil {
 		t.Fatalf("seed open: %v", err)
@@ -370,12 +403,12 @@ func TestBootstrapRaceHasSingleWinner(t *testing.T) {
 	}
 	_ = seed.Close()
 
+	const racers = 2
 	type result struct {
 		app    *App
 		stderr string
 		err    error
 	}
-	const racers = 2
 	results := make(chan result, racers)
 	start := make(chan struct{})
 	var wg sync.WaitGroup
@@ -384,7 +417,7 @@ func TestBootstrapRaceHasSingleWinner(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			var buf bytes.Buffer
-			<-start // 尽量让两个 Build 同时进入引导
+			<-start
 			a, err := build(context.Background(), cfg, quietLogger(), &buf)
 			results <- result{app: a, stderr: buf.String(), err: err}
 		}()
@@ -393,50 +426,29 @@ func TestBootstrapRaceHasSingleWinner(t *testing.T) {
 	wg.Wait()
 	close(results)
 
-	all := make([]result, 0, racers)
+	var first *App
 	for r := range results {
-		all = append(all, r)
-	}
-	var winners []result
-	for _, r := range all {
 		if r.err != nil {
 			t.Fatalf("build: %v", r.err)
 		}
 		if r.app != nil {
 			defer func(a *App) { _ = a.Close() }(r.app)
+			if first == nil {
+				first = r.app
+			}
+		}
+		if !strings.Contains(r.stderr, "尚未设置管理员口令") {
+			t.Fatalf("每个进程都应提示首次设置: %q", r.stderr)
 		}
 		if strings.Contains(r.stderr, "只显示一次") {
-			winners = append(winners, r)
+			t.Fatalf("不应再打印任何生成口令: %q", r.stderr)
 		}
 	}
-	if len(winners) != 1 {
-		t.Fatalf("exactly one process may print a generated password, got %d", len(winners))
+	if first == nil {
+		t.Fatal("至少应有一个实例")
 	}
-
-	// 库里只有一条 hash，且打印出来的口令**确实**是它。
-	pw := extractPrintedPassword(t, winners[0].stderr)
-	if pw == "" {
-		t.Fatal("winner must print the password")
-	}
-	hash, err := winners[0].app.Store.GetSetting(context.Background(), settingAdminPasswordHash)
-	if err != nil || hash == "" {
-		t.Fatalf("hash must be stored: %v", err)
-	}
-	ok, err := auth.VerifyPassword(hash, pw)
-	if err != nil || !ok {
-		t.Fatalf("printed password must match the stored hash: ok=%v err=%v", ok, err)
-	}
-	if code := loginPassword(t, winners[0].app.Handler, pw); code != http.StatusOK {
-		t.Fatalf("printed password must log in, got %d", code)
-	}
-	// 输家的 stderr 里不能有任何口令提示（它那份既没进库，也不该被用户看到）。
-	for _, r := range all {
-		if strings.Contains(r.stderr, "管理员口令") && !strings.Contains(r.stderr, "只显示一次") {
-			t.Fatalf("loser must stay silent, got %q", r.stderr)
-		}
-		if len(r.stderr) > 0 && !strings.Contains(r.stderr, "只显示一次") {
-			t.Fatalf("loser wrote unexpected bootstrap output: %q", r.stderr)
-		}
+	if _, err := first.Store.GetSetting(context.Background(), settingAdminPasswordHash); err == nil {
+		t.Fatal("并发引导不应写入口令哈希")
 	}
 }
 

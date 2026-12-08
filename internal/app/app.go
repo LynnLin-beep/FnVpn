@@ -50,7 +50,8 @@ var Version = "dev"
 //
 // 放库而不是配置文件：配置文件是可读文本，口令哈希不该跟着配置一起被备份/贴进
 // issue；同时库里的存在性就是"已完成引导"的判据，重启不会重置口令。
-const settingAdminPasswordHash = "admin.password_hash"
+// 口令哈希的键由 auth 包定义（API 层也要用它判断是否需要引导设置）。
+const settingAdminPasswordHash = auth.SettingAdminPasswordHash
 
 // randomPasswordLen 是首次启动生成的管理员口令长度。
 const randomPasswordLen = 16
@@ -127,8 +128,12 @@ func build(ctx context.Context, cfg config.Config, logger *slog.Logger, stderr i
 	}
 	// 引导后的哈希就是登录凭证：这里重读一次，避免把"刚写进去的值"与
 	// "库里实际的值"当成同一件事（写入失败在上一步已经报错了）。
+	//
+	// 允许"还没有哈希"：0.2.0 起首次口令由用户在控制台设置，
+	// 此时 auth.Manager 拿到空哈希 —— 等价于"任何口令都登录不进来"，
+	// 直到 /api/v1/auth/setup 把哈希写进去。
 	pwHash, err := st.GetSetting(ctx, settingAdminPasswordHash)
-	if err != nil {
+	if err != nil && !errors.Is(err, store.ErrNotFound) {
 		return fail(fmt.Errorf("app: 读取管理员口令哈希失败: %w", err))
 	}
 
@@ -230,7 +235,9 @@ func newExecutor(cfg config.Config) (exec.Executor, error) {
 // 三条规则（顺序不可换）：
 //  1. 库里已有哈希 → 什么都不做。**绝不覆盖**：覆盖等于一次重启就能改掉管理员口令。
 //  2. 没有哈希且给了 DevAdminPassword → 用它（开发/CI 场景，便于脚本登录），不打印。
-//  3. 没有哈希也没有 DevAdminPassword → 生成 16 位随机口令，**只往 stderr 打印一次**。
+//  3. 没有哈希也没有 DevAdminPassword → **什么都不设**，只提示"首次访问时设置"。
+//     口令由用户在首次打开控制台时自己设定（POST /api/v1/auth/setup）。
+//     安装期不再打印随机口令：安装输出的 token 用户根本看不到（0.1.x 的真机反馈）。
 //
 // 并发首启（两个进程同时起来）只会有一个赢家：写入走 PutSettingIfAbsent 的
 // INSERT ... ON CONFLICT DO NOTHING，抢输的一方什么都不打印（它那份没进库）。
@@ -247,13 +254,10 @@ func ensureAdminPassword(ctx context.Context, st *store.Store, cfg config.Config
 	}
 
 	pw := strings.TrimSpace(cfg.DevAdminPassword)
-	generated := false
 	if pw == "" {
-		pw, err = randomPassword(randomPasswordLen)
-		if err != nil {
-			return fmt.Errorf("app: 生成管理员口令失败: %w", err)
-		}
-		generated = true
+		// 不生成、不落库、不打印口令：把"设什么口令"这件事交还给用户。
+		fmt.Fprintln(stderr, "fnosvpn: 尚未设置管理员口令；首次打开控制台时会引导你设置。")
+		return nil
 	}
 	hash, err := auth.HashPassword(pw)
 	if err != nil {
@@ -271,11 +275,6 @@ func ensureAdminPassword(ctx context.Context, st *store.Store, cfg config.Config
 		// 它不在库里，打印出去只会误导用户。Build 之后会重读库里的哈希，
 		// 因此本进程的登录校验仍然对着真正生效的那一份。
 		return nil
-	}
-	if generated {
-		// 只此一次、只在这里。格式固定成两行，便于运维直接复制与脚本断言。
-		fmt.Fprintf(stderr, "fnosvpn: 已生成管理员口令（只显示一次，请立即保存）：%s\n", pw)
-		fmt.Fprintln(stderr, "fnosvpn: 该口令不会再次显示，也不会写入日志；丢失后需删除数据库中的 admin.password_hash 重新引导。")
 	}
 	return nil
 }

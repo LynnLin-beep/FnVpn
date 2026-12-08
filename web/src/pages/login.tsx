@@ -35,7 +35,7 @@ export function Login({ onDone }: { onDone: (m: api.Me) => void }) {
             value={pw}
             autoFocus
             autoComplete="current-password"
-            placeholder="首次启动时 stderr 打印的口令"
+            placeholder="管理员口令"
             onInput={(e) => setPw((e.target as HTMLInputElement).value)}
           />
         </label>
@@ -44,8 +44,8 @@ export function Login({ onDone }: { onDone: (m: api.Me) => void }) {
           {busy ? "验证中…" : "进入"}
         </button>
         <p class="muted small" style={{ marginBottom: 0 }}>
-          连续输错会临时锁定该来源地址。口令只以哈希存库，丢失后只能删除数据库中的
-          <code class="mono"> admin.password_hash </code> 重新引导。
+          连续输错会临时锁定该来源地址。口令只以 argon2id 哈希存库；
+          遗忘后可用 <code class="mono">sudo fnosvpn admin reset-password</code> 重置。
         </p>
       </form>
     </div>

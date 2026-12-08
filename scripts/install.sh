@@ -127,14 +127,15 @@ SUDO
 fi
 say "写入 sudoers → ${SUDOERS}"
 
-# 5) 首次安装：先设口令再起服务（顺序很关键：服务先起会自己生成一份只进 journal 的口令）
+# 5) 口令：默认**不生成**，由用户首次打开控制台时设置（0.2.0 起）。
+#    --force-password 才显式重置一个随机口令（忘记口令/自动化场景）。
 PASSWORD=""
-if [ "${FRESH_DB}" = "1" ] || [ "${FORCE_PASSWORD}" = "1" ]; then
+if [ "${FORCE_PASSWORD}" = "1" ]; then
   if [ "${DRY_RUN}" = "1" ]; then
-    say "[dry-run] 将生成管理员口令（fnosvpn admin reset-password --print）"
+    say "[dry-run] 将重置管理员口令（fnosvpn admin reset-password）"
   else
     PASSWORD=$("${PREFIX}/fnosvpn" admin reset-password --config "${ETC}/config.toml" 2>/dev/null || true)
-    [ -n "${PASSWORD}" ] || die "生成管理员口令失败（fnosvpn admin reset-password）"
+    [ -n "${PASSWORD}" ] || die "重置管理员口令失败（fnosvpn admin reset-password）"
   fi
 fi
 
@@ -156,15 +157,14 @@ say "服务已启动"
 if [ -n "${PASSWORD}" ]; then
   HW=$(hostname -I 2>/dev/null | awk '{print $1}')
   [ -n "${HW}" ] || HW='<NAS地址>'
-  MSG="FnVPN 已就绪
+  MSG="FnVPN 已就绪（口令已被显式重置）
 管理员口令（只显示这一次，请立即保存）：${PASSWORD}
-控制台：http://${HW}:8099
-忘记口令：sudo fnosvpn admin reset-password --config ${ETC}/config.toml"
+控制台：http://${HW}:8099"
   if [ -n "${TRIM_TEMP_LOGFILE:-}" ]; then
     printf '%s\n' "${MSG}" >>"${TRIM_TEMP_LOGFILE}"
   fi
   printf '%s\n' "${MSG}"
 else
-  say "已存在数据库：保留原管理员口令（如需重设：sudo fnosvpn admin reset-password --config ${ETC}/config.toml）"
+  say "首次打开控制台时设置管理员口令（如需强制重置：sudo fnosvpn admin reset-password --config ${ETC}/config.toml）"
   say "访问：http://$(hostname -I 2>/dev/null | awk '{print $1}'):8099"
 fi

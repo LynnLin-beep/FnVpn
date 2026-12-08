@@ -2,6 +2,7 @@ import { useEffect, useState } from "preact/hooks";
 import * as api from "./api";
 import { SessionContext, type Session } from "./session";
 import { Login } from "./pages/login";
+import { Setup } from "./pages/setup";
 import { Dashboard } from "./pages/dashboard";
 import { Profiles } from "./pages/profiles";
 import { ProfilePage } from "./pages/profile";
@@ -67,6 +68,8 @@ function RoutingBanner() {
 
 export function App() {
   const [authed, setAuthed] = useState<boolean | null>(null);
+  // state 为 null = 还没问到"是否需要设置口令"；先问它，再决定第一屏。
+  const [authState, setAuthState] = useState<api.AuthState | null>(null);
   const [sess, setSess] = useState<api.Me | null>(null);
   const [route, setRoute] = useState<Route>(parse());
 
@@ -78,17 +81,40 @@ export function App() {
       setSess(null);
       setAuthed(false);
     });
+    // 先取引导态：没设置过口令时 me() 必然 401，直接渲染登录页会让用户
+    // 卡在"不知道用什么口令"，所以顺序是 state → (setup | me)。
     api
-      .me()
-      .then((m) => {
-        setSess(m);
-        setAuthed(true);
+      .authState()
+      .then(async (st) => {
+        setAuthState(st);
+        if (st.needs_setup) {
+          setAuthed(false);
+          return;
+        }
+        try {
+          setSess(await api.me());
+          setAuthed(true);
+        } catch {
+          setAuthed(false);
+        }
       })
       .catch(() => setAuthed(false));
     return () => removeEventListener("hashchange", onHash);
   }, []);
 
   if (authed === null) return <div class="boot muted">加载中…</div>;
+  if (authState?.needs_setup) {
+    return (
+      <Setup
+        minLen={authState.min_password_len}
+        onDone={(m) => {
+          setAuthState({ ...authState, needs_setup: false });
+          setSess(m);
+          setAuthed(true);
+        }}
+      />
+    );
+  }
   if (!authed || !sess) {
     return (
       <Login

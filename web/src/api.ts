@@ -6,6 +6,13 @@
 //   3. 错误信封解析成结构化对象（code/message/hint），页面据此分行展示，
 //      绝不把失败压成一句"失败"。私钥/PSK 从不进入本文件之外的任何状态。
 
+export type AuthState = {
+  needs_setup: boolean;
+  min_password_len: number;
+  version: string;
+  dry_run: boolean;
+};
+
 export type Me = {
   readonly: boolean;
   csrf: string;
@@ -206,6 +213,20 @@ async function req<T>(path: string, init: RequestInit = {}): Promise<T> {
     );
   }
   return body as T;
+}
+
+// authState 决定进站第一屏：需要设置口令 → 引导页，否则 → 登录页。
+export function authState(): Promise<AuthState> {
+  return req<AuthState>("/api/v1/auth/state");
+}
+
+// setup 只在"尚未设置口令"时可用（服务端会 409 ALREADY_SETUP）。
+// 成功后直接拿到会话，不需要再登录一次。
+export function setup(password: string, confirm?: string): Promise<Me> {
+  return req<Me>("/api/v1/auth/setup", {
+    method: "POST",
+    body: JSON.stringify({ password, confirm }),
+  });
 }
 
 export async function login(password: string): Promise<Me> {

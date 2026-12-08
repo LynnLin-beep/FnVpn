@@ -25,6 +25,17 @@ const (
 	maxTrackedIPs = 1024
 )
 
+// SettingAdminPasswordHash 是管理员口令哈希在 settings 表里的键。
+//
+// 放在 auth 包而不是 app 包：口令的生命周期（设置/校验/重置/是否已设置）
+// 全部归 auth 管，app 只是调用方。API 层也需要读它来判断"是否还需要引导设置"。
+const SettingAdminPasswordHash = "admin.password_hash"
+
+// MinPasswordLen 是设置口令时的最小长度。
+// 这是"唯一一次由用户自己决定口令"的场景（安装期不再生成随机口令），
+// 太短的弱口令比随机 16 位更容易被撞开，因此下限设 10。
+const MinPasswordLen = 10
+
 type Manager struct {
 	st        *store.Store
 	pwHash    string
@@ -41,6 +52,45 @@ func NewManager(st *store.Store, passwordHash string) *Manager {
 		failures: map[string]int{}, lastSeen: map[string]time.Time{}, lockUntil: map[string]time.Time{},
 		lockFor: 15 * time.Minute,
 	}
+}
+
+// NeedsSetup 报告"还没有设置管理员口令"——首次访问控制台时要走引导设置。
+//
+// 读库而不是读内存：口令可能被 CLI（admin reset-password）或另一进程改过，
+// 以库为准才不会出现"内存里有、库里没有"的假登录。
+func (m *Manager) NeedsSetup(ctx context.Context) bool {
+	h, err := m.st.GetSetting(ctx, SettingAdminPasswordHash)
+	switch {
+	case err == nil:
+		return h == ""
+	case errors.Is(err, store.ErrNotFound):
+		return true // 库里没有这个键 = 从来没设置过
+	default:
+		// 读失败时保守地认为"已设置"：宁可让用户看到登录页并在那里失败，
+		// 也不要因为一次读错误把设置入口暴露给任何人（那等于任何人都能改口令）。
+		return false
+	}
+}
+
+// SetPassword 设置（覆盖）管理员口令，并同步内存里的哈希。
+//
+// 只应由两类调用方使用：首次引导（API /auth/setup，且必须校验当前未设置）
+// 与 CLI 重置（root）。校验/授权不在这里做——本方法只负责"把口令变成哈希并存库"。
+func (m *Manager) SetPassword(ctx context.Context, pw string) error {
+	if len([]rune(pw)) < MinPasswordLen {
+		return ErrPasswordTooShort
+	}
+	hash, err := HashPassword(pw)
+	if err != nil {
+		return err
+	}
+	if err := m.st.SetSetting(ctx, SettingAdminPasswordHash, hash); err != nil {
+		return err
+	}
+	m.mu.Lock()
+	m.pwHash = hash
+	m.mu.Unlock()
+	return nil
 }
 
 // LockFor 返回当前锁定窗口长度。上层（API 层）用它渲染"多久后自动解锁"，

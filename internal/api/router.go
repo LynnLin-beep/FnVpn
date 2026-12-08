@@ -123,6 +123,10 @@ func mountAgnostic(next http.Handler) http.Handler {
 func (s *Server) routes() {
 	// 公开
 	s.mux.HandleFunc("POST /api/v1/auth/login", s.handleLogin)
+	// 首次引导：state 告诉前端"要登录还是先设口令"，setup 只允许在**尚未设置**时调用。
+	// 两者都不需要会话（用户还没有口令可登录），因此必须自带限流与一次性约束。
+	s.mux.HandleFunc("GET /api/v1/auth/state", s.handleAuthState)
+	s.mux.HandleFunc("POST /api/v1/auth/setup", s.handleSetup)
 	// 需会话；写方法再经 CSRF 与只读拦截（顺序：会话 → CSRF → 只读）
 	// 登出刻意**不**经 requireWritable：它不写任何业务数据，只销毁自己的会话。
 	// 若按写操作拦截，只读会话的用户就永远退不出去（只能手动清 Cookie）。

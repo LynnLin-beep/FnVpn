@@ -58,8 +58,8 @@
 
 1. 在 fnOS「应用中心 → 设置 → 外部源」添加本仓库的 `fnpack.json` 原始链接（或已托管地址）。
 2. 安装 **FnVPN**。
-3. **装完即启动**：应用以 root 运行（`run-as: root`），自带看门狗管理进程，不依赖 systemd / sudo / Docker；
-   安装结束会弹出「管理员口令（只显示一次）」。
+3. **装完即启动**：应用以 root 运行（`run-as: root`），自带看门狗管理进程，不依赖 systemd / sudo / Docker。
+   第一次打开控制台时**由你自己设置管理员口令**（≥10 位）；此后每次进入输入该口令。
 4. 若你的 fnOS 版本拒绝 root 模式（安装报权限错误或启用失败），退回「root 侧安装」手动一条命令即可。
 
 ### 方式 A′：国内网络（推荐用镜像）
@@ -68,11 +68,11 @@
 内容与仓库一致，实测下载的 fpk 与仓库字节相同）：
 
 ```
-https://cdn.jsdelivr.net/gh/LynnLin-beep/FnVpn@v0.1.9/fnpack.json
+https://cdn.jsdelivr.net/gh/LynnLin-beep/FnVpn@v0.2.0/fnpack.json
 ```
 
 `fnpack.json` 里的包路径是相对路径，客户端会按同一基址解析，因此镜像源能完整取到图标、README 与 `.fpk`。
-若之后更新版本，把 URL 里的 `@v0.1.9` 换成新 tag（或 `@master` 跟随最新提交，但不建议用于生产）。
+若之后更新版本，把 URL 里的 `@v0.2.0` 换成新 tag（或 `@master` 跟随最新提交，但不建议用于生产）。
 
 ### 源地址怎么填 / 报 `code 10300` 怎么办
 
@@ -106,7 +106,7 @@ curl -sS  https://cdn.jsdelivr.net/gh/LynnLin-beep/FnVpn@master/fnpack.json | he
 
 ```bash
 # 从 Releases 下载对应架构的 fpk，然后在 NAS 上：
-sudo appcenter-cli install-fpk fnosvpn_v0.1.9_amd64.fpk
+sudo appcenter-cli install-fpk fnosvpn_v0.2.0_amd64.fpk
 ```
 
 ### 方式 C：源码安装
@@ -280,7 +280,7 @@ Release 不再重新构建，只校验哈希后发布仓库内的 fpk —— 保
 1. 改 `packaging/fpk/manifest` 与 `fnpack.json` 的版本号（保持一致）。
 2. 本地验证：`make test && (cd web && npm ci && npm run build) && make fpk`。
 3. 更新 `fnpack.json` 的 `releases.<version>.packages.{x86,arm}`：`download_url`、`sha256`、`size`（脚本会打印）。
-4. 打 tag 并推送：`git tag v0.1.9 && git push origin v0.1.9` → Release 工作流跑测试、打双架构 fpk、创建 Release。
+4. 打 tag 并推送：`git tag v0.2.0 && git push origin v0.2.0` → Release 工作流跑测试、打双架构 fpk、创建 Release。
 5. 若仓库归属变化，先跑一次：`scripts/rename-module.sh github.com/<you>/<repo>`。
 
 ---
@@ -296,7 +296,7 @@ git remote add origin git@github.com:<you>/<repo>.git
 git push -u origin master
 
 # 3) 打首个版本标签，触发 Release 工作流（跑测试 → 打双架构 fpk → 创建 Release）
-git tag v0.1.9 && git push origin v0.1.9
+git tag v0.2.0 && git push origin v0.2.0
 ```
 
 推送前建议自检（CI 会做的事，本地都能跑）：

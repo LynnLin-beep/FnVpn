@@ -4,11 +4,15 @@ import (
 	"crypto/rand"
 	"crypto/subtle"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"strings"
 
 	"golang.org/x/crypto/argon2"
 )
+
+// ErrPasswordTooShort 表示口令长度不足 SetPassword 的下限（MinPasswordLen）。
+var ErrPasswordTooShort = errors.New("password too short")
 
 const (
 	argonTime    = 3

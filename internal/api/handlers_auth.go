@@ -89,6 +89,87 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	WriteJSON(w, http.StatusOK, loginResp{CSRF: sess.CSRF, ReadOnly: sess.ReadOnly, Version: s.d.Version, DryRun: s.d.DryRun})
 }
 
+// authState 是登录页/引导页的入口状态。
+//
+// 只暴露"是否需要设置口令"这一个布尔值与版本信息：不泄露是否有人正在登录、
+// 失败计数、口令长度之类可用于侦察的细节。
+type authState struct {
+	NeedsSetup bool   `json:"needs_setup"`
+	MinLen     int    `json:"min_password_len"`
+	Version    string `json:"version"`
+	DryRun     bool   `json:"dry_run"`
+}
+
+func (s *Server) handleAuthState(w http.ResponseWriter, r *http.Request) {
+	WriteJSON(w, http.StatusOK, authState{
+		NeedsSetup: s.d.Auth.NeedsSetup(r.Context()),
+		MinLen:     auth.MinPasswordLen,
+		Version:    s.d.Version,
+		DryRun:     s.d.DryRun,
+	})
+}
+
+type setupReq struct {
+	Password string `json:"password"`
+	Confirm  string `json:"confirm"`
+}
+
+// handleSetup 完成"首次进入时设置管理员口令"。
+//
+// 安全边界（三条都不能少）：
+//  1. **只在尚未设置时可用**：库里有哈希一律 409 —— 否则这个公开接口就成了
+//     "任何人都能改管理员口令"的后门。
+//  2. 限流：与登录共用同一个按 IP 的限流器，避免被用来做口令探测/资源消耗。
+//  3. 长度下限由 auth.MinPasswordLen 统一裁定（前后端同源提示）。
+//
+// 设置成功后直接建立会话并下发 Cookie：用户刚亲手输入了口令，再让他登录一次
+// 只会制造"我是不是设错了"的疑虑。
+func (s *Server) handleSetup(w http.ResponseWriter, r *http.Request) {
+	ip := s.clientIP(r)
+	if !s.rl.allow(ip) {
+		WriteErr(w, http.StatusTooManyRequests, "RATE_LIMITED", "请求过于频繁，请稍后再试", "")
+		return
+	}
+	if !s.d.Auth.NeedsSetup(r.Context()) {
+		WriteErr(w, http.StatusConflict, "ALREADY_SETUP", "管理员口令已设置，请直接登录", "")
+		return
+	}
+	var req setupReq
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&req); err != nil {
+		WriteErr(w, http.StatusBadRequest, "BAD_JSON", "请求体不是合法 JSON", "")
+		return
+	}
+	if req.Confirm != "" && req.Confirm != req.Password {
+		WriteErr(w, http.StatusBadRequest, "PASSWORD_MISMATCH", "两次输入的口令不一致", "")
+		return
+	}
+	if err := s.d.Auth.SetPassword(r.Context(), req.Password); err != nil {
+		if errors.Is(err, auth.ErrPasswordTooShort) {
+			WriteErr(w, http.StatusBadRequest, "PASSWORD_TOO_SHORT",
+				fmt.Sprintf("口令至少 %d 位", auth.MinPasswordLen), "")
+			return
+		}
+		s.logr.Warn("setup: set password failed", "error", err.Error())
+		WriteErr(w, http.StatusInternalServerError, "INTERNAL", "设置口令失败", "")
+		return
+	}
+	sess, err := s.d.Auth.Login(r.Context(), req.Password, r.UserAgent(), ip)
+	if err != nil {
+		// 口令已经落库，登录却失败只可能是内部错误；此时不要假装成功。
+		s.logr.Warn("setup: login after set failed", "error", err.Error())
+		WriteErr(w, http.StatusInternalServerError, "INTERNAL", "口令已设置，请重新登录", "")
+		return
+	}
+	s.auditLogin(r.Context(), ip, true, "setup")
+	http.SetCookie(w, &http.Cookie{
+		Name: sessionCookie, Value: sess.Token, Path: "/",
+		HttpOnly: true, SameSite: http.SameSiteStrictMode,
+		Expires: sess.Expires,
+	})
+	s.logr.Info("setup: admin password configured", "ip", ip)
+	WriteJSON(w, http.StatusOK, loginResp{CSRF: sess.CSRF, ReadOnly: sess.ReadOnly, Version: s.d.Version, DryRun: s.d.DryRun})
+}
+
 func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 	sess := sessionFrom(r)
 	if sess != nil {

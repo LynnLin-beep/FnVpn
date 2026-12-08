@@ -21,11 +21,6 @@ fi
 
 "${APPDEST}/cmd/main" prepare || true
 
-PW=""
-if [ ! -s "${PKGVAR}/data/state.db" ]; then
-  PW=$("${BIN}" admin reset-password --config "${CONFIG}" 2>/dev/null || true)
-fi
-
 if "${APPDEST}/cmd/main" start; then
   STATE="已启动"
 else
@@ -34,13 +29,9 @@ fi
 
 IP=$(hostname -I 2>/dev/null | awk '{print $1}')
 [ -n "${IP}" ] || IP='<NAS 地址>'
-MSG="FnVPN 安装完成：服务${STATE}"
-if [ -n "${PW}" ]; then
-  MSG="${MSG}
-管理员口令（只显示这一次，请立即保存）：${PW}"
-fi
-MSG="${MSG}
-控制台：http://${IP}:8099
+MSG="FnVPN ${STATE}
+首次打开控制台时会让你设置管理员口令（此后每次进入只需输入它）。
+控制台：桌面「FnVPN」，或 http://${IP}:8099
 忘记口令：sudo ${APPDEST}/scripts/reset-password.sh"
 printf '%s\n' "${MSG}" >>"${LOGFILE}" 2>/dev/null || true
 printf '%s\n' "${MSG}"

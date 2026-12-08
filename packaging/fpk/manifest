@@ -1,5 +1,5 @@
 appname         = fnosvpn
-version         = 0.1.9
+version         = 0.2.0
 display_name    = FnVPN
 desc            = 多协议 VPN 中枢：WireGuard 一键成服务端或客户端，按源/目标/端口/进程做策略路由，多隧道并存、健康探测与故障切换。OpenVPN 与 IKEv2 在后续版本开放。
 platform        = all
