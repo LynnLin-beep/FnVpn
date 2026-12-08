@@ -1,0 +1,11 @@
+* text=auto eol=lf
+*.png binary
+*.PNG binary
+*.ico binary
+*.fpk binary
+*.tgz binary
+*.db binary
+internal/web/dist/assets/* -diff linguist-generated=true
+web/package-lock.json -diff linguist-generated=true
+go.sum -diff linguist-generated=true
+testdata/golden/* linguist-language=Text

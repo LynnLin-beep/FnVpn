@@ -237,6 +237,32 @@ bin/fnosvpn serve --exec-mode=dry-run \
 
 ---
 
+## 推送到 GitHub
+
+```bash
+# 1) 若仓库归属不是 github.com/fnosvpn/fnosvpn，先一次性改写模块路径
+scripts/rename-module.sh github.com/<you>/<repo>
+
+# 2) 建空仓库后关联并推送（默认分支 master）
+git remote add origin git@github.com:<you>/<repo>.git
+git push -u origin master
+
+# 3) 打首个版本标签，触发 Release 工作流（跑测试 → 打双架构 fpk → 创建 Release）
+git tag v0.1.0 && git push origin v0.1.0
+```
+
+推送前建议自检（CI 会做的事，本地都能跑）：
+
+```bash
+. scripts/dev-env.sh
+go vet ./... && go test ./... -count=1 && go test -tags=e2e ./internal/api
+(cd web && npm run typecheck && npm run test && npm run build)
+python3 scripts/gen-assets.py --check
+scripts/build-fpk.sh --version 0.1.0 --arch all   # 与 fnpack.json 的 sha256/size 对得上
+```
+
+> 仓库名建议 `FnVpn`（对齐 FnDepot 的 `Fn` + 产品词命名），应用 id 保持 `fnosvpn`。
+
 ## 安全模型
 
 | 面 | 做法 |
