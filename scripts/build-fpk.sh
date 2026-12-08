@@ -69,8 +69,9 @@ pack_one() {
   mkdir -p "${appdir}"
 
   say "编译 linux/${goarch}…"
+  # -buildvcs=false 与 -buildid= 保证同源同版本可复现（CI 会用 fnpack.json 的 sha256 校验）
   CGO_ENABLED=0 GOOS=linux GOARCH="${goarch}" \
-    go build -trimpath -ldflags "-s -w -X main.version=${VERSION}" \
+    go build -trimpath -buildvcs=false -ldflags "-s -w -buildid= -X main.version=${VERSION}" \
     -o "${appdir}/fnosvpn" ./cmd/fnosvpn
 
   # fpk 载荷：二进制 + root 侧安装材料（用户装完后按 README 跑一次）
@@ -103,7 +104,9 @@ pathlib.Path(outdir, "manifest").write_text(src)
 PY
 
   # app.tgz + md5（官方要求 manifest 里写 app.tgz 的 md5）
-  ( cd "${appdir}" && tar czf "${outdir}/app.tgz" . ) || die "打包 app.tgz 失败"
+  # 确定性打包：固定 mtime/owner/排序，gzip -n 去掉时间戳 → 同输入同字节
+  TARFLAGS=(--sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner --format=gnu)
+  ( cd "${appdir}" && tar "${TARFLAGS[@]}" -cf - . | gzip -n -9 > "${outdir}/app.tgz" ) || die "打包 app.tgz 失败"
   local md5
   md5=$(md5sum "${outdir}/app.tgz" | awk '{print $1}') || die "计算 app.tgz md5 失败"
   printf 'md5             = %s\n' "${md5}" >>"${outdir}/manifest"
@@ -117,8 +120,8 @@ PY
     [ -n "${built}" ] || die "fnpack 未产出 .fpk"
     cp "${built}" "fnosvpn/fpk/${name}.fpk"
   else
-    tar czf "fnosvpn/fpk/${name}.fpk" -C "${outdir}" \
-      manifest app.tgz cmd config wizard ui ICON.PNG ICON_256.PNG
+    ( cd "${outdir}" && tar "${TARFLAGS[@]}" -cf - \
+        manifest app.tgz cmd config wizard ui ICON.PNG ICON_256.PNG | gzip -n -9 ) > "fnosvpn/fpk/${name}.fpk"
     warn "compat 模式：未使用 fnpack，产物布局按官方文档手工组装，上架前请用 fnpack 重打"
   fi
 

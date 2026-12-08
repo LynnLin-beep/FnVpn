@@ -10,8 +10,13 @@
     "fnosvpn": {
       "display_name": "FnVPN",
       "desc": "多协议 VPN 中枢：一键把飞牛变成 WireGuard 服务端（手机/笔电扫码即连），或作为客户端连上别人的服务端；按源/目标/端口/进程做策略路由，多隧道并存、健康探测与故障切换。",
-      "platform": ["x86", "arm"],
-      "categories": ["系统工具"],
+      "platform": [
+        "x86",
+        "arm"
+      ],
+      "categories": [
+        "系统工具"
+      ],
       "icon_url": "./fnosvpn/ICON_256.PNG",
       "preview_urls": [
         "./fnosvpn/Preview/1.png",
@@ -36,13 +41,13 @@
           "packages": {
             "x86": {
               "download_url": "./fnosvpn/fpk/fnosvpn_v0.1.0_amd64.fpk",
-              "sha256": "08d5a0ea2af13dbd2918f8790d3ae1030576a938494715deb16c66d4c414e206",
-              "size": 4951996
+              "sha256": "26a87397df0b21af4676ada7a119db51b53f851404ff4538c382ea392db925a3",
+              "size": 4924664
             },
             "arm": {
               "download_url": "./fnosvpn/fpk/fnosvpn_v0.1.0_arm64.fpk",
-              "sha256": "a61337b51306eb9ec9832d8240d9b84a62d9b58645d4e29ee544e3716f91ddc1",
-              "size": 4550959
+              "sha256": "6be9950a386b7be64ae03cdd39e3745e635fdcb52ff9535fa107af622bf5bfe9",
+              "size": 4532844
             }
           }
         }
