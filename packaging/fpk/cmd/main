@@ -1,43 +1,55 @@
 #!/bin/bash
-# fnosvpn 生命周期入口。fnOS 会在启动/停止/轮询时调用本脚本。
+# fnosvpn 生命周期入口（fnOS 在启用/停用/轮询时调用）。
 #
-# 设计约束（见 docs/superpowers/specs/2026-12-07-fnos-multi-vpn-platform-design.md §15.2）：
-#   - fpk 应用以 package 身份运行，**没有** root；真正的数据面需要 CAP_NET_ADMIN。
-#   - 因此控制面以 root 常驻服务（systemd unit）运行，本脚本只做"极窄授权"的启停：
-#     /etc/sudoers.d/fnosvpn 仅允许 systemctl start|stop|restart|is-active fnosvpn。
-#   - 不写 rc.local、不注册开机钩子、不阻塞 boot（unit 为 Type=notify + After=network-online）。
+# 分工：
+#   - 控制面是 **root 常驻服务**（数据面需要 CAP_NET_ADMIN）；
+#   - 本脚本以 package 身份运行，只经 /etc/sudoers.d/fnosvpn 的四条白名单命令启停它；
+#   - 若 sudo 不可用（root 侧安装没做过），会退回直接调用 systemctl（仅在脚本本身是 root 时有效），
+#     并在失败时给出**可直接复制**的修复命令。
 set -uo pipefail
 
 UNIT="fnosvpn"
 LOGFILE="${TRIM_TEMP_LOGFILE:-/dev/null}"
-SERVICE_UNIT="${TRIM_APPDEST:-/var/apps/fnosvpn/target}/systemd/fnosvpn.service"
+APPDEST="${TRIM_APPDEST:-/var/apps/fnosvpn/target}"
+INSTALLER="${APPDEST}/scripts/install.sh"
 
 log() { echo "$(date '+%F %T') $*" >>"${TRIM_PKGVAR:-/tmp}/fnosvpn-lifecycle.log" 2>/dev/null || true; }
-fail() {
-  # 写系统可见日志后以非零退出，fnOS 会把内容展示给用户
-  echo "$*" >"${LOGFILE}" 2>/dev/null || true
-  log "ERROR: $*"
-  exit 1
-}
+fail() { echo "$*" >"${LOGFILE}" 2>/dev/null || true; log "ERROR: $*"; exit 1; }
 
-ctl() { sudo -n /usr/bin/systemctl "$@" "${UNIT}" 2>&1; }
+# 启停：优先用极窄 sudo；失败则尝试直接调用（root 场景），最后给出修复命令。
+ctl() {
+  local action="$1"; shift
+  local out
+  if out=$(sudo -n /usr/bin/systemctl "${action}" "${UNIT}" "$@" 2>&1); then return 0; fi
+  if [ "$(id -u)" -eq 0 ] && out=$(/usr/bin/systemctl "${action}" "${UNIT}" "$@" 2>&1); then return 0; fi
+  printf '%s' "${out}"
+  return 1
+}
 
 case "${1:-}" in
   start)
     log "start requested"
-    out=$(ctl start) || fail "启动失败：${out}
-请确认已按 README 完成 root 侧安装（systemd unit + sudoers），或手动执行：sudo systemctl start ${UNIT}"
-    exit 0
+    if out=$(ctl start); then exit 0; fi
+    if ! systemctl cat "${UNIT}" >/dev/null 2>&1; then
+      fail "启动失败：系统服务 ${UNIT} 尚未安装。
+
+请以 root 执行一次（安装包内已带）：
+  sudo ${INSTALLER} --non-interactive
+
+它会安装二进制、systemd unit 与 sudoers，并生成本次管理员口令。"
+    fi
+    fail "启动失败：${out}
+请以 root 执行一次：sudo ${INSTALLER} --non-interactive
+或手动：sudo systemctl start ${UNIT}"
     ;;
   stop)
     log "stop requested"
-    out=$(ctl stop) || fail "停止失败：${out}"
-    exit 0
+    if out=$(ctl stop); then exit 0; fi
+    fail "停止失败：${out}"
     ;;
   status)
-    if ctl is-active --quiet; then
-      exit 0
-    fi
+    # 状态查询不需要特权：unprivileged 也能读 unit 状态，避免只读场景误报"未运行"。
+    if /usr/bin/systemctl is-active --quiet "${UNIT}" 2>/dev/null; then exit 0; fi
     exit 3
     ;;
   *)

@@ -69,7 +69,7 @@ type App struct {
 	Engine *routing.Engine
 	// ex 是副作用唯一通道。只在包内测试里用（注入 DryRun 的伪命令输出，例如
 	// `ip -br link show` 的接口存在性）；生产代码一律通过注入的依赖使用它。
-	ex   exec.Executor
+	ex    exec.Executor
 	Close func() error
 }
 

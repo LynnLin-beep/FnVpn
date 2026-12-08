@@ -34,20 +34,20 @@
       "is_docker": false,
       "service_port": "8099",
       "releases": {
-        "0.1.1": {
-          "changelog": "署名与元数据调整：开发者 / 发布者 / 源作者 / LICENSE 统一为 LynnLin-beep；打包与发布链路固定工具链（Go 1.23.4 + Node 24），仓库产物与 Release 资产字节一致。",
-          "updated_at": "2026-12-08T20:05:00+08:00",
+        "0.1.2": {
+          "changelog": "装完即可启用：安装钩子以 root 运行时自动完成 unit/sudoers 安装并启动服务，管理员口令在安装结束时直接显示（应用中心弹窗）；启用/停用不再需要手动 sudo。新增 `fnosvpn admin reset-password` 供忘记口令时重置。",
+          "updated_at": "2026-12-08T20:20:00+08:00",
           "os_min_version": "0.9.27",
           "packages": {
             "x86": {
-              "download_url": "./fnosvpn/fpk/fnosvpn_v0.1.1_amd64.fpk",
-              "sha256": "063add1d8bf9a6335f057f27cf793e3db52efa624cb4b865a8b0e43992e8d4ff",
-              "size": 4925249
+              "download_url": "./fnosvpn/fpk/fnosvpn_v0.1.2_amd64.fpk",
+              "sha256": "617a28256a29ef8fc83c69f053b95e236d56772c033c8de28f1b69bf7d28f410",
+              "size": 4930237
             },
             "arm": {
-              "download_url": "./fnosvpn/fpk/fnosvpn_v0.1.1_arm64.fpk",
-              "sha256": "edfc8c1a89e495b392f8b05d3cf2ff62087d00c0cabf896fdaac6c2befa6bb4f",
-              "size": 4533227
+              "download_url": "./fnosvpn/fpk/fnosvpn_v0.1.2_arm64.fpk",
+              "sha256": "5c111330628a1e93dc5b058357fee434ad6d87472f3079035d2aeac3b5a02007",
+              "size": 4537222
             }
           }
         }

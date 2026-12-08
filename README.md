@@ -58,7 +58,8 @@
 
 1. 在 fnOS「应用中心 → 设置 → 外部源」添加本仓库的 `fnpack.json` 原始链接（或已托管地址）。
 2. 安装 **FnVPN**。
-3. **按下面「root 侧安装」做一次**（fpk 以 `package` 身份运行，拿不到 `CAP_NET_ADMIN`，数据面必须由 root 服务承载）。
+3. 安装结束时，应用中心会弹出一段"FnVPN 已就绪 + 管理员口令"的提示（**只显示一次**）。
+   若没有弹出（少数 fnOS 版本的安装钩子不是 root），按下面「root 侧安装」手动执行一条命令即可。
 
 ### 方式 A′：国内网络（推荐用镜像）
 
@@ -66,17 +67,17 @@
 内容与仓库一致，实测下载的 fpk 与仓库字节相同）：
 
 ```
-https://cdn.jsdelivr.net/gh/LynnLin-beep/FnVpn@v0.1.1/fnpack.json
+https://cdn.jsdelivr.net/gh/LynnLin-beep/FnVpn@v0.1.2/fnpack.json
 ```
 
 `fnpack.json` 里的包路径是相对路径，客户端会按同一基址解析，因此镜像源能完整取到图标、README 与 `.fpk`。
-若之后更新版本，把 URL 里的 `@v0.1.1` 换成新 tag（或 `@master` 跟随最新提交，但不建议用于生产）。
+若之后更新版本，把 URL 里的 `@v0.1.2` 换成新 tag（或 `@master` 跟随最新提交，但不建议用于生产）。
 
 ### 方式 B：手动安装 fpk
 
 ```bash
 # 从 Releases 下载对应架构的 fpk，然后在 NAS 上：
-sudo appcenter-cli install-fpk fnosvpn_v0.1.1_amd64.fpk
+sudo appcenter-cli install-fpk fnosvpn_v0.1.2_amd64.fpk
 ```
 
 ### 方式 C：源码安装
@@ -88,7 +89,7 @@ make build                    # 产物：bin/fnosvpn
 sudo scripts/install.sh       # 放二进制/配置/systemd unit + 极窄 sudoers
 ```
 
-### root 侧安装（必需，一次即可）
+### root 侧安装（fpk 会自动做；失败时手动一次即可）
 
 VPN 数据面需要 `CAP_NET_ADMIN`，而 fnOS 的第三方 fpk 只能以 `run-as: package` 运行
 （`run-as: root` 仅对官方合作企业开放）。因此控制面以 root 常驻服务运行，fpk 只负责桌面入口与启停：
@@ -250,7 +251,7 @@ Release 不再重新构建，只校验哈希后发布仓库内的 fpk —— 保
 1. 改 `packaging/fpk/manifest` 与 `fnpack.json` 的版本号（保持一致）。
 2. 本地验证：`make test && (cd web && npm ci && npm run build) && make fpk`。
 3. 更新 `fnpack.json` 的 `releases.<version>.packages.{x86,arm}`：`download_url`、`sha256`、`size`（脚本会打印）。
-4. 打 tag 并推送：`git tag v0.1.1 && git push origin v0.1.1` → Release 工作流跑测试、打双架构 fpk、创建 Release。
+4. 打 tag 并推送：`git tag v0.1.2 && git push origin v0.1.2` → Release 工作流跑测试、打双架构 fpk、创建 Release。
 5. 若仓库归属变化，先跑一次：`scripts/rename-module.sh github.com/<you>/<repo>`。
 
 ---
@@ -266,7 +267,7 @@ git remote add origin git@github.com:<you>/<repo>.git
 git push -u origin master
 
 # 3) 打首个版本标签，触发 Release 工作流（跑测试 → 打双架构 fpk → 创建 Release）
-git tag v0.1.1 && git push origin v0.1.1
+git tag v0.1.2 && git push origin v0.1.2
 ```
 
 推送前建议自检（CI 会做的事，本地都能跑）：

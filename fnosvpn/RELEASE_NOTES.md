@@ -1,3 +1,13 @@
+# 0.1.2
+
+**装完即可启用**：安装钩子如果以 root 运行，会自动完成 systemd unit 与 sudoers 安装、
+生成本次管理员口令并启动服务；应用中心里点"启用/停用"不再需要手动 sudo。
+
+- 新增 `fnosvpn admin reset-password --config /etc/fnosvpn/config.toml`：忘记口令时重置并打印一次
+- 安装脚本 `scripts/install.sh` 支持 `--non-interactive`，口令写入 `TRIM_TEMP_LOGFILE`（应用中心可见）
+- 默认监听改为 `0.0.0.0:8099`（首次安装生成配置时），装完可直接从局域网打开控制台
+- 失败兜底：sudoers 缺失时 `cmd/main start` 会尝试直连 systemctl，并给出可复制的修复命令
+
 # 0.1.1
 
 元数据与署名调整，无功能变化。

@@ -1,10 +1,12 @@
 #!/bin/bash
-# 卸载后：清理 root 侧残留（unit 与 sudoers）。数据目录是否保留由 wizard/uninstall 选择。
+# 卸载后：清理 root 侧残留（unit 与 sudoers）。数据是否保留由 wizard/uninstall 决定。
 set -uo pipefail
 KEEP="${wizard_keep_data:-keep}"
 
-sudo -n /usr/bin/rm -f /etc/systemd/system/fnosvpn.service 2>/dev/null || true
-sudo -n /usr/bin/rm -f /etc/sudoers.d/fnosvpn 2>/dev/null || true
+sudo -n /usr/bin/rm -f /etc/systemd/system/fnosvpn.service 2>/dev/null \
+  || /usr/bin/rm -f /etc/systemd/system/fnosvpn.service 2>/dev/null || true
+sudo -n /usr/bin/rm -f /etc/sudoers.d/fnosvpn 2>/dev/null \
+  || /usr/bin/rm -f /etc/sudoers.d/fnosvpn 2>/dev/null || true
 sudo -n /usr/bin/systemctl daemon-reload 2>/dev/null || true
 
 if [ "${KEEP}" = "delete" ]; then
