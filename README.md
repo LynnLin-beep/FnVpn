@@ -229,6 +229,12 @@ bin/fnosvpn serve --exec-mode=dry-run \
 
 ## 发布流程
 
+**产物可复现的约定**：CI 固定 **Go 1.23.4** 与 **Node 24**；打包一律 `--no-web`（用已提交的
+`internal/web/dist`），版本号唯一来源是 `scripts/version.sh`（读 `fnpack.json`）。
+因此「源码构建出的 fpk」与「仓库内提交的 fpk」必须字节一致，CI 会比对，不一致即失败；
+Release 不再重新构建，只校验哈希后发布仓库内的 fpk —— 保证 **仓库产物 == Release 资产**。
+
+
 1. 改 `packaging/fpk/manifest` 与 `fnpack.json` 的版本号（保持一致）。
 2. 本地验证：`make test && (cd web && npm ci && npm run build) && make fpk`。
 3. 更新 `fnpack.json` 的 `releases.<version>.packages.{x86,arm}`：`download_url`、`sha256`、`size`（脚本会打印）。

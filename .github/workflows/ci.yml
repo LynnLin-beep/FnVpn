@@ -19,7 +19,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
-          go-version: '1.22'
+          go-version: '1.23.4'
           cache: true
       - name: 构建
         run: go build ./...
@@ -77,7 +77,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
-          go-version: '1.22'
+          go-version: '1.23.4'
           cache: true
       - uses: actions/setup-node@v4
         with:
@@ -87,11 +87,12 @@ jobs:
       - name: 构建前端
         working-directory: web
         run: npm ci && npm run build
-      - name: 组装 fpk
+      - name: 组装 fpk（用已提交的 dist 与 fnpack.json 的版本，保证与仓库产物可比）
         run: |
-          rm -rf internal/web/dist && mkdir -p internal/web/dist && cp -r web/dist/. internal/web/dist/
-          scripts/build-fpk.sh --version "${GITHUB_REF_NAME#v}" --arch all
-      - name: 校验 fnpack.json 与产物一致
+          VERSION=$(scripts/version.sh)
+          echo "版本：${VERSION}"
+          scripts/build-fpk.sh --version "${VERSION}" --arch all --no-web
+      - name: 校验「源码构建」与「仓库内 fpk」字节一致（环境漂移会在这里暴露）
         run: |
           python3 - <<'PY'
           import json, hashlib, pathlib, sys
