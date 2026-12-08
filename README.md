@@ -68,11 +68,11 @@
 内容与仓库一致，实测下载的 fpk 与仓库字节相同）：
 
 ```
-https://cdn.jsdelivr.net/gh/LynnLin-beep/FnVpn@v0.1.8/fnpack.json
+https://cdn.jsdelivr.net/gh/LynnLin-beep/FnVpn@v0.1.9/fnpack.json
 ```
 
 `fnpack.json` 里的包路径是相对路径，客户端会按同一基址解析，因此镜像源能完整取到图标、README 与 `.fpk`。
-若之后更新版本，把 URL 里的 `@v0.1.8` 换成新 tag（或 `@master` 跟随最新提交，但不建议用于生产）。
+若之后更新版本，把 URL 里的 `@v0.1.9` 换成新 tag（或 `@master` 跟随最新提交，但不建议用于生产）。
 
 ### 源地址怎么填 / 报 `code 10300` 怎么办
 
@@ -94,11 +94,19 @@ curl -sS  https://cdn.jsdelivr.net/gh/LynnLin-beep/FnVpn@master/fnpack.json | he
 
 只要源取不到就**别等应用中心**，直接走「方式 B：手动安装 fpk」——它完全不经过源地址。
 
+### 打不开 / 白屏时先看这两样
+
+1. **两个入口**：`FnVPN`（走飞牛统一网关 `/app/fnosvpn`）与 `FnVPN（独立端口）`（`http://<NAS>:8099`）。
+   网关有问题时先用后者进去，功能完全相同。
+2. **体检报告**：`存储空间1/应用文件/fnosvpn/runtime-report.txt`，含 uid、路径、`app.sock` 权限、
+   入口 ID 与 `desktop_applaunchname`、端口状态、TCP 与 socket 两路 `/healthz` 自检、日志尾部。
+   `…/app/fnosvpn/healthz` 返回 `{"ok":true,…}` 说明网关已通到进程。
+
 ### 方式 B：手动安装 fpk
 
 ```bash
 # 从 Releases 下载对应架构的 fpk，然后在 NAS 上：
-sudo appcenter-cli install-fpk fnosvpn_v0.1.8_amd64.fpk
+sudo appcenter-cli install-fpk fnosvpn_v0.1.9_amd64.fpk
 ```
 
 ### 方式 C：源码安装
@@ -272,7 +280,7 @@ Release 不再重新构建，只校验哈希后发布仓库内的 fpk —— 保
 1. 改 `packaging/fpk/manifest` 与 `fnpack.json` 的版本号（保持一致）。
 2. 本地验证：`make test && (cd web && npm ci && npm run build) && make fpk`。
 3. 更新 `fnpack.json` 的 `releases.<version>.packages.{x86,arm}`：`download_url`、`sha256`、`size`（脚本会打印）。
-4. 打 tag 并推送：`git tag v0.1.8 && git push origin v0.1.8` → Release 工作流跑测试、打双架构 fpk、创建 Release。
+4. 打 tag 并推送：`git tag v0.1.9 && git push origin v0.1.9` → Release 工作流跑测试、打双架构 fpk、创建 Release。
 5. 若仓库归属变化，先跑一次：`scripts/rename-module.sh github.com/<you>/<repo>`。
 
 ---
@@ -288,7 +296,7 @@ git remote add origin git@github.com:<you>/<repo>.git
 git push -u origin master
 
 # 3) 打首个版本标签，触发 Release 工作流（跑测试 → 打双架构 fpk → 创建 Release）
-git tag v0.1.8 && git push origin v0.1.8
+git tag v0.1.9 && git push origin v0.1.9
 ```
 
 推送前建议自检（CI 会做的事，本地都能跑）：

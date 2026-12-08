@@ -45,4 +45,6 @@ MSG="${MSG}
 printf '%s\n' "${MSG}" >>"${LOGFILE}" 2>/dev/null || true
 printf '%s\n' "${MSG}"
 log "install_callback: ${STATE}"
+# 体检报告：文件管理 → 应用文件 → fnosvpn → runtime-report.txt
+"${APPDEST}/cmd/main" report >/dev/null 2>&1 || true
 exit 0

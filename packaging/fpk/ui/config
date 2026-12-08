@@ -18,7 +18,7 @@
       "port": "8099",
       "url": "/",
       "allUsers": true,
-      "noDisplay": true
+      "noDisplay": false
     }
   }
 }

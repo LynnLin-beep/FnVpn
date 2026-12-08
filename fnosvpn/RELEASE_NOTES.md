@@ -1,3 +1,13 @@
+# 0.1.9
+
+**排查能力 + 双入口兜底**（白屏/打不开时不再只能靠猜）：
+
+- 每次启动与安装结束自动写 `runtime-report.txt`（在应用数据目录，文件管理可见）：
+  uid / TRIM_* 路径 / `app.sock` 是否存在及权限 / `ui/config` 入口 ID 与 `desktop_applaunchname` /
+  端口状态 / **TCP 与 Unix Socket 两路 `/healthz` 自检** / `serve.log` 尾部
+- `FnVPN（独立端口）` 入口改为可见：网关异常时可用 `http://<NAS>:8099` 直接进入
+- `cmd/main report` 可随时手动刷新报告
+
 # 0.1.8
 
 **修复"点开是白屏"**：页面只拿到 HTML、JS/CSS 在网关子路径下 404。

@@ -135,7 +135,7 @@ start_direct() {
   refresh_port
   log "start: spawned supervisor pid=${pid}"
   for _ in $(seq 1 40); do
-    if port_open; then log "start: ready on :${PORT}"; return 0; fi
+    if port_open; then log "start: ready on :${PORT}"; REPORT_PORT="${PORT}" REPORT_SOCK="${GATEWAY_SOCK}" write_report; return 0; fi
     sleep 0.5
   done
   fail "启动失败：${PORT} 端口 20 秒内未就绪。
@@ -173,7 +173,56 @@ legacy_hint() {
   sudo ${APPDEST}/scripts/install.sh --non-interactive"
 }
 
+# report：把体检结果写成 ${PKGVAR}/runtime-report.txt（文件管理里可直接看）。
+# 目的：白屏/打不开这类问题，靠猜没意义；把"身份、路径、socket、端口、HTTP 自检、日志尾部"
+# 一次性落盘，用户截图即可定位。
+write_report() {
+  local out="${PKGVAR}/runtime-report.txt"
+  refresh_port   # 端口以实际配置为准（否则报告里会写默认 8099，误导排查）
+  mkdir -p "${PKGVAR}" 2>/dev/null || true
+  {
+    echo "FnVPN 运行时体检  $(date '+%F %T')"
+    echo "uid=$(id -u)  uname=$(uname -a)"
+    echo "TRIM_APPDEST=${APPDEST}"
+    echo "TRIM_PKGVAR=${PKGVAR}"
+    echo "BIN=${BIN}  (exists=$([ -x "${BIN}" ] && echo yes || echo no))"
+    echo "CONFIG=${CONFIG}  (exists=$([ -f "${CONFIG}" ] && echo yes || echo no))"
+    echo "  config listen: $(sed -nE 's/^[[:space:]]*listen[[:space:]]*=[[:space:]]*"([^"]*)".*/\1/p' "${CONFIG}" 2>/dev/null | head -n1)"
+    echo "GATEWAY_SOCK=${GATEWAY_SOCK}  (exists=$([ -S "${GATEWAY_SOCK}" ] && echo yes || echo no))"
+    [ -S "${GATEWAY_SOCK}" ] && ls -l "${GATEWAY_SOCK}" | sed 's/^/  /'
+    echo "ui/config: $([ -f "${APPDEST}/ui/config" ] && echo yes || echo NO)"
+    if [ -f "${APPDEST}/ui/config" ]; then
+      echo "  ui keys: $(python3 -c 'import json,sys;print(" ".join(json.load(open(sys.argv[1]))[".url"].keys()))' "${APPDEST}/ui/config" 2>/dev/null)"
+    fi
+    echo "  desktop_applaunchname: $(sed -nE 's/^[[:space:]]*desktop_applaunchname[[:space:]]*=[[:space:]]*//p' "${APPDEST}/manifest" 2>/dev/null | head -n1)"
+    echo "listening port: $([ -n "$(port_open && echo yes)" ] && echo "${PORT} open" || echo "${PORT} CLOSED")"
+    echo "--- HTTP 自检 ---"
+    python3 - <<'PY2' 2>&1 | sed 's/^/  /'
+import socket, sys
+def get(sock=None, host="127.0.0.1", port=None, path="/healthz"):
+    try:
+        s = socket.socket(socket.AF_UNIX if sock else socket.AF_INET, socket.SOCK_STREAM)
+        s.settimeout(3)
+        s.connect(sock if sock else (host, port))
+        s.sendall(f"GET {path} HTTP/1.0\r\nHost: localhost\r\n\r\n".encode())
+        data = s.recv(4096).decode("utf-8", "replace")
+        s.close()
+        return data.split("\r\n\r\n")[-1][:200] or "(empty body)"
+    except Exception as e:
+        return f"ERROR {e}"
+import os
+print("tcp/healthz:", get(port=int(os.environ.get("REPORT_PORT","8099"))))
+print("sock/healthz:", get(sock=os.environ.get("REPORT_SOCK","")))
+PY2
+    echo "--- serve.log 尾部 30 行 ---"
+    tail -n 30 "${SERVLOG}" 2>/dev/null || echo "(无日志)"
+  } >"${out}" 2>&1
+  log "report: ${out}"
+}
+
 case "${1:-}" in
+  report)
+    REPORT_PORT="${PORT}" REPORT_SOCK="${GATEWAY_SOCK}" write_report; exit 0 ;;
   prepare)
     # 仅供安装/升级钩子调用：准备目录与默认配置，不启动进程。
     prepare; exit 0 ;;
