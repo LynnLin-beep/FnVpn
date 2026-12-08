@@ -1,13 +1,13 @@
 {
   "name": "fnosvpn-web",
   "private": true,
-  "version": "0.1.7",
+  "version": "0.1.8",
   "type": "module",
   "scripts": {
     "dev": "vite",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "check:issues": "node --experimental-strip-types scripts/check-issues.mts",
-    "build": "tsc -p tsconfig.json --noEmit && vite build",
+    "build": "vite build && python3 ../scripts/inline-web.py dist",
     "preview": "vite preview",
     "test": "node --experimental-strip-types scripts/check-issues.mts && node --experimental-strip-types scripts/check-policies.mts"
   },

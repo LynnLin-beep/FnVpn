@@ -354,13 +354,13 @@ func TestStaticSPAServed(t *testing.T) {
 	if !strings.Contains(body, `<div id="app">`) {
 		t.Fatalf("SPA mount point <div id=\"app\"> missing: %s", body)
 	}
-	// 构建产物必须引用打包后的资源：没有它，页面拿到了 HTML 也是白屏。
-	// 资源用**相对**基址（./assets/…），因为应用可能被网关挂在子路径下。
-	if !strings.Contains(body, "assets/") {
-		t.Fatalf("SPA index must reference built assets (run make web): %s", body)
+	// 页面必须**自包含**：JS/CSS 已内联（data-inlined），不再依赖 ./assets 相对路径。
+	// 依赖外部资源的页面在任何子路径挂载下都可能 404 白屏 —— 这是 0.1.7 的真机现象。
+	if !strings.Contains(body, `data-inlined="1"`) {
+		t.Fatalf("SPA index 必须自带内联资源（跑 make web 生成）: %s", body[:400])
 	}
-	if strings.Contains(body, `src="/assets/`) {
-		t.Fatalf("SPA 资源不得使用站点根绝对路径（子路径挂载时会 404 白屏）: %s", body)
+	if strings.Contains(body, `src="./assets`) || strings.Contains(body, `href="./assets`) {
+		t.Fatalf("SPA index 不应再引用外部 assets: %s", body[:400])
 	}
 }
 
@@ -385,19 +385,10 @@ func TestServedUnderGatewayPrefix(t *testing.T) {
 		t.Fatalf("前缀下的 API 应命中鉴权（401），实际 %d，body=%s", rec.Code, rec.Body.String())
 	}
 
-	// 静态资源必须真的取得到（index.html 里引用的那一个）。
-	idx := doJSON(t, h, "GET", "/app/fnosvpn/", nil, nil).Body.String()
-	start := strings.Index(idx, "assets/")
-	if start < 0 {
-		t.Fatalf("index 未引用资源: %s", idx)
-	}
-	rel := idx[start:]
-	if end := strings.IndexAny(rel, `"'`); end > 0 {
-		rel = rel[:end]
-	}
-	rec = doJSON(t, h, "GET", "/app/fnosvpn/"+rel, nil, nil)
-	if rec.Code != http.StatusOK {
-		t.Fatalf("前缀下的静态资源 %s 应 200，实际 %d", rel, rec.Code)
+	// 健康探针也必须在前缀下可达（用于区分"网关没通"与"页面没渲染"）。
+	rec = doJSON(t, h, "GET", "/app/fnosvpn/healthz", nil, nil)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"ok":true`) {
+		t.Fatalf("前缀下 /healthz 应 200 JSON，实际 %d %s", rec.Code, rec.Body.String())
 	}
 }
 

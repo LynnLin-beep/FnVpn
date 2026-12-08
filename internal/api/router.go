@@ -92,7 +92,7 @@ func (s *Server) Handler() http.Handler {
 // 剥完仍不认识就当作 SPA 路由回退到 /（本应用是单页、无客户端路由，回退安全）。
 func mountAgnostic(next http.Handler) http.Handler {
 	known := func(p string) bool {
-		return p == "/" || strings.HasPrefix(p, "/api/") || strings.HasPrefix(p, "/assets/")
+		return p == "/" || p == "/healthz" || strings.HasPrefix(p, "/api/") || strings.HasPrefix(p, "/assets/")
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		p := r.URL.Path
@@ -177,6 +177,8 @@ func (s *Server) routes() {
 	// 事件
 	s.mux.HandleFunc("GET /api/v1/events", s.requireSession(s.handleEvents))
 	s.mux.HandleFunc("GET /api/v1/events/sse", s.requireSession(s.handleSSE))
+	// 健康探针：不鉴权，供"网关是否通到本进程"这类排查使用（不含任何敏感信息）。
+	s.mux.HandleFunc("GET /healthz", s.handleHealthz)
 	// 静态资源
 	s.mux.Handle("/", web.Handler())
 }

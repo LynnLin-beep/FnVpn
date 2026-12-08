@@ -34,20 +34,20 @@
       "is_docker": false,
       "service_port": "8099",
       "releases": {
-        "0.1.7": {
-          "changelog": "修复应用卡片没有「打开」：manifest 的 desktop_applaunchname 指向了不存在的入口 ID（fnosvpn.Application），而 ui/config 里是 fnosvpn.main；两者必须一致。",
-          "updated_at": "2026-12-09T01:25:00+08:00",
+        "0.1.8": {
+          "changelog": "修复打开后白屏：前端改为单文件自包含（JS/CSS 内联进 index.html），任何网关挂载前缀下都能渲染；新增 /healthz 探针便于分辨网关与页面问题。",
+          "updated_at": "2026-12-09T01:35:00+08:00",
           "os_min_version": "0.9.27",
           "packages": {
             "x86": {
-              "download_url": "./fnosvpn/fpk/fnosvpn_v0.1.7_amd64.fpk",
-              "sha256": "03f6d0ad0788bca3621b564c18368732564bfcc7e127343e34171c8fc1a36a6d",
-              "size": 4940715
+              "download_url": "./fnosvpn/fpk/fnosvpn_v0.1.8_amd64.fpk",
+              "sha256": "4e19876d83ebf995bba72a7f31f1e3369b2dde440f27331123102811a1c9bf1a",
+              "size": 4968848
             },
             "arm": {
-              "download_url": "./fnosvpn/fpk/fnosvpn_v0.1.7_arm64.fpk",
-              "sha256": "782439179b551952806b6afe8693e1dcf61b20a0994faff5e533e53535823d16",
-              "size": 4548396
+              "download_url": "./fnosvpn/fpk/fnosvpn_v0.1.8_arm64.fpk",
+              "sha256": "1b4e15a38457789f8cfd9f249f41a5f11bdc313b5b4902272c8f2a4c8709deea",
+              "size": 4576836
             }
           }
         }
