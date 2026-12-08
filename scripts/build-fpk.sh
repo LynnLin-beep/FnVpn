@@ -109,16 +109,16 @@ src = re.sub(r"(?m)^platform\s*=.*$", f"platform        = {platform}", src)
 pathlib.Path(outdir, "manifest").write_text(src)
 PY
 
-  # 打包自检：桌面入口在 app/ 内（target/ui），包根不能有 ui ——
-  # 放错层级时飞牛不会注册入口，表现为应用卡片没有「打开」（0.1.5 踩过）。
-  tar tzf "${outdir}/app.tgz" | grep -qx './ui/config' \
-    || die "app.tgz 缺少 ./ui/config：桌面入口必须在 app/ui/ 下（否则不注册，卡片无「打开」）"
-  [ ! -e "${outdir}/ui" ] || die "包根不应存在 ui/（那是 Docker 应用布局）"
-
   # app.tgz + md5（官方要求 manifest 里写 app.tgz 的 md5）
   # 确定性打包：固定 mtime/owner/排序，gzip -n 去掉时间戳 → 同输入同字节
   TARFLAGS=(--sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner --format=gnu)
   ( cd "${appdir}" && tar "${TARFLAGS[@]}" -cf - . | gzip -n -9 > "${outdir}/app.tgz" ) || die "打包 app.tgz 失败"
+  # 打包自检（必须放在 app.tgz 生成之后）：桌面入口在 app/ 内（target/ui），
+  # 包根不能有 ui —— 放错层级时飞牛不注册入口，表现为应用卡片没有「打开」（0.1.5 踩过）。
+  tar tzf "${outdir}/app.tgz" | grep -qx './ui/config' \
+    || die "app.tgz 缺少 ./ui/config：桌面入口必须在 app/ui/ 下（否则不注册，卡片无「打开」）"
+  [ ! -e "${outdir}/ui" ] || die "包根不应存在 ui/（那是 Docker 应用布局）"
+
   local md5
   md5=$(md5sum "${outdir}/app.tgz" | awk '{print $1}') || die "计算 app.tgz md5 失败"
   printf 'md5             = %s\n' "${md5}" >>"${outdir}/manifest"
