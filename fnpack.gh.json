@@ -1,0 +1,57 @@
+{
+  "schema_version": "2",
+  "source_info": {
+    "name": "FnVPN",
+    "author": "LynnLin-beep",
+    "homepage": "https://github.com/LynnLin-beep/FnVpn",
+    "description": "FnVPN 外部应用源：多协议 VPN 中枢（WireGuard 已开放，OpenVPN / IKEv2 规划中）（GitHub raw 直连版，供 jsDelivr 不可达时使用）"
+  },
+  "apps": {
+    "fnosvpn": {
+      "display_name": "FnVPN",
+      "desc": "多协议 VPN 中枢：一键把飞牛变成 WireGuard 服务端（手机/笔电扫码即连），或作为客户端连上别人的服务端；按源/目标/端口/进程做策略路由，多隧道并存、健康探测与故障切换。",
+      "platform": [
+        "x86",
+        "arm"
+      ],
+      "categories": [
+        "系统工具"
+      ],
+      "icon_url": "https://raw.githubusercontent.com/LynnLin-beep/FnVpn/v0.1.6/fnosvpn/ICON_256.PNG",
+      "preview_urls": [
+        "https://raw.githubusercontent.com/LynnLin-beep/FnVpn/v0.1.6/fnosvpn/Preview/1.png",
+        "https://raw.githubusercontent.com/LynnLin-beep/FnVpn/v0.1.6/fnosvpn/Preview/2.png",
+        "https://raw.githubusercontent.com/LynnLin-beep/FnVpn/v0.1.6/fnosvpn/Preview/3.png"
+      ],
+      "readme_url": "https://raw.githubusercontent.com/LynnLin-beep/FnVpn/v0.1.6/fnosvpn/README.md",
+      "bug_report_url": "https://github.com/LynnLin-beep/FnVpn/issues",
+      "maintainer": "LynnLin-beep",
+      "maintainer_url": "https://github.com/LynnLin-beep",
+      "distributor": "LynnLin-beep",
+      "distributor_url": "https://github.com/LynnLin-beep",
+      "run_as": "package",
+      "install_type": "root",
+      "is_docker": false,
+      "service_port": "8099",
+      "releases": {
+        "0.1.6": {
+          "changelog": "修复应用卡片没有「打开」按钮：桌面入口 ui/ 原先放在包根，安装后 target/ui/config 不存在，入口未被注册；现按官方约定放进 app/（target/ui）并改用统一网关入口。",
+          "updated_at": "2026-12-09T00:40:00+08:00",
+          "os_min_version": "0.9.27",
+          "packages": {
+            "x86": {
+              "download_url": "https://raw.githubusercontent.com/LynnLin-beep/FnVpn/v0.1.6/fnosvpn/fpk/fnosvpn_v0.1.6_amd64.fpk",
+              "sha256": "9c2fc56ba42f00b529230c861ffa83c57617310a95cfaa1bc894773b6ffc3740",
+              "size": 4940722
+            },
+            "arm": {
+              "download_url": "https://raw.githubusercontent.com/LynnLin-beep/FnVpn/v0.1.6/fnosvpn/fpk/fnosvpn_v0.1.6_arm64.fpk",
+              "sha256": "8e316acdf3479bedd5363e34d2da6dff2223b6de248df55ac4efe8860d5bbdae",
+              "size": 4548432
+            }
+          }
+        }
+      }
+    }
+  }
+}

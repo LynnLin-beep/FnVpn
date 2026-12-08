@@ -74,6 +74,26 @@ https://cdn.jsdelivr.net/gh/LynnLin-beep/FnVpn@v0.1.6/fnpack.json
 `fnpack.json` 里的包路径是相对路径，客户端会按同一基址解析，因此镜像源能完整取到图标、README 与 `.fpk`。
 若之后更新版本，把 URL 里的 `@v0.1.6` 换成新 tag（或 `@master` 跟随最新提交，但不建议用于生产）。
 
+### 源地址怎么填 / 报 `code 10300` 怎么办
+
+`code 10300` = 应用中心"获取更新信息"失败，通常是它**取不到源文件**（DNS/网络/超时），
+不是包本身的问题。按顺序试下面几个地址（都是同一份 `fnpack.json`，只是入口不同）：
+
+```text
+https://cdn.jsdelivr.net/gh/LynnLin-beep/FnVpn@master/fnpack.json      # 一般最快
+https://raw.githubusercontent.com/LynnLin-beep/FnVpn/master/fnpack.json
+https://cdn.jsdelivr.net/gh/LynnLin-beep/FnVpn@master/fnpack.gh.json   # 内部用 GitHub 绝对地址
+```
+
+在 NAS 上自查（能立刻分清是网络还是 JSON 问题）：
+
+```bash
+curl -sSI https://cdn.jsdelivr.net/gh/LynnLin-beep/FnVpn@master/fnpack.json | head -3
+curl -sS  https://cdn.jsdelivr.net/gh/LynnLin-beep/FnVpn@master/fnpack.json | head -c 200
+```
+
+只要源取不到就**别等应用中心**，直接走「方式 B：手动安装 fpk」——它完全不经过源地址。
+
 ### 方式 B：手动安装 fpk
 
 ```bash
