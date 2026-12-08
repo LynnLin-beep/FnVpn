@@ -7,8 +7,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/fnosvpn/fnosvpn/internal/exec"
-	"github.com/fnosvpn/fnosvpn/internal/policy"
+	"github.com/LynnLin-beep/FnVpn/internal/exec"
+	"github.com/LynnLin-beep/FnVpn/internal/policy"
 )
 
 func TestVerifyRouteParsesDev(t *testing.T) {

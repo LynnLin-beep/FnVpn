@@ -7,7 +7,7 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/fnosvpn/fnosvpn/internal/domain"
+	"github.com/LynnLin-beep/FnVpn/internal/domain"
 )
 
 // 全局硬约束：本包渲染出的**每一份**配置都必须带 `Table = off`。

@@ -8,7 +8,7 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/fnosvpn/fnosvpn/internal/netctl"
+	"github.com/LynnLin-beep/FnVpn/internal/netctl"
 )
 
 // isInvariantDialError 判定一个拨号错误是不是"我们没法测"。

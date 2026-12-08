@@ -8,8 +8,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/fnosvpn/fnosvpn/internal/exec"
-	"github.com/fnosvpn/fnosvpn/internal/policy"
+	"github.com/LynnLin-beep/FnVpn/internal/exec"
+	"github.com/LynnLin-beep/FnVpn/internal/policy"
 )
 
 // testOps 是一份与 policy.RuleOps 同形的期望状态（守卫 → 路由 → 打标规则）。

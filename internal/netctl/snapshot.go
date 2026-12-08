@@ -10,8 +10,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/fnosvpn/fnosvpn/internal/exec"
-	"github.com/fnosvpn/fnosvpn/internal/policy"
+	"github.com/LynnLin-beep/FnVpn/internal/exec"
+	"github.com/LynnLin-beep/FnVpn/internal/policy"
 )
 
 // 快照文件的命名是**调用方可以读的契约**（排障/审计/事后取证都靠它），改动需同步文档。

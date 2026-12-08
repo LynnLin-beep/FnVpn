@@ -5,8 +5,8 @@ import (
 	"net/netip"
 	"sort"
 
-	"github.com/fnosvpn/fnosvpn/internal/domain"
-	"github.com/fnosvpn/fnosvpn/internal/policy"
+	"github.com/LynnLin-beep/FnVpn/internal/domain"
+	"github.com/LynnLin-beep/FnVpn/internal/policy"
 )
 
 // TunnelUpFunc 判定某实例的接口当前**是否在**（观测面给出，通常是 `ip link show`）。

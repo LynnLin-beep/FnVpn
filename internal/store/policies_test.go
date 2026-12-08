@@ -7,8 +7,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/fnosvpn/fnosvpn/internal/domain"
-	"github.com/fnosvpn/fnosvpn/internal/policy"
+	"github.com/LynnLin-beep/FnVpn/internal/domain"
+	"github.com/LynnLin-beep/FnVpn/internal/policy"
 )
 
 func TestPolicyCRUDAndHopsReplace(t *testing.T) {

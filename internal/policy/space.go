@@ -5,8 +5,8 @@ package policy
 import (
 	"fmt"
 
-	"github.com/fnosvpn/fnosvpn/internal/domain"
-	"github.com/fnosvpn/fnosvpn/internal/driver/wireguard"
+	"github.com/LynnLin-beep/FnVpn/internal/domain"
+	"github.com/LynnLin-beep/FnVpn/internal/driver/wireguard"
 )
 
 // 标识空间的**值**只在 internal/domain/marks.go 有一份（spec §8.1）。

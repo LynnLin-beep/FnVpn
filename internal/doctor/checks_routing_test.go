@@ -13,8 +13,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/fnosvpn/fnosvpn/internal/exec"
-	"github.com/fnosvpn/fnosvpn/internal/policy"
+	"github.com/LynnLin-beep/FnVpn/internal/exec"
+	"github.com/LynnLin-beep/FnVpn/internal/policy"
 )
 
 // 路由类检查在 DryRun 下必须是 skip（"未探测"），不能报 ok。

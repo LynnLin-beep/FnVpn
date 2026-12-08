@@ -24,10 +24,10 @@ import (
 	"regexp"
 	"strings"
 
-	"github.com/fnosvpn/fnosvpn/internal/domain"
-	"github.com/fnosvpn/fnosvpn/internal/policy"
-	"github.com/fnosvpn/fnosvpn/internal/routing"
-	"github.com/fnosvpn/fnosvpn/internal/store"
+	"github.com/LynnLin-beep/FnVpn/internal/domain"
+	"github.com/LynnLin-beep/FnVpn/internal/policy"
+	"github.com/LynnLin-beep/FnVpn/internal/routing"
+	"github.com/LynnLin-beep/FnVpn/internal/store"
 )
 
 // policyIDRe 是策略 ID 的形状，与 profile ID **同一条正则**。

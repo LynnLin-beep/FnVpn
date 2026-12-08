@@ -10,7 +10,7 @@ import (
 	"syscall"
 	"testing"
 
-	"github.com/fnosvpn/fnosvpn/internal/netctl"
+	"github.com/LynnLin-beep/FnVpn/internal/netctl"
 )
 
 // TCP 探测必须把"绑哪条隧道 + 从哪个源地址出去 + 用哪个 mark 选表"传进 socket 层：

@@ -12,13 +12,13 @@ import (
 	"regexp"
 	"strings"
 
-	"github.com/fnosvpn/fnosvpn/internal/control"
-	"github.com/fnosvpn/fnosvpn/internal/domain"
-	"github.com/fnosvpn/fnosvpn/internal/driver/wireguard"
-	"github.com/fnosvpn/fnosvpn/internal/exec"
-	"github.com/fnosvpn/fnosvpn/internal/pki"
-	"github.com/fnosvpn/fnosvpn/internal/probe"
-	"github.com/fnosvpn/fnosvpn/internal/store"
+	"github.com/LynnLin-beep/FnVpn/internal/control"
+	"github.com/LynnLin-beep/FnVpn/internal/domain"
+	"github.com/LynnLin-beep/FnVpn/internal/driver/wireguard"
+	"github.com/LynnLin-beep/FnVpn/internal/exec"
+	"github.com/LynnLin-beep/FnVpn/internal/pki"
+	"github.com/LynnLin-beep/FnVpn/internal/probe"
+	"github.com/LynnLin-beep/FnVpn/internal/store"
 )
 
 // maxJSONBody 是写接口请求体的上限。实例规格与对端请求都是几十字节级的 JSON，

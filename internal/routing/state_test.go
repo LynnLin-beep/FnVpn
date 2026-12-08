@@ -8,9 +8,9 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/fnosvpn/fnosvpn/internal/exec"
-	"github.com/fnosvpn/fnosvpn/internal/netctl"
-	"github.com/fnosvpn/fnosvpn/internal/policy"
+	"github.com/LynnLin-beep/FnVpn/internal/exec"
+	"github.com/LynnLin-beep/FnVpn/internal/netctl"
+	"github.com/LynnLin-beep/FnVpn/internal/policy"
 )
 
 // writeIfaceStat 在注入的 sysfs 根下造一个接口的 statistics（与真机同路径形状）。

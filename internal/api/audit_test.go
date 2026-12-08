@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/fnosvpn/fnosvpn/internal/store"
+	"github.com/LynnLin-beep/FnVpn/internal/store"
 )
 
 // eventsOf 按 id 倒序取出事件表里的全部记录（审计断言用的唯一入口）。

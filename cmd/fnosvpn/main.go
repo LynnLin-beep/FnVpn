@@ -7,7 +7,7 @@ import (
 	"os"
 	"strings"
 
-	"github.com/fnosvpn/fnosvpn/internal/pki"
+	"github.com/LynnLin-beep/FnVpn/internal/pki"
 )
 
 // version 由 -ldflags "-X main.version=..." 覆盖。

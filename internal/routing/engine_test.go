@@ -15,10 +15,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/fnosvpn/fnosvpn/internal/exec"
-	"github.com/fnosvpn/fnosvpn/internal/netctl"
-	"github.com/fnosvpn/fnosvpn/internal/policy"
-	"github.com/fnosvpn/fnosvpn/internal/probe"
+	"github.com/LynnLin-beep/FnVpn/internal/exec"
+	"github.com/LynnLin-beep/FnVpn/internal/netctl"
+	"github.com/LynnLin-beep/FnVpn/internal/policy"
+	"github.com/LynnLin-beep/FnVpn/internal/probe"
 )
 
 const (

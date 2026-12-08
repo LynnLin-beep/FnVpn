@@ -10,8 +10,8 @@ package driver
 import (
 	"io/fs"
 
-	"github.com/fnosvpn/fnosvpn/internal/domain"
-	"github.com/fnosvpn/fnosvpn/internal/exec"
+	"github.com/LynnLin-beep/FnVpn/internal/domain"
+	"github.com/LynnLin-beep/FnVpn/internal/exec"
 )
 
 // File 是一份要落盘的文件。Mode 由驱动给出（配置含私钥，一律 0600）。

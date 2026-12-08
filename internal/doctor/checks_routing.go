@@ -17,10 +17,10 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/fnosvpn/fnosvpn/internal/exec"
-	"github.com/fnosvpn/fnosvpn/internal/netctl"
-	"github.com/fnosvpn/fnosvpn/internal/policy"
-	"github.com/fnosvpn/fnosvpn/internal/store"
+	"github.com/LynnLin-beep/FnVpn/internal/exec"
+	"github.com/LynnLin-beep/FnVpn/internal/netctl"
+	"github.com/LynnLin-beep/FnVpn/internal/policy"
+	"github.com/LynnLin-beep/FnVpn/internal/store"
 )
 
 // routingSkip 是路由类检查在 DryRun 下的统一出口。

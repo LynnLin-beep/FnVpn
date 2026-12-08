@@ -14,11 +14,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/fnosvpn/fnosvpn/internal/control"
-	"github.com/fnosvpn/fnosvpn/internal/domain"
-	"github.com/fnosvpn/fnosvpn/internal/driver/wireguard"
-	"github.com/fnosvpn/fnosvpn/internal/exec"
-	"github.com/fnosvpn/fnosvpn/internal/store"
+	"github.com/LynnLin-beep/FnVpn/internal/control"
+	"github.com/LynnLin-beep/FnVpn/internal/domain"
+	"github.com/LynnLin-beep/FnVpn/internal/driver/wireguard"
+	"github.com/LynnLin-beep/FnVpn/internal/exec"
+	"github.com/LynnLin-beep/FnVpn/internal/store"
 )
 
 // createResp 是 POST /profiles 的响应外形（id + 计划哈希是硬契约）。

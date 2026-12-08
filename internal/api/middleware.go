@@ -11,8 +11,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/fnosvpn/fnosvpn/internal/auth"
-	"github.com/fnosvpn/fnosvpn/internal/store"
+	"github.com/LynnLin-beep/FnVpn/internal/auth"
+	"github.com/LynnLin-beep/FnVpn/internal/store"
 )
 
 const sessionCookie = "fnv_session"

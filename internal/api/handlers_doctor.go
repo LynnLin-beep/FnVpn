@@ -3,7 +3,7 @@ package api
 import (
 	"net/http"
 
-	"github.com/fnosvpn/fnosvpn/internal/doctor"
+	"github.com/LynnLin-beep/FnVpn/internal/doctor"
 )
 
 func (s *Server) handleDoctor(w http.ResponseWriter, r *http.Request) {

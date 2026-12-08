@@ -14,11 +14,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/fnosvpn/fnosvpn/internal/auth"
-	"github.com/fnosvpn/fnosvpn/internal/control"
-	"github.com/fnosvpn/fnosvpn/internal/exec"
-	"github.com/fnosvpn/fnosvpn/internal/secrets"
-	"github.com/fnosvpn/fnosvpn/internal/store"
+	"github.com/LynnLin-beep/FnVpn/internal/auth"
+	"github.com/LynnLin-beep/FnVpn/internal/control"
+	"github.com/LynnLin-beep/FnVpn/internal/exec"
+	"github.com/LynnLin-beep/FnVpn/internal/secrets"
+	"github.com/LynnLin-beep/FnVpn/internal/store"
 )
 
 func newTestServer(t *testing.T, password string) (*Server, *store.Store) {

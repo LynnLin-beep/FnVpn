@@ -14,10 +14,10 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/fnosvpn/fnosvpn/internal/domain"
-	"github.com/fnosvpn/fnosvpn/internal/policy"
-	"github.com/fnosvpn/fnosvpn/internal/routing"
-	"github.com/fnosvpn/fnosvpn/internal/store"
+	"github.com/LynnLin-beep/FnVpn/internal/domain"
+	"github.com/LynnLin-beep/FnVpn/internal/policy"
+	"github.com/LynnLin-beep/FnVpn/internal/routing"
+	"github.com/LynnLin-beep/FnVpn/internal/store"
 )
 
 // newPolicyServer 在与既有夹具相同的装配上追加路由引擎（fake）与守卫参数。

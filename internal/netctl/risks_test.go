@@ -6,7 +6,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/fnosvpn/fnosvpn/internal/exec"
+	"github.com/LynnLin-beep/FnVpn/internal/exec"
 )
 
 // countArgv 统计 run 记录里以给定 argv 前缀开头的命令条数。

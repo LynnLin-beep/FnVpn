@@ -6,7 +6,7 @@ import (
 	"sort"
 	"testing"
 
-	"github.com/fnosvpn/fnosvpn/internal/domain"
+	"github.com/LynnLin-beep/FnVpn/internal/domain"
 )
 
 func guard() Guard {

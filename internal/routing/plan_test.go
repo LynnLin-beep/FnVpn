@@ -14,9 +14,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/fnosvpn/fnosvpn/internal/exec"
-	"github.com/fnosvpn/fnosvpn/internal/netctl"
-	"github.com/fnosvpn/fnosvpn/internal/policy"
+	"github.com/LynnLin-beep/FnVpn/internal/exec"
+	"github.com/LynnLin-beep/FnVpn/internal/netctl"
+	"github.com/LynnLin-beep/FnVpn/internal/policy"
 )
 
 // Plan 的哈希口径不含代数：装载后代数 +1，但同一个库状态下算出的哈希必须不变，

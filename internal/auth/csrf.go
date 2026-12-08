@@ -3,7 +3,7 @@ package auth
 import (
 	"crypto/subtle"
 
-	"github.com/fnosvpn/fnosvpn/internal/store"
+	"github.com/LynnLin-beep/FnVpn/internal/store"
 )
 
 const CSRFHeader = "X-CSRF-Token"

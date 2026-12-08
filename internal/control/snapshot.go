@@ -12,8 +12,8 @@ import (
 	"strconv"
 	"time"
 
-	"github.com/fnosvpn/fnosvpn/internal/driver"
-	"github.com/fnosvpn/fnosvpn/internal/exec"
+	"github.com/LynnLin-beep/FnVpn/internal/driver"
+	"github.com/LynnLin-beep/FnVpn/internal/exec"
 )
 
 var (

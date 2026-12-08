@@ -21,13 +21,13 @@ import (
 	"net/netip"
 	"strings"
 
-	"github.com/fnosvpn/fnosvpn/internal/control"
-	"github.com/fnosvpn/fnosvpn/internal/domain"
-	"github.com/fnosvpn/fnosvpn/internal/driver/wireguard"
-	"github.com/fnosvpn/fnosvpn/internal/netctl"
-	"github.com/fnosvpn/fnosvpn/internal/policy"
-	"github.com/fnosvpn/fnosvpn/internal/routing"
-	"github.com/fnosvpn/fnosvpn/internal/store"
+	"github.com/LynnLin-beep/FnVpn/internal/control"
+	"github.com/LynnLin-beep/FnVpn/internal/domain"
+	"github.com/LynnLin-beep/FnVpn/internal/driver/wireguard"
+	"github.com/LynnLin-beep/FnVpn/internal/netctl"
+	"github.com/LynnLin-beep/FnVpn/internal/policy"
+	"github.com/LynnLin-beep/FnVpn/internal/routing"
+	"github.com/LynnLin-beep/FnVpn/internal/store"
 )
 
 // RoutingControl 是 API 需要的**最小**路由能力集（生产实现是 *routing.Engine）。

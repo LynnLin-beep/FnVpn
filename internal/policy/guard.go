@@ -5,7 +5,7 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/fnosvpn/fnosvpn/internal/domain"
+	"github.com/LynnLin-beep/FnVpn/internal/domain"
 )
 
 const (

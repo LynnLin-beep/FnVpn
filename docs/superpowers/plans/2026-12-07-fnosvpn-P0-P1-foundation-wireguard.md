@@ -132,7 +132,7 @@ Expected: FAIL（`versionString` undefined / 无法编译）
 
 ```bash
 cd /data/dsh/home/work/fnos_vpn
-go mod init github.com/fnosvpn/fnosvpn
+go mod init github.com/LynnLin-beep/FnVpn
 go get modernc.org/sqlite@latest
 go get golang.org/x/crypto@latest
 go get github.com/skip2/go-qrcode@latest
@@ -172,7 +172,7 @@ import (
 	"fmt"
 	"os"
 
-	"github.com/fnosvpn/fnosvpn/internal/config"
+	"github.com/LynnLin-beep/FnVpn/internal/config"
 )
 
 // versionString 由 -ldflags "-X main.version=..." 覆盖。
@@ -1206,7 +1206,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/fnosvpn/fnosvpn/internal/domain"
+	"github.com/LynnLin-beep/FnVpn/internal/domain"
 )
 
 func newTestStore(t *testing.T) *Store {
@@ -1586,7 +1586,7 @@ import (
 	"database/sql"
 	"time"
 
-	"github.com/fnosvpn/fnosvpn/internal/domain"
+	"github.com/LynnLin-beep/FnVpn/internal/domain"
 )
 
 func (s *Store) CreateProfile(ctx context.Context, p *domain.Profile, sealedSpec []byte, meta string) error {
@@ -1728,7 +1728,7 @@ import (
 	"net/netip"
 	"time"
 
-	"github.com/fnosvpn/fnosvpn/internal/domain"
+	"github.com/LynnLin-beep/FnVpn/internal/domain"
 )
 
 type peerRow struct {
@@ -2030,7 +2030,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/fnosvpn/fnosvpn/internal/store"
+	"github.com/LynnLin-beep/FnVpn/internal/store"
 )
 
 func TestPasswordHashVerify(t *testing.T) {
@@ -2174,7 +2174,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/fnosvpn/fnosvpn/internal/store"
+	"github.com/LynnLin-beep/FnVpn/internal/store"
 )
 
 var (
@@ -2248,7 +2248,7 @@ package auth
 import (
 	"crypto/subtle"
 
-	"github.com/fnosvpn/fnosvpn/internal/store"
+	"github.com/LynnLin-beep/FnVpn/internal/store"
 )
 
 const CSRFHeader = "X-CSRF-Token"
@@ -2301,9 +2301,9 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/fnosvpn/fnosvpn/internal/auth"
-	"github.com/fnosvpn/fnosvpn/internal/exec"
-	"github.com/fnosvpn/fnosvpn/internal/store"
+	"github.com/LynnLin-beep/FnVpn/internal/auth"
+	"github.com/LynnLin-beep/FnVpn/internal/exec"
+	"github.com/LynnLin-beep/FnVpn/internal/store"
 )
 
 func newTestServer(t *testing.T, password string) (*Server, *store.Store) {
@@ -2461,8 +2461,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/fnosvpn/fnosvpn/internal/auth"
-	"github.com/fnosvpn/fnosvpn/internal/store"
+	"github.com/LynnLin-beep/FnVpn/internal/auth"
+	"github.com/LynnLin-beep/FnVpn/internal/store"
 )
 
 const sessionCookie = "fnv_session"
@@ -2610,10 +2610,10 @@ import (
 	"net/http"
 	"time"
 
-	"github.com/fnosvpn/fnosvpn/internal/auth"
-	"github.com/fnosvpn/fnosvpn/internal/exec"
-	"github.com/fnosvpn/fnosvpn/internal/store"
-	"github.com/fnosvpn/fnosvpn/internal/web"
+	"github.com/LynnLin-beep/FnVpn/internal/auth"
+	"github.com/LynnLin-beep/FnVpn/internal/exec"
+	"github.com/LynnLin-beep/FnVpn/internal/store"
+	"github.com/LynnLin-beep/FnVpn/internal/web"
 )
 
 type Deps struct {
@@ -2670,7 +2670,7 @@ import (
 	"net/http"
 	"time"
 
-	"github.com/fnosvpn/fnosvpn/internal/auth"
+	"github.com/LynnLin-beep/FnVpn/internal/auth"
 )
 
 type loginReq struct {
@@ -2802,7 +2802,7 @@ import (
 	"context"
 	"testing"
 
-	"github.com/fnosvpn/fnosvpn/internal/exec"
+	"github.com/LynnLin-beep/FnVpn/internal/exec"
 )
 
 func TestRunFillsAllChecksAndIsDeterministic(t *testing.T) {
@@ -2863,7 +2863,7 @@ import (
 	"context"
 	"time"
 
-	"github.com/fnosvpn/fnosvpn/internal/exec"
+	"github.com/LynnLin-beep/FnVpn/internal/exec"
 )
 
 type Status string
@@ -2964,7 +2964,7 @@ import (
 	"strings"
 	"syscall"
 
-	"github.com/fnosvpn/fnosvpn/internal/exec"
+	"github.com/LynnLin-beep/FnVpn/internal/exec"
 )
 
 func checkOS(ctx context.Context, ex exec.Executor, _ Env) Check {
@@ -3162,7 +3162,7 @@ package api
 import (
 	"net/http"
 
-	"github.com/fnosvpn/fnosvpn/internal/doctor"
+	"github.com/LynnLin-beep/FnVpn/internal/doctor"
 )
 
 func (s *Server) handleDoctor(w http.ResponseWriter, r *http.Request) {
@@ -3352,7 +3352,7 @@ func ValidateKey(k string) error {
 	}
 ```
 
-并在 import 块加入 `"github.com/fnosvpn/fnosvpn/internal/pki"`。
+并在 import 块加入 `"github.com/LynnLin-beep/FnVpn/internal/pki"`。
 
 - [ ] **Step 5: 验证并提交**
 
@@ -3396,7 +3396,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/fnosvpn/fnosvpn/internal/domain"
+	"github.com/LynnLin-beep/FnVpn/internal/domain"
 )
 
 func serverSpec() domain.WGServerSpec {
@@ -3510,8 +3510,8 @@ package driver
 import (
 	"io/fs"
 
-	"github.com/fnosvpn/fnosvpn/internal/domain"
-	"github.com/fnosvpn/fnosvpn/internal/exec"
+	"github.com/LynnLin-beep/FnVpn/internal/domain"
+	"github.com/LynnLin-beep/FnVpn/internal/exec"
 )
 
 type File struct {
@@ -3543,7 +3543,7 @@ package driver
 import (
 	"sync"
 
-	"github.com/fnosvpn/fnosvpn/internal/domain"
+	"github.com/LynnLin-beep/FnVpn/internal/domain"
 )
 
 var (
@@ -3586,7 +3586,7 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/fnosvpn/fnosvpn/internal/domain"
+	"github.com/LynnLin-beep/FnVpn/internal/domain"
 )
 
 // ProfileDir 返回该实例的配置目录（绝对路径）。
@@ -3797,7 +3797,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/fnosvpn/fnosvpn/internal/domain"
+	"github.com/LynnLin-beep/FnVpn/internal/domain"
 )
 
 const sampleConf = `[Interface]
@@ -3922,7 +3922,7 @@ import (
 	"net/netip"
 	"strings"
 
-	"github.com/fnosvpn/fnosvpn/internal/domain"
+	"github.com/LynnLin-beep/FnVpn/internal/domain"
 )
 
 type ImportError struct{ Reason string }
@@ -4147,7 +4147,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/fnosvpn/fnosvpn/internal/domain"
+	"github.com/LynnLin-beep/FnVpn/internal/domain"
 )
 
 func testProfileServer() domain.Profile {
@@ -4325,9 +4325,9 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/fnosvpn/fnosvpn/internal/domain"
-	"github.com/fnosvpn/fnosvpn/internal/driver"
-	"github.com/fnosvpn/fnosvpn/internal/exec"
+	"github.com/LynnLin-beep/FnVpn/internal/domain"
+	"github.com/LynnLin-beep/FnVpn/internal/driver"
+	"github.com/LynnLin-beep/FnVpn/internal/exec"
 )
 
 type wgDriver struct{}
@@ -4502,7 +4502,7 @@ import (
 	"context"
 	"testing"
 
-	"github.com/fnosvpn/fnosvpn/internal/exec"
+	"github.com/LynnLin-beep/FnVpn/internal/exec"
 )
 
 func TestDryRunProbeIsSimulated(t *testing.T) {
@@ -4616,7 +4616,7 @@ package probe
 import (
 	"context"
 
-	"github.com/fnosvpn/fnosvpn/internal/exec"
+	"github.com/LynnLin-beep/FnVpn/internal/exec"
 )
 
 type WireGuard struct {
@@ -4861,8 +4861,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/fnosvpn/fnosvpn/internal/domain"
-	"github.com/fnosvpn/fnosvpn/internal/exec"
+	"github.com/LynnLin-beep/FnVpn/internal/domain"
+	"github.com/LynnLin-beep/FnVpn/internal/exec"
 )
 
 func serverProfile() domain.Profile {
@@ -5021,8 +5021,8 @@ import (
 	"strconv"
 	"time"
 
-	"github.com/fnosvpn/fnosvpn/internal/driver"
-	"github.com/fnosvpn/fnosvpn/internal/exec"
+	"github.com/LynnLin-beep/FnVpn/internal/driver"
+	"github.com/LynnLin-beep/FnVpn/internal/exec"
 )
 
 var ErrNoSnapshot = errors.New("no snapshot available")
@@ -5124,10 +5124,10 @@ import (
 	"sync"
 	"time"
 
-	"github.com/fnosvpn/fnosvpn/internal/domain"
-	"github.com/fnosvpn/fnosvpn/internal/driver"
-	"github.com/fnosvpn/fnosvpn/internal/driver/wireguard"
-	"github.com/fnosvpn/fnosvpn/internal/exec"
+	"github.com/LynnLin-beep/FnVpn/internal/domain"
+	"github.com/LynnLin-beep/FnVpn/internal/driver"
+	"github.com/LynnLin-beep/FnVpn/internal/driver/wireguard"
+	"github.com/LynnLin-beep/FnVpn/internal/exec"
 )
 
 var ErrPlanStale = errors.New("plan is stale; re-plan before applying")
@@ -5332,9 +5332,9 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/fnosvpn/fnosvpn/internal/control"
-	"github.com/fnosvpn/fnosvpn/internal/exec"
-	"github.com/fnosvpn/fnosvpn/internal/secrets"
+	"github.com/LynnLin-beep/FnVpn/internal/control"
+	"github.com/LynnLin-beep/FnVpn/internal/exec"
+	"github.com/LynnLin-beep/FnVpn/internal/secrets"
 )
 
 type profileResp struct {
@@ -5570,12 +5570,12 @@ import (
 	"net/netip"
 	"strings"
 
-	"github.com/fnosvpn/fnosvpn/internal/control"
-	"github.com/fnosvpn/fnosvpn/internal/domain"
-	"github.com/fnosvpn/fnosvpn/internal/driver/wireguard"
-	"github.com/fnosvpn/fnosvpn/internal/pki"
-	"github.com/fnosvpn/fnosvpn/internal/probe"
-	"github.com/fnosvpn/fnosvpn/internal/store"
+	"github.com/LynnLin-beep/FnVpn/internal/control"
+	"github.com/LynnLin-beep/FnVpn/internal/domain"
+	"github.com/LynnLin-beep/FnVpn/internal/driver/wireguard"
+	"github.com/LynnLin-beep/FnVpn/internal/pki"
+	"github.com/LynnLin-beep/FnVpn/internal/probe"
+	"github.com/LynnLin-beep/FnVpn/internal/store"
 )
 
 func newProfileID() (string, error) {
@@ -5967,11 +5967,11 @@ import (
 	"net/netip"
 	"strings"
 
-	"github.com/fnosvpn/fnosvpn/internal/bundle"
-	"github.com/fnosvpn/fnosvpn/internal/domain"
-	"github.com/fnosvpn/fnosvpn/internal/driver/wireguard"
-	"github.com/fnosvpn/fnosvpn/internal/pki"
-	"github.com/fnosvpn/fnosvpn/internal/store"
+	"github.com/LynnLin-beep/FnVpn/internal/bundle"
+	"github.com/LynnLin-beep/FnVpn/internal/domain"
+	"github.com/LynnLin-beep/FnVpn/internal/driver/wireguard"
+	"github.com/LynnLin-beep/FnVpn/internal/pki"
+	"github.com/LynnLin-beep/FnVpn/internal/store"
 )
 
 func (s *Server) handleListPeers(w http.ResponseWriter, r *http.Request) {
@@ -6845,11 +6845,11 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/fnosvpn/fnosvpn/internal/auth"
-	"github.com/fnosvpn/fnosvpn/internal/control"
-	"github.com/fnosvpn/fnosvpn/internal/exec"
-	"github.com/fnosvpn/fnosvpn/internal/secrets"
-	"github.com/fnosvpn/fnosvpn/internal/store"
+	"github.com/LynnLin-beep/FnVpn/internal/auth"
+	"github.com/LynnLin-beep/FnVpn/internal/control"
+	"github.com/LynnLin-beep/FnVpn/internal/exec"
+	"github.com/LynnLin-beep/FnVpn/internal/secrets"
+	"github.com/LynnLin-beep/FnVpn/internal/store"
 )
 
 // TestJourneyDryRun 走完整用户旅程：登录 → 体检 → 建 WG 服务端 → 计划 → 应用

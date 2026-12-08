@@ -423,7 +423,7 @@ import (
 	"net/netip"
 	"testing"
 
-	"github.com/fnosvpn/fnosvpn/internal/domain"
+	"github.com/LynnLin-beep/FnVpn/internal/domain"
 )
 
 func validPolicy() Policy {
@@ -514,7 +514,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/fnosvpn/fnosvpn/internal/domain"
+	"github.com/LynnLin-beep/FnVpn/internal/domain"
 )
 
 type PortRange struct {
@@ -746,7 +746,7 @@ import (
 	"net/netip"
 	"testing"
 
-	"github.com/fnosvpn/fnosvpn/internal/domain"
+	"github.com/LynnLin-beep/FnVpn/internal/domain"
 )
 
 func guard() Guard { return NewGuard([]netip.Prefix{netip.MustParsePrefix("192.168.10.133/32")}, 8099, nil) }
@@ -814,7 +814,7 @@ import (
 	"net/netip"
 	"strconv"
 
-	"github.com/fnosvpn/fnosvpn/internal/domain"
+	"github.com/LynnLin-beep/FnVpn/internal/domain"
 )
 
 // Guard 描述「管理面」在路由维度上的身份：一组目的地前缀 + 管理端口。
@@ -912,7 +912,7 @@ import (
 	"strconv"
 	"testing"
 
-	"github.com/fnosvpn/fnosvpn/internal/domain"
+	"github.com/LynnLin-beep/FnVpn/internal/domain"
 )
 
 func tun(id string, idx int, up bool) Tunnel {
@@ -1009,7 +1009,7 @@ import (
 	"sort"
 	"strconv"
 
-	"github.com/fnosvpn/fnosvpn/internal/domain"
+	"github.com/LynnLin-beep/FnVpn/internal/domain"
 )
 
 var (
@@ -1799,7 +1799,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/fnosvpn/fnosvpn/internal/exec"
+	"github.com/LynnLin-beep/FnVpn/internal/exec"
 )
 
 const sample = "table inet fnosvpn {\n\tchain mark_out {\n\t}\n}\n"
@@ -1896,7 +1896,7 @@ import (
 	"path"
 	"time"
 
-	"github.com/fnosvpn/fnosvpn/internal/exec"
+	"github.com/LynnLin-beep/FnVpn/internal/exec"
 )
 
 const (
@@ -2073,7 +2073,7 @@ import (
 	"net/netip"
 	"testing"
 
-	"github.com/fnosvpn/fnosvpn/internal/exec"
+	"github.com/LynnLin-beep/FnVpn/internal/exec"
 )
 
 func TestVerifyRouteParsesDev(t *testing.T) {
@@ -2133,7 +2133,7 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/fnosvpn/fnosvpn/internal/exec"
+	"github.com/LynnLin-beep/FnVpn/internal/exec"
 )
 
 // ErrRouteVerifyFailed 是「路由自检不通过」的哨兵（API 映射 ROUTE_VERIFY_FAILED）。
@@ -2302,7 +2302,7 @@ import (
 	"net/netip"
 	"testing"
 
-	"github.com/fnosvpn/fnosvpn/internal/netctl"
+	"github.com/LynnLin-beep/FnVpn/internal/netctl"
 )
 
 func TestTCPProbeUsesBindOptions(t *testing.T) {
@@ -2455,7 +2455,7 @@ import (
 	"net/netip"
 	"time"
 
-	"github.com/fnosvpn/fnosvpn/internal/netctl"
+	"github.com/LynnLin-beep/FnVpn/internal/netctl"
 )
 
 type Target struct {
@@ -2534,7 +2534,7 @@ import (
 
 	"golang.org/x/sys/unix"
 
-	"github.com/fnosvpn/fnosvpn/internal/netctl"
+	"github.com/LynnLin-beep/FnVpn/internal/netctl"
 )
 
 // icmpProber 用 raw socket 发 ICMP echo。
@@ -2592,7 +2592,7 @@ import (
 	"net/netip"
 	"time"
 
-	"github.com/fnosvpn/fnosvpn/internal/netctl"
+	"github.com/LynnLin-beep/FnVpn/internal/netctl"
 )
 
 type tcpProber struct{ d netctl.Dialer }
@@ -2972,9 +2972,9 @@ import (
 	"log/slog"
 	"time"
 
-	"github.com/fnosvpn/fnosvpn/internal/domain"
-	"github.com/fnosvpn/fnosvpn/internal/exec"
-	"github.com/fnosvpn/fnosvpn/internal/netctl"
+	"github.com/LynnLin-beep/FnVpn/internal/domain"
+	"github.com/LynnLin-beep/FnVpn/internal/exec"
+	"github.com/LynnLin-beep/FnVpn/internal/netctl"
 )
 
 // SwitchBudget 是 S2 的硬预算：一次故障切换（探测判定 + 重编译 + 原子装载 + 自检）
@@ -3262,7 +3262,7 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/fnosvpn/fnosvpn/internal/exec"
+	"github.com/LynnLin-beep/FnVpn/internal/exec"
 )
 
 type RuleCounter struct {

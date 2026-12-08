@@ -14,7 +14,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/fnosvpn/fnosvpn/internal/netctl"
+	"github.com/LynnLin-beep/FnVpn/internal/netctl"
 )
 
 // 校验和必须是 internet checksum：全 0 输入得 0xffff（RFC 1071 的补码和特例）。

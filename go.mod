@@ -1,4 +1,4 @@
-module github.com/fnosvpn/fnosvpn
+module github.com/LynnLin-beep/FnVpn
 
 go 1.22
 

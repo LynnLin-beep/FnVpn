@@ -10,8 +10,8 @@ OLD=$(awk '/^module /{print $2}' go.mod)
 [ "${OLD}" = "${NEW}" ] && { echo "模块路径已经是 ${NEW}"; exit 0; }
 
 echo "模块路径：${OLD} → ${NEW}"
-grep -rl --include='*.go' --include='go.mod' --include='*.md' --include='*.sh' --include='*.yml' \
-  -F "${OLD}" . | while read -r f; do
+grep -rl --include='*.go' --include='go.mod' --include='*.md' --include='*.sh' \
+  --include='*.yml' --include='*.json' -F "${OLD}" . | while read -r f; do
   sed -i "s|${OLD}|${NEW}|g" "$f"
   echo "  改写 $f"
 done

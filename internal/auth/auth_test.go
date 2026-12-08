@@ -9,7 +9,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/fnosvpn/fnosvpn/internal/store"
+	"github.com/LynnLin-beep/FnVpn/internal/store"
 )
 
 func TestPasswordHashVerify(t *testing.T) {

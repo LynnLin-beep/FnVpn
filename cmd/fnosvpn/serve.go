@@ -12,8 +12,8 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/fnosvpn/fnosvpn/internal/app"
-	"github.com/fnosvpn/fnosvpn/internal/config"
+	"github.com/LynnLin-beep/FnVpn/internal/app"
+	"github.com/LynnLin-beep/FnVpn/internal/config"
 )
 
 // serveShutdownTimeout 是优雅关闭的上限：收到 SIGTERM 后在途请求最多等这么久。

@@ -6,7 +6,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/fnosvpn/fnosvpn/internal/exec"
+	"github.com/LynnLin-beep/FnVpn/internal/exec"
 )
 
 // WireGuard 通过 Executor 观测某个接口的现状。

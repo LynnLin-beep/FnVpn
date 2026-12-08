@@ -7,7 +7,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/fnosvpn/fnosvpn/internal/domain"
+	"github.com/LynnLin-beep/FnVpn/internal/domain"
 )
 
 func pfx(s string) netip.Prefix { return netip.MustParsePrefix(s) }

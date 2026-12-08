@@ -11,7 +11,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/fnosvpn/fnosvpn/internal/exec"
+	"github.com/LynnLin-beep/FnVpn/internal/exec"
 )
 
 func TestRunFillsAllChecksAndIsDeterministic(t *testing.T) {

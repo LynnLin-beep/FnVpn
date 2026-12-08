@@ -1,6 +1,6 @@
 # FnVPN · 飞牛 fnOS 多协议 VPN 中枢
 
-[![CI](https://github.com/fnosvpn/fnosvpn/actions/workflows/ci.yml/badge.svg)](https://github.com/fnosvpn/fnosvpn/actions/workflows/ci.yml)
+[![CI](https://github.com/LynnLin-beep/FnVpn/actions/workflows/ci.yml/badge.svg)](https://github.com/LynnLin-beep/FnVpn/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-informational.svg)](LICENSE)
 [![Go](https://img.shields.io/badge/Go-1.22%2B-00ADD8.svg)](https://go.dev)
 
@@ -70,7 +70,7 @@ sudo appcenter-cli install-fpk fnosvpn_v0.1.0_amd64.fpk
 ### 方式 C：源码安装
 
 ```bash
-git clone https://github.com/fnosvpn/fnosvpn.git && cd fnosvpn
+git clone https://github.com/LynnLin-beep/FnVpn.git && cd fnosvpn
 . scripts/dev-env.sh          # 配置 Go 缓存/代理（$HOME 不可写的环境必需）
 make build                    # 产物：bin/fnosvpn
 sudo scripts/install.sh       # 放二进制/配置/systemd unit + 极窄 sudoers
@@ -240,7 +240,7 @@ bin/fnosvpn serve --exec-mode=dry-run \
 ## 推送到 GitHub
 
 ```bash
-# 1) 若仓库归属不是 github.com/fnosvpn/fnosvpn，先一次性改写模块路径
+# 1) 若仓库归属不是 github.com/LynnLin-beep/FnVpn，先一次性改写模块路径
 scripts/rename-module.sh github.com/<you>/<repo>
 
 # 2) 建空仓库后关联并推送（默认分支 master）

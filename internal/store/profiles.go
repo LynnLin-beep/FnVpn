@@ -7,7 +7,7 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/fnosvpn/fnosvpn/internal/domain"
+	"github.com/LynnLin-beep/FnVpn/internal/domain"
 )
 
 const profileColumns = `id,name,protocol,role,enabled,autostart,boot_guard,spec_enc,spec_meta,generation,iface,table_id,mark,state,state_reason,last_error,created_at,updated_at`

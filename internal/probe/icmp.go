@@ -12,7 +12,7 @@ import (
 
 	crand "crypto/rand"
 
-	"github.com/fnosvpn/fnosvpn/internal/netctl"
+	"github.com/LynnLin-beep/FnVpn/internal/netctl"
 )
 
 // Target 是一次探测的目标。Port 只对 tcp 有效（icmp 忽略它）。

@@ -8,7 +8,7 @@ import (
 	"net/netip"
 	"time"
 
-	"github.com/fnosvpn/fnosvpn/internal/netctl"
+	"github.com/LynnLin-beep/FnVpn/internal/netctl"
 )
 
 // ipConnSock 是 icmpSocket 的真实实现：`net.ListenPacket("ip4:icmp")` 出来的 *net.IPConn。

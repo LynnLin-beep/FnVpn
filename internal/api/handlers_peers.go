@@ -11,12 +11,12 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/fnosvpn/fnosvpn/internal/bundle"
-	"github.com/fnosvpn/fnosvpn/internal/domain"
-	"github.com/fnosvpn/fnosvpn/internal/driver/wireguard"
-	"github.com/fnosvpn/fnosvpn/internal/pki"
-	"github.com/fnosvpn/fnosvpn/internal/routing"
-	"github.com/fnosvpn/fnosvpn/internal/store"
+	"github.com/LynnLin-beep/FnVpn/internal/bundle"
+	"github.com/LynnLin-beep/FnVpn/internal/domain"
+	"github.com/LynnLin-beep/FnVpn/internal/driver/wireguard"
+	"github.com/LynnLin-beep/FnVpn/internal/pki"
+	"github.com/LynnLin-beep/FnVpn/internal/routing"
+	"github.com/LynnLin-beep/FnVpn/internal/store"
 )
 
 // peerQRSize 是创建对端时二维码的边长（像素）。落在 bundle 的 [MinQRSize,MaxQRSize] 内。

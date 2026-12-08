@@ -6,9 +6,9 @@ import (
 	"net/netip"
 	"time"
 
-	"github.com/fnosvpn/fnosvpn/internal/domain"
-	"github.com/fnosvpn/fnosvpn/internal/driver"
-	"github.com/fnosvpn/fnosvpn/internal/exec"
+	"github.com/LynnLin-beep/FnVpn/internal/domain"
+	"github.com/LynnLin-beep/FnVpn/internal/driver"
+	"github.com/LynnLin-beep/FnVpn/internal/exec"
 )
 
 // 命令超时。wg-quick up/down 要建/拆接口、跑 ip 与 DNS 钩子，给 30s；

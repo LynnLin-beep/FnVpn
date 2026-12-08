@@ -6,7 +6,7 @@ import (
 	"strconv"
 	"time"
 
-	"github.com/fnosvpn/fnosvpn/internal/store"
+	"github.com/LynnLin-beep/FnVpn/internal/store"
 )
 
 // defaultEventLimit 是一次事件查询的默认条数（store 会把 >500 的请求压到 200）。

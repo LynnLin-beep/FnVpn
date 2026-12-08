@@ -8,7 +8,7 @@ import (
 	"net/netip"
 	"time"
 
-	"github.com/fnosvpn/fnosvpn/internal/domain"
+	"github.com/LynnLin-beep/FnVpn/internal/domain"
 )
 
 const peerColumns = `id,profile_id,name,kind,pubkey,preshared_key_enc,tunnel_ip,allowed_cidrs,quota_bytes,enabled,revoked_at,created_at`

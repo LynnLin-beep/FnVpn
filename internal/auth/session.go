@@ -6,7 +6,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/fnosvpn/fnosvpn/internal/store"
+	"github.com/LynnLin-beep/FnVpn/internal/store"
 )
 
 var (

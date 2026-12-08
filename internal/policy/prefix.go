@@ -3,7 +3,7 @@ package policy
 import (
 	"net/netip"
 
-	"github.com/fnosvpn/fnosvpn/internal/domain"
+	"github.com/LynnLin-beep/FnVpn/internal/domain"
 )
 
 // MergePrefixes 归并成 nft interval set 接受的形态：去包含、并相邻兄弟、排序

@@ -5,7 +5,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/fnosvpn/fnosvpn/internal/pki"
+	"github.com/LynnLin-beep/FnVpn/internal/pki"
 )
 
 func TestVersionString(t *testing.T) {

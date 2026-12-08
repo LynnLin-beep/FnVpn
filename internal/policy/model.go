@@ -8,7 +8,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/fnosvpn/fnosvpn/internal/domain"
+	"github.com/LynnLin-beep/FnVpn/internal/domain"
 )
 
 // PortRange 是端口段条件。Proto 只允许 tcp|udp（nft 的 l4proto + dport 两个维度）。

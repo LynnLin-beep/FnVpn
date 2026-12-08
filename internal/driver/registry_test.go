@@ -3,11 +3,11 @@ package driver_test
 import (
 	"testing"
 
-	"github.com/fnosvpn/fnosvpn/internal/domain"
-	"github.com/fnosvpn/fnosvpn/internal/driver"
+	"github.com/LynnLin-beep/FnVpn/internal/domain"
+	"github.com/LynnLin-beep/FnVpn/internal/driver"
 	// blank import 是刻意的：wireguard 驱动的可用性完全依赖它的 init 自注册，
 	// 这里模拟"上层只 import 驱动包"的真实接线方式。
-	_ "github.com/fnosvpn/fnosvpn/internal/driver/wireguard"
+	_ "github.com/LynnLin-beep/FnVpn/internal/driver/wireguard"
 )
 
 // TestWireGuardDriverSelfRegisters 锁定自注册契约：

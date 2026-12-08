@@ -1,6 +1,6 @@
 [Unit]
 Description=FnVPN · fnOS multi-protocol VPN hub
-Documentation=https://github.com/fnosvpn/fnosvpn
+Documentation=https://github.com/LynnLin-beep/FnVpn
 # 刻意不进 boot 关键路径：VPN 失败不得影响飞牛开机。
 After=network-online.target
 Wants=network-online.target

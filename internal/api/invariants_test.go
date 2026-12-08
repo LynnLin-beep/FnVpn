@@ -39,16 +39,16 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/fnosvpn/fnosvpn/internal/auth"
-	"github.com/fnosvpn/fnosvpn/internal/control"
-	"github.com/fnosvpn/fnosvpn/internal/domain"
-	"github.com/fnosvpn/fnosvpn/internal/exec"
-	"github.com/fnosvpn/fnosvpn/internal/netctl"
-	"github.com/fnosvpn/fnosvpn/internal/policy"
-	"github.com/fnosvpn/fnosvpn/internal/probe"
-	"github.com/fnosvpn/fnosvpn/internal/routing"
-	"github.com/fnosvpn/fnosvpn/internal/secrets"
-	"github.com/fnosvpn/fnosvpn/internal/store"
+	"github.com/LynnLin-beep/FnVpn/internal/auth"
+	"github.com/LynnLin-beep/FnVpn/internal/control"
+	"github.com/LynnLin-beep/FnVpn/internal/domain"
+	"github.com/LynnLin-beep/FnVpn/internal/exec"
+	"github.com/LynnLin-beep/FnVpn/internal/netctl"
+	"github.com/LynnLin-beep/FnVpn/internal/policy"
+	"github.com/LynnLin-beep/FnVpn/internal/probe"
+	"github.com/LynnLin-beep/FnVpn/internal/routing"
+	"github.com/LynnLin-beep/FnVpn/internal/secrets"
+	"github.com/LynnLin-beep/FnVpn/internal/store"
 )
 
 // 与 netctl 内部常量保持一致的二进制路径/表名（只用于**注入伪输出**的 key）。

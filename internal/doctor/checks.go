@@ -11,7 +11,7 @@ import (
 	"strings"
 	"syscall"
 
-	"github.com/fnosvpn/fnosvpn/internal/exec"
+	"github.com/LynnLin-beep/FnVpn/internal/exec"
 )
 
 // commandUnprobed 用于 dry-run：命令根本不会被执行（DryRun.Run 返回空输出 + 退出码 0），

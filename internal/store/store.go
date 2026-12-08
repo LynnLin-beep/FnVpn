@@ -20,8 +20,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/fnosvpn/fnosvpn/internal/domain"
-	"github.com/fnosvpn/fnosvpn/internal/secrets"
+	"github.com/LynnLin-beep/FnVpn/internal/domain"
+	"github.com/LynnLin-beep/FnVpn/internal/secrets"
 
 	_ "modernc.org/sqlite"
 )

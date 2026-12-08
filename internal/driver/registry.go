@@ -4,7 +4,7 @@ import (
 	"sort"
 	"sync"
 
-	"github.com/fnosvpn/fnosvpn/internal/domain"
+	"github.com/LynnLin-beep/FnVpn/internal/domain"
 )
 
 // registry 是进程内驱动注册表。协议 → 驱动，一个协议只能有一个驱动。

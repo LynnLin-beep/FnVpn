@@ -9,8 +9,8 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/fnosvpn/fnosvpn/internal/exec"
-	"github.com/fnosvpn/fnosvpn/internal/policy"
+	"github.com/LynnLin-beep/FnVpn/internal/exec"
+	"github.com/LynnLin-beep/FnVpn/internal/policy"
 )
 
 // ErrRouteVerifyFailed 是「路由自检不通过」的哨兵（API 层映射成 ROUTE_VERIFY_FAILED）。

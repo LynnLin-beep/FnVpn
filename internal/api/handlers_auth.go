@@ -8,8 +8,8 @@ import (
 	"net/http"
 	"time"
 
-	"github.com/fnosvpn/fnosvpn/internal/auth"
-	"github.com/fnosvpn/fnosvpn/internal/store"
+	"github.com/LynnLin-beep/FnVpn/internal/auth"
+	"github.com/LynnLin-beep/FnVpn/internal/store"
 )
 
 // lockHint 用实际锁定窗口渲染提示：文案写死"15 分钟"会在调窗口（或测试注入短窗口）后误导用户。

@@ -39,4 +39,4 @@
 
 ## 反馈
 
-问题与建议：<https://github.com/fnosvpn/fnosvpn/issues>
+问题与建议：<https://github.com/LynnLin-beep/FnVpn/issues>

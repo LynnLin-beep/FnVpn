@@ -7,7 +7,7 @@ import (
 	"net/netip"
 	"strings"
 
-	"github.com/fnosvpn/fnosvpn/internal/policy"
+	"github.com/LynnLin-beep/FnVpn/internal/policy"
 )
 
 // ErrStateUnobserved 表示「读不到现状」—— Apply 拒绝在未知基线上叠加变更

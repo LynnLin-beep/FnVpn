@@ -15,8 +15,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/fnosvpn/fnosvpn/internal/domain"
-	"github.com/fnosvpn/fnosvpn/internal/secrets"
+	"github.com/LynnLin-beep/FnVpn/internal/domain"
+	"github.com/LynnLin-beep/FnVpn/internal/secrets"
 )
 
 // testSealerKey 是固定的测试主密钥：确定性、非生产、仅用于单测。

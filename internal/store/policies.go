@@ -8,8 +8,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/fnosvpn/fnosvpn/internal/domain"
-	"github.com/fnosvpn/fnosvpn/internal/policy"
+	"github.com/LynnLin-beep/FnVpn/internal/domain"
+	"github.com/LynnLin-beep/FnVpn/internal/policy"
 )
 
 // 策略写路径的哨兵错误。上层用 errors.Is 分支，用 PolicyError.Code 拿稳定错误码：
