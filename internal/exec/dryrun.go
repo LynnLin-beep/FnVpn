@@ -194,7 +194,8 @@ func (d *DryRun) Run(ctx context.Context, cmd Command) (Result, error) {
 	d.recs = append(d.recs, rec)
 	d.mu.Unlock()
 	if ok {
-		return res, nil
+		// 与 Live.Run 同一套容错判据（DryRun 必须能与生产同构地验证"幂等删除"）。
+		return tolerate(cmd, res), nil
 	}
 	return Result{}, nil
 }

@@ -6,6 +6,9 @@ import { Dashboard } from "./pages/dashboard";
 import { Profiles } from "./pages/profiles";
 import { ProfilePage } from "./pages/profile";
 import { Doctor } from "./pages/doctor";
+import { Policies } from "./pages/policies";
+import { Routing } from "./pages/routing";
+import { useRoutingGate } from "./gate";
 
 type Route = { name: string; id?: string };
 
@@ -15,6 +18,51 @@ function parse(): Route {
   const h = location.hash.replace(/^#\/?/, "");
   const [name, id] = h.split("/");
   return { name: name || "dashboard", id };
+}
+
+// RoutingBanner 是全局安全条（P2）：规则集状态不可信时**必须**在每一页都看得见。
+//
+// 为什么放在全局条而不是只在策略页：用户可能在实例页点「应用」，
+// 也可能只是打开概览想知道"现在这台机器的分流规则是不是被应用过"。
+// 判据与策略页的按钮共用 applyBlockReason（一个纯函数），不会出现
+// "横幅说不可信、按钮却能点"这种自相矛盾的界面。
+//
+// 只渲染"不可信"这一档：正常状态不额外占位（否则每页多一条常驻噪声）。
+function RoutingBanner() {
+  const gate = useRoutingGate();
+  useEffect(() => {
+    // 路由切换时重取一次：apply 之后 banner 才会同步（不做轮询，避免无谓请求）。
+    const onHash = () => gate.refresh();
+    addEventListener("hashchange", onHash);
+    return () => removeEventListener("hashchange", onHash);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+  if (gate.err) {
+    // 读不到状态本身就是"不可信"：同样红条，但说明是读取失败而不是有风险。
+    return (
+      <div class="notice fail global-banner">
+        规则集状态读取失败（{gate.err.code}）：{gate.err.message} —— 应用按钮已禁用。
+      </div>
+    );
+  }
+  const st = gate.state;
+  if (!st) return null;
+  if (!st.observed) {
+    return (
+      <div class="notice fail global-banner">
+        规则集状态不可信（未观测到 nft/ip 现状）：已禁用应用。<a href="#/routing">去路由自检页</a>
+      </div>
+    );
+  }
+  if (st.risks.length > 0) {
+    return (
+      <div class="notice fail global-banner">
+        规则集状态不可信：现状快照有 {st.risks.length} 条已知缺口，已禁用应用。
+        <a href="#/routing">查看 risks</a>
+      </div>
+    );
+  }
+  return null;
 }
 
 export function App() {
@@ -82,6 +130,12 @@ export function App() {
             <a href="#/profiles" class={route.name === "profiles" ? "active" : ""}>
               实例
             </a>
+            <a href="#/policies" class={route.name === "policies" ? "active" : ""}>
+              分流策略
+            </a>
+            <a href="#/routing" class={route.name === "routing" ? "active" : ""}>
+              路由自检
+            </a>
             <a href="#/doctor" class={route.name === "doctor" ? "active" : ""}>
               体检
             </a>
@@ -92,11 +146,15 @@ export function App() {
           </button>
         </header>
 
+        <RoutingBanner />
+
         {route.name === "dashboard" && <Dashboard />}
         {route.name === "profiles" && !route.id && <Profiles />}
         {route.name === "profiles" && !!route.id && <ProfilePage id={route.id} />}
+        {route.name === "policies" && <Policies />}
+        {route.name === "routing" && <Routing />}
         {route.name === "doctor" && <Doctor />}
-        {!["dashboard", "profiles", "doctor"].includes(route.name) && (
+        {!["dashboard", "profiles", "policies", "routing", "doctor"].includes(route.name) && (
           <div class="card">
             <h3 style={{ marginTop: 0 }}>页面不存在</h3>
             <p class="muted">

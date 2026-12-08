@@ -12,6 +12,7 @@ import (
 	"errors"
 	"io/fs"
 	"os"
+	"strings"
 	"time"
 )
 
@@ -31,6 +32,21 @@ type Command struct {
 	Env     []string
 	Timeout time.Duration
 	Stdin   []byte
+	// AcceptExitCodes 列出**可以接受**的非零退出码（N5：只有"删本来就不存在的东西"
+	// 这类幂等操作该用它）。空 = 任何非零退出都算失败。
+	//
+	// 为什么需要它：control.Applier 把任何非零退出码当整次 apply 失败，而
+	// `ip route del <已消失的路由>` 会返回 2（RTNETLINK: No such process）——
+	// NAS 重启后 wg-quick 重建接口，内核已回收 dev 绑定的路由，旧撤销命令必然失败，
+	// 于是 apply 永久失败（livelock）。有了这个通道，"删不存在"才是幂等的。
+	AcceptExitCodes []int
+	// AcceptStderr 非空时，AcceptExitCodes 里的退出码还**必须**伴随 stderr 命中
+	// 其中之一才被接受（大小写不敏感）。
+	//
+	// 存在的理由（安全）：iproute2 把 netlink 错误统一映射成退出码 2，
+	// ESRCH（本来就没有）与 EPERM（没权限）**同码**。只按退出码放过会把"没删掉"
+	// 当成"删过了"——残留路由继续把流量引进一条死隧道，而且我们以为已经清理干净。
+	AcceptStderr []string
 }
 
 // Result 是一次命令执行的结果。
@@ -40,6 +56,13 @@ type Result struct {
 	Stdout   string
 	Stderr   string
 	ExitCode int
+	// Tolerated=true 表示这次非零退出被 Command.AcceptExitCodes/AcceptStderr 接受：
+	// 此时 ExitCode 已被归一成 0（调用方按成功处理），真实退出码保留在 RawExitCode。
+	//
+	// 为什么归一而不是留原值：命令执行方（control.Applier）只认 ExitCode，
+	// 归一才能让"幂等删除"真的幂等；而审计/排障要看真话，因此 RawExitCode 必须保留。
+	Tolerated   bool
+	RawExitCode int
 }
 
 // Change 描述一次已发生的副作用，用于审计日志与回滚判断。
@@ -91,4 +114,43 @@ func ensureNoSymlinkTarget(path string) error {
 		return ErrUnsafePath
 	}
 	return nil
+}
+
+// acceptedExit 报告这次非零退出是否被 Command 显式接受（N5 的容错判据）。
+//
+// 两道闸：退出码必须列在 AcceptExitCodes；若给了 AcceptStderr，还必须命中其中之一。
+// 权限类 stderr（Operation not permitted / Permission denied）永远不命中
+// AcceptStderr 的常见取值，因此不会与 ESRCH 一起被放过。
+func acceptedExit(cmd Command, res Result) bool {
+	if res.ExitCode == 0 || len(cmd.AcceptExitCodes) == 0 {
+		return false
+	}
+	codeOK := false
+	for _, c := range cmd.AcceptExitCodes {
+		if c == res.ExitCode {
+			codeOK = true
+			break
+		}
+	}
+	if !codeOK {
+		return false
+	}
+	if len(cmd.AcceptStderr) == 0 {
+		return true
+	}
+	hay := strings.ToLower(res.Stderr)
+	for _, m := range cmd.AcceptStderr {
+		if m != "" && strings.Contains(hay, strings.ToLower(m)) {
+			return true
+		}
+	}
+	return false
+}
+
+// tolerate 把"被接受的非零退出"归一成成功（真实退出码进 RawExitCode）。
+func tolerate(cmd Command, res Result) Result {
+	if acceptedExit(cmd, res) {
+		res.RawExitCode, res.ExitCode, res.Tolerated = res.ExitCode, 0, true
+	}
+	return res
 }

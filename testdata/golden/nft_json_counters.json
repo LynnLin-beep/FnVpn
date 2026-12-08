@@ -1,0 +1,12 @@
+{"nftables":[
+ {"metainfo":{"version":"1.0.6","release_name":"Lester Gooch","json_schema_version":1}},
+ {"table":{"family":"inet","name":"fnosvpn","handle":1}},
+ {"chain":{"family":"inet","table":"fnosvpn","name":"mark_out","handle":1,"type":"route","hook":"output","prio":-150,"policy":"accept"}},
+ {"rule":{"family":"inet","table":"fnosvpn","chain":"mark_out","handle":2,
+   "comment":"guard:management","expr":[{"counter":{"packets":12345,"bytes":9876543}},{"return":null}]}},
+ {"rule":{"family":"inet","table":"fnosvpn","chain":"mark_out","handle":3,
+   "comment":"pol_a1b2c3d4:hop1","expr":[{"counter":{"packets":42,"bytes":4200}},
+   {"mangle":{"key":{"meta":{"key":"mark"}},"value":22017}},{"return":null}]}},
+ {"rule":{"family":"inet","table":"fnosvpn","chain":"mark_pre","handle":4,
+   "comment":"pol_a1b2c3d4:hop1:fwd","expr":[{"counter":{"packets":7,"bytes":700}},{"return":null}]}}
+]}

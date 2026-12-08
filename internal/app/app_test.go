@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"log/slog"
 	"net/http"
@@ -16,6 +17,8 @@ import (
 
 	"github.com/fnosvpn/fnosvpn/internal/auth"
 	"github.com/fnosvpn/fnosvpn/internal/config"
+	"github.com/fnosvpn/fnosvpn/internal/domain"
+	"github.com/fnosvpn/fnosvpn/internal/exec"
 	"github.com/fnosvpn/fnosvpn/internal/store"
 )
 
@@ -434,5 +437,437 @@ func TestBootstrapRaceHasSingleWinner(t *testing.T) {
 		if len(r.stderr) > 0 && !strings.Contains(r.stderr, "只显示一次") {
 			t.Fatalf("loser wrote unexpected bootstrap output: %q", r.stderr)
 		}
+	}
+}
+
+// DryRun 下必须能装配出 API，且**不启动**健康循环。
+//
+// 为什么这是硬约束：循环会每秒做一次探测 + 决策（DryRun 下全部是"未观测"），
+// 除了把事件表刷满、让测试挂在那里不死之外没有任何产出；更糟的是它会掩盖
+// "apply 没被调用"这类缺陷 —— 用户看到状态在变，以为是自己操作的结果。
+func TestBuildDryRunDoesNotStartHealthLoop(t *testing.T) {
+	cfg := testConfig(t)
+	cfg.DevAdminPassword = "pw-123456"
+	a, err := build(context.Background(), cfg, quietLogger(), io.Discard)
+	if err != nil {
+		t.Fatalf("build: %v", err)
+	}
+	defer func() { _ = a.Close() }()
+	if a.Handler == nil {
+		t.Fatal("handler must be built")
+	}
+	if a.Engine == nil {
+		t.Fatal("routing engine must be wired even in dry-run (api 的 apply 要能手动触发)")
+	}
+	if a.Engine.LoopStarted() {
+		t.Fatal("health loop must not run in dry-run")
+	}
+	// 装配必须把路由端点接上（nil 引擎会回 503，那是"没装好"，不是"功能不存在"）。
+	rec := doJSON(t, a.Handler, "GET", "/api/v1/routing/state", nil, nil)
+	if rec.Code == http.StatusServiceUnavailable {
+		t.Fatalf("routing endpoints must be wired: %d %s", rec.Code, rec.Body)
+	}
+}
+
+// 端到端：建实例 → 建策略 → 取 plan_hash → apply。
+//
+// DryRun 下 apply **必须** fail-closed（STATE_UNOBSERVED）：本机没有真观测
+// （nft/ip 都在影子根里返回空输出），而 netctl 拒绝在未知基线上叠加变更。
+// 这条用例同时证明：装配把 policies/路由端点接上了、plan_hash 走得通、
+// 且"装不出来"没有被粉饰成成功 —— DryRun 里最危险的事就是让 apply 假装成功。
+func TestRoutingApplyFailsClosedInDryRun(t *testing.T) {
+	cfg := testConfig(t)
+	cfg.DevAdminPassword = "pw-123456"
+	a, err := build(context.Background(), cfg, quietLogger(), io.Discard)
+	if err != nil {
+		t.Fatalf("build: %v", err)
+	}
+	defer func() { _ = a.Close() }()
+
+	rec := doJSON(t, a.Handler, "POST", "/api/v1/auth/login", map[string]string{"password": "pw-123456"}, nil)
+	var login struct {
+		CSRF string `json:"csrf"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &login)
+	cookie := ""
+	for _, c := range rec.Result().Cookies() {
+		if c.Name == "fnv_session" {
+			cookie = c.String()
+		}
+	}
+	hdr := map[string]string{"Cookie": cookie, "X-CSRF-Token": login.CSRF}
+
+	rec = doJSON(t, a.Handler, "POST", "/api/v1/profiles", map[string]any{
+		"name": "home", "protocol": "wireguard", "role": "server",
+		"spec": map[string]any{"listen_port": 51820, "address": "10.181.0.1/24", "mtu": 1420},
+	}, hdr)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("create profile: %d %s", rec.Code, rec.Body)
+	}
+	var created struct {
+		ID string `json:"id"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &created)
+
+	rec = doJSON(t, a.Handler, "POST", "/api/v1/policies", map[string]any{
+		"name": "bypass", "match": map[string]any{"fallback": true},
+		"egress": []map[string]any{{"priority": 1, "profile_id": created.ID}},
+	}, hdr)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("create policy: %d %s", rec.Code, rec.Body)
+	}
+	var pol struct {
+		PlanHash string `json:"plan_hash"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &pol)
+	if pol.PlanHash == "" {
+		t.Fatalf("policy create must return plan_hash: %s", rec.Body)
+	}
+
+	rec = doJSON(t, a.Handler, "POST", "/api/v1/routing/apply",
+		map[string]string{"plan_hash": pol.PlanHash}, hdr)
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("dry-run apply must fail closed, got %d %s", rec.Code, rec.Body)
+	}
+	var env struct {
+		Error struct {
+			Code string `json:"code"`
+		} `json:"error"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &env)
+	if env.Error.Code != "STATE_UNOBSERVED" {
+		t.Fatalf("want STATE_UNOBSERVED, got %q (%s)", env.Error.Code, rec.Body)
+	}
+	// 失败不能留下"已装载"的假象：观测面必须如实说没有装载过。
+	rec = doJSON(t, a.Handler, "GET", "/api/v1/routing/state", nil, map[string]string{"Cookie": cookie})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("state: %d %s", rec.Code, rec.Body)
+	}
+	if strings.Contains(rec.Body.String(), `"generation":1`) {
+		t.Fatalf("failed apply must not advance generation: %s", rec.Body)
+	}
+}
+
+// loginHeaders 登录并返回可直接喂给 doJSON 的请求头（Cookie + CSRF）。
+func loginHeaders(t *testing.T, h http.Handler, pw string) map[string]string {
+	t.Helper()
+	rec := doJSON(t, h, "POST", "/api/v1/auth/login", map[string]string{"password": pw}, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("login: %d %s", rec.Code, rec.Body)
+	}
+	var login struct {
+		CSRF string `json:"csrf"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &login)
+	cookie := ""
+	for _, c := range rec.Result().Cookies() {
+		if c.Name == "fnv_session" {
+			cookie = c.String()
+		}
+	}
+	if cookie == "" || login.CSRF == "" {
+		t.Fatalf("login must yield session + csrf: %s", rec.Body)
+	}
+	return map[string]string{"Cookie": cookie, "X-CSRF-Token": login.CSRF}
+}
+
+// TestBuildFeedsGuardPortAndSitePeers 钉住装配层的两条"必须同源"（审查 F4）。
+//
+// 为什么必须在这里测：`internal/api` 的跨层夹具是**镜像**装配 —— `internal/app` import
+// `internal/api`，反向 import 会成环，所以夹具只能照抄一遍 `newRoutingEngine`。
+// "照抄的那一份是否与真实装配一致"在本包里才能证：
+//
+//	① `/routing/state` 的 `guard.port` 必须等于**配置的监听端口**，且监听地址必须在
+//	   守卫前缀里。否则守卫豁免的端口/地址与实际管理面不是同一个 —— 编译期放行、
+//	   运行期不豁免 = 把用户锁在门外（本项目的最高危失败模式）。
+//	② 站点对端的 `allowed_cidrs` 必须真的进到变更计划的 ops 里（`route replace … table main`）。
+//	   否则"站点到站点"只在库里存在，主表路由永远不会铺 —— 现象是"远端 LAN 永远不通"。
+func TestBuildFeedsGuardPortAndSitePeers(t *testing.T) {
+	cfg := testConfig(t)
+	cfg.Listen = "192.168.10.10:8099"
+	cfg.DevAdminPassword = "pw-123456"
+	a, err := build(context.Background(), cfg, quietLogger(), io.Discard)
+	if err != nil {
+		t.Fatalf("build: %v", err)
+	}
+	defer func() { _ = a.Close() }()
+	hdr := loginHeaders(t, a.Handler, "pw-123456")
+
+	t.Run("guard-port-follows-listen", func(t *testing.T) {
+		rec := doJSON(t, a.Handler, "GET", "/api/v1/routing/state", nil,
+			map[string]string{"Cookie": hdr["Cookie"]})
+		if rec.Code != http.StatusOK {
+			t.Fatalf("state: %d %s", rec.Code, rec.Body)
+		}
+		var st struct {
+			Guard struct {
+				Port     uint16   `json:"port"`
+				Prefixes []string `json:"prefixes"`
+			} `json:"guard"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &st); err != nil {
+			t.Fatalf("bad state body: %s", rec.Body)
+		}
+		if want := guardPortOf(cfg.Listen); st.Guard.Port != want {
+			t.Fatalf("state guard port = %d, want %d（= 配置的监听端口）", st.Guard.Port, want)
+		}
+		// 监听地址本身必须在守卫前缀里（managementPrefixes 的职责）。
+		want := "192.168.10.10/32"
+		found := false
+		for _, p := range st.Guard.Prefixes {
+			if p == want {
+				found = true
+			}
+		}
+		if !found {
+			t.Fatalf("listen address must be inside the guard prefixes, got %v (want %s)", st.Guard.Prefixes, want)
+		}
+	})
+
+	t.Run("site-peers-reach-plan", func(t *testing.T) {
+		rec := doJSON(t, a.Handler, "POST", "/api/v1/profiles", map[string]any{
+			"name": "s2s", "protocol": "wireguard", "role": "server",
+			"spec": map[string]any{"listen_port": 51820, "address": "10.181.0.1/24", "mtu": 1420},
+		}, hdr)
+		if rec.Code != http.StatusCreated {
+			t.Fatalf("create profile: %d %s", rec.Code, rec.Body)
+		}
+		var prof struct {
+			ID      string `json:"id"`
+			Iface   string `json:"iface"`
+			TableID int    `json:"table_id"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &prof); err != nil || prof.ID == "" {
+			t.Fatalf("bad create body: %s", rec.Body)
+		}
+		rec = doJSON(t, a.Handler, "POST", "/api/v1/profiles/"+prof.ID+"/peers", map[string]any{
+			"name": "site-bj", "kind": "site", "endpoint": "vpn.example.com:51820",
+			"allowed_cidrs": []string{"192.168.50.0/24"},
+		}, hdr)
+		if rec.Code != http.StatusCreated {
+			t.Fatalf("create site peer: %d %s", rec.Code, rec.Body)
+		}
+
+		rec = doJSON(t, a.Handler, "POST", "/api/v1/profiles/"+prof.ID+"/plan", nil, hdr)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("plan: %d %s", rec.Code, rec.Body)
+		}
+		var plan struct {
+			Commands [][]string `json:"commands"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &plan); err != nil {
+			t.Fatalf("bad plan body: %s", rec.Body)
+		}
+		var joined []string
+		for _, argv := range plan.Commands {
+			joined = append(joined, strings.Join(argv, " "))
+		}
+		// 判据用"三个成分都在同一条命令里"，而不是整串相等：接口名/表名由装配决定，
+		// 断言它们等于自己算出来的值反而会把"装配对了但格式变了"误判成失败。
+		ok := false
+		for _, c := range joined {
+			if strings.Contains(c, "route replace 192.168.50.0/24") &&
+				strings.Contains(c, "dev "+prof.Iface) && strings.Contains(c, "table main") {
+				ok = true
+			}
+		}
+		if !ok {
+			t.Fatalf("site CIDR must reach the profile plan as a main-table route (iface=%s):\n%s",
+				prof.Iface, strings.Join(joined, "\n"))
+		}
+	})
+}
+
+// ①F1 tunnelUpProbe 必须 fail-closed：没观测到/命令失败/输出里没有该接口 = down。
+//
+// 这条函数是"接口是否在"的唯一判据，写错的两个方向代价极不对称：
+// 乐观（把没观测当在）→ 停用实例也铺默认路由 → apply 必失败并整表回滚；
+// 保守（把在当不在）→ 这一轮少铺几条路由，下一轮还能恢复。
+func TestTunnelUpProbeFailsClosed(t *testing.T) {
+	argv := []string{"/usr/sbin/ip", "-br", "link", "show", "fnv-wg1"}
+	p := domain.Profile{ID: "prof_aaaaaaaa", Iface: "fnv-wg1", TableID: 1, Enabled: true}
+
+	t.Run("unobserved-is-down", func(t *testing.T) {
+		dry := exec.NewDryRun(t.TempDir())
+		if tunnelUpProbe(dry)(p) {
+			t.Fatal("空输出（未观测）必须判 down")
+		}
+	})
+
+	t.Run("non-zero-exit-is-down", func(t *testing.T) {
+		dry := exec.NewDryRun(t.TempDir())
+		dry.SetRunOutput(argv, exec.Result{ExitCode: 1, Stderr: "Device \"fnv-wg1\" does not exist."})
+		if tunnelUpProbe(dry)(p) {
+			t.Fatal("ip link show 非零退出必须判 down")
+		}
+	})
+
+	t.Run("other-iface-in-output-is-down", func(t *testing.T) {
+		dry := exec.NewDryRun(t.TempDir())
+		// 整字段比较：查 fnv-wg1 不能被 fnv-wg10 的输出现"命中"。
+		dry.SetRunOutput(argv, exec.Result{Stdout: "fnv-wg10 UP  aa:bb:cc:dd:ee:ff <BROADCAST,MULTICAST,UP>\n"})
+		if tunnelUpProbe(dry)(p) {
+			t.Fatal("输出里只有 fnv-wg10 时必须判 down（不能按子串匹配）")
+		}
+	})
+
+	t.Run("present-is-up", func(t *testing.T) {
+		dry := exec.NewDryRun(t.TempDir())
+		dry.SetRunOutput(argv, exec.Result{Stdout: "fnv-wg1 UP aa:bb:cc:dd:ee:ff <POINTOPOINT,UP>\n"})
+		up := tunnelUpProbe(dry)
+		if !up(p) {
+			t.Fatal("接口在输出里（第一列精确匹配）必须判 up")
+		}
+		// 断言的 argv 是**绝对路径 + 数组**（不经 shell，且在 exec 白名单内）。
+		var saw bool
+		for _, r := range dry.Records() {
+			if r.Kind == "run" && strings.Join(r.Argv, " ") == strings.Join(argv, " ") {
+				saw = true
+			}
+		}
+		if !saw {
+			t.Fatalf("必须用 %v 探测接口存在性，实际记录：%+v", argv, dry.Records())
+		}
+	})
+
+	t.Run("run-error-is-down", func(t *testing.T) {
+		// 命令根本没跑起来（二进制不存在/超时）：绝不能乐观当成在。
+		if tunnelUpProbe(errExecutor{})(p) {
+			t.Fatal("Exec.Run 返回 error 时必须判 down")
+		}
+	})
+
+	t.Run("iface-from-idx", func(t *testing.T) {
+		dry := exec.NewDryRun(t.TempDir())
+		dry.SetRunOutput(argv, exec.Result{Stdout: "fnv-wg1 UP aa:bb:cc:dd:ee:ff <POINTOPOINT,UP>\n"})
+		// 老数据可能没有 iface 列：按 idx 投影（接口名格式的唯一实现是 policy.IfaceFor）。
+		noIface := domain.Profile{ID: "prof_aaaaaaaa", TableID: 1, Enabled: true}
+		if !tunnelUpProbe(dry)(noIface) {
+			t.Fatal("缺 iface 时应按 idx 投影出 fnv-wg1")
+		}
+		if tunnelUpProbe(dry)(domain.Profile{TableID: 999}) {
+			t.Fatal("idx 越界必须判 down（不猜接口名）")
+		}
+	})
+}
+
+// errExecutor 模拟"命令根本跑不起来"（!= 非零退出）。
+type errExecutor struct{}
+
+func (errExecutor) Mode() exec.Mode { return exec.ModeDryRun }
+func (errExecutor) WriteFile(context.Context, string, []byte, os.FileMode) (exec.Change, error) {
+	return exec.Change{}, errors.New("boom")
+}
+func (errExecutor) RemovePath(context.Context, string, bool) (exec.Change, error) {
+	return exec.Change{}, errors.New("boom")
+}
+func (errExecutor) Run(context.Context, exec.Command) (exec.Result, error) {
+	return exec.Result{}, errors.New("cannot start")
+}
+
+// ②F1 端到端：draft/停用实例不作为路由输入；启用且接口在时才铺路由。
+//
+// 这是 F1 的**生产路径**：装配（build）→ ProjectTunnels → Compile → RuleOps。
+// 断言的是"plan 里有没有那条命令"，而不是某个函数的返回值 —— 因为线上的事故
+// 正是"plan 里有 route replace default dev fnv-wgN，而接口不存在"。
+func TestRoutingPlanSkipsDisabledProfilesAndHonoursLinkProbe(t *testing.T) {
+	ctx := context.Background()
+	cfg := testConfig(t)
+	cfg.DevAdminPassword = "pw-123456"
+	a, err := build(ctx, cfg, quietLogger(), io.Discard)
+	if err != nil {
+		t.Fatalf("build: %v", err)
+	}
+	defer func() { _ = a.Close() }()
+	hdr := loginHeaders(t, a.Handler, "pw-123456")
+	dry, ok := a.ex.(*exec.DryRun)
+	if !ok {
+		t.Fatalf("dry-run build must use exec.DryRun, got %T", a.ex)
+	}
+
+	rec := doJSON(t, a.Handler, "POST", "/api/v1/profiles", map[string]any{
+		"name": "home", "protocol": "wireguard", "role": "server",
+		"spec": map[string]any{"listen_port": 51820, "address": "10.181.0.1/24", "mtu": 1420},
+	}, hdr)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("create profile: %d %s", rec.Code, rec.Body)
+	}
+	var prof struct {
+		ID    string `json:"id"`
+		Iface string `json:"iface"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &prof); err != nil || prof.ID == "" || prof.Iface == "" {
+		t.Fatalf("bad create body: %s", rec.Body)
+	}
+	argv := []string{"/usr/sbin/ip", "-br", "link", "show", prof.Iface}
+
+	preview := func() (ops []string, ifaces []string) {
+		t.Helper()
+		rec := doJSON(t, a.Handler, "POST", "/api/v1/routing/preview", nil,
+			map[string]string{"Cookie": hdr["Cookie"]})
+		if rec.Code != http.StatusOK {
+			t.Fatalf("routing preview: %d %s", rec.Code, rec.Body)
+		}
+		var pv struct {
+			Ops     []string `json:"ops"`
+			Tunnels []struct {
+				ProfileID string `json:"profile_id"`
+				Iface     string `json:"iface"`
+			} `json:"tunnels"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &pv); err != nil {
+			t.Fatalf("bad preview body: %s", rec.Body)
+		}
+		for _, tn := range pv.Tunnels {
+			ifaces = append(ifaces, tn.Iface)
+		}
+		return pv.Ops, ifaces
+	}
+	hasRoute := func(ops []string, iface string) bool {
+		for _, op := range ops {
+			if strings.Contains(op, "route replace default dev "+iface) {
+				return true
+			}
+		}
+		return false
+	}
+
+	// ① 新建的实例 = draft 且 enabled=false：**不产出任何路由输入**（接口不存在）。
+	//    这条断言直接钉住"未启用实例也铺路由 → live 下每次 apply 都回滚"的缺陷。
+	ops, ifaces := preview()
+	if hasRoute(ops, prof.Iface) {
+		t.Fatalf("draft/停用实例不得铺默认路由（iface=%s）：\n%s", prof.Iface, strings.Join(ops, "\n"))
+	}
+	if len(ifaces) != 0 {
+		t.Fatalf("draft/停用实例不得出现在编译产物的 tunnels 里：%v", ifaces)
+	}
+
+	// ② 启用，但 `ip link show` 非零退出（接口仍不在）→ 依然不铺路由（fail-closed）。
+	if err := a.Store.SetProfileEnabled(ctx, prof.ID, true); err != nil {
+		t.Fatalf("enable profile: %v", err)
+	}
+	dry.SetRunOutput(argv, exec.Result{ExitCode: 1, Stderr: `Device "` + prof.Iface + `" does not exist.`})
+	ops, _ = preview()
+	if hasRoute(ops, prof.Iface) {
+		t.Fatalf("接口不在时不得铺路由（ip link show 非零退出）：\n%s", strings.Join(ops, "\n"))
+	}
+
+	// ③ 启用 + 接口存在 → 正常铺（默认路由 + fwmark 规则）。
+	dry.SetRunOutput(argv, exec.Result{Stdout: prof.Iface + " UP aa:bb:cc:dd:ee:ff <POINTOPOINT,UP>\n"})
+	ops, ifaces = preview()
+	if !hasRoute(ops, prof.Iface) {
+		t.Fatalf("启用且接口存在时必须铺默认路由（iface=%s）：\n%s", prof.Iface, strings.Join(ops, "\n"))
+	}
+	if len(ifaces) != 1 || ifaces[0] != prof.Iface {
+		t.Fatalf("启用且接口存在时必须出现在 tunnels 里，got %v", ifaces)
+	}
+	hasMarkRule := false
+	for _, op := range ops {
+		if strings.Contains(op, "rule add fwmark") && strings.Contains(op, "lookup") {
+			hasMarkRule = true
+		}
+	}
+	if !hasMarkRule {
+		t.Fatalf("铺默认路由的同时必须装 fwmark 规则（否则打标后查不到表）：\n%s", strings.Join(ops, "\n"))
 	}
 }

@@ -52,18 +52,42 @@ func sortedPeers(peers []domain.Peer) []domain.Peer {
 	return out
 }
 
+// allowedForPeer 返回对端的 AllowedIPs：**恒以对端自身隧道地址 /32 打头**，其后是远端网段（I8）。
+//
+// 为什么必须先放 /32（这是一次回归修复）：AllowedIPs 决定"哪些目的地址的包被送进这个对端"。
+// 站点对端若只写远端子网，对端自己的隧道地址不在列表里 —— 本机发往该对端隧道地址的包
+// （包括我们自己的健康探测目标、以及任何以隧道地址为源的通信）就**不会**被送进这个对端，
+// 现象是"站点通了但对端 ping 不到自己"。渲染层必须在任何情况下都保留它。
+//
+// 站点网段：按输入顺序追加、去重、跳过非法前缀（`netip.Prefix.String()` 对无效值返回
+// "invalid Prefix"，原样写出会让 wg 拒绝**整份**配置 —— 一个坏对端打挂所有连接）。
+// 非法前缀不静默消失：Plan 会把它们作为 warning issue 透出（见 peerCIDRIssues）。
 func allowedForPeer(p domain.Peer) []string {
-	if len(p.AllowedCIDRs) > 0 {
-		out := make([]string, 0, len(p.AllowedCIDRs))
-		for _, c := range p.AllowedCIDRs {
-			out = append(out, c.String())
-		}
-		return out
-	}
+	out := make([]string, 0, len(p.AllowedCIDRs)+1)
+	seen := make(map[string]bool, len(p.AllowedCIDRs)+1)
 	if p.TunnelIP.IsValid() {
-		return []string{p.TunnelIP.String() + "/32"}
+		// 自身地址前缀按**地址族**生成（N3）：IPv4 是 /32，IPv6 是 /128。写死 /32 会让
+		// IPv6 隧道地址变成 `2001:db8::1/32` —— 那既不是"对端自己"，还是一个巨大的
+		// 前缀（wg 会把整个 2001:db8::/32 送进这个对端）。
+		self := p.TunnelIP.String() + "/32"
+		if !p.TunnelIP.Is4() {
+			self = p.TunnelIP.String() + "/128"
+		}
+		out = append(out, self)
+		seen[self] = true
 	}
-	return nil
+	for _, c := range p.AllowedCIDRs {
+		if !c.IsValid() {
+			continue
+		}
+		key := c.Masked().String()
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		out = append(out, key)
+	}
+	return out
 }
 
 // errInjection 表示某个来自用户/导入的字段里出现了控制字符。
@@ -161,6 +185,12 @@ func RenderServer(spec domain.WGServerSpec, peers []domain.Peer, _ string) (stri
 		}
 		b.WriteString("\n[Peer]\n")
 		fmt.Fprintf(&b, "# name: %s\n", sanitizeComment(p.Name))
+		// 站点对端在配置里标出来：排障时一眼能区分「设备接入」与「站点互联」
+		// （两者的 AllowedIPs 形态不同，但都是 CIDR 列表，只看地址分不出来）。
+		// 用注释而不是新键：wg 会拒绝未知键，而 wg-quick 只把它当注释。
+		if p.Kind == domain.PeerSite {
+			b.WriteString("# kind: site\n")
+		}
 		fmt.Fprintf(&b, "PublicKey = %s\n", p.PublicKey)
 		if p.PresharedKey != "" {
 			fmt.Fprintf(&b, "PresharedKey = %s\n", p.PresharedKey)

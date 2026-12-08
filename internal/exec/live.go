@@ -130,7 +130,9 @@ func (l *Live) Run(ctx context.Context, cmd Command) (Result, error) {
 		var ee *exec.ExitError
 		if errors.As(err, &ee) {
 			res.ExitCode = ee.ExitCode()
-			return res, nil
+			// N5：被 Command.AcceptExitCodes/AcceptStderr 显式接受的退出码归一成成功
+			// （真实退出码留在 RawExitCode，审计不丢）。
+			return tolerate(cmd, res), nil
 		}
 		return res, err
 	}

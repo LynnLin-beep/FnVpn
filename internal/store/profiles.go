@@ -88,7 +88,13 @@ func (s *Store) UpdateProfileFields(ctx context.Context, id string, sealed []byt
 	// idx<=0 表示"这次不改分配结果"：此时**保留原 mark**，不写 0x5600 —— 裸的 0x5600
 	// 形似一个合法规则号（idx 位为 0），会让 ip rule 编译出无法归因的规则。
 	// 与 spec_enc 的 CASE 保护同思路：没给值就不覆盖。
-	mark := fwmarkBase | uint32(idx)
+	// mark 的值只来自 domain.MarkFor（0x5600|idx 的唯一实现）。idx<=0 时不计算 ——
+	// 该值在 SQL 里被 CASE 挡掉，但 domain.MarkFor 对越界是 fail-fast 的（panic），
+	// 所以必须先按 idx>0 分支，不能让"这次不改分配结果"的调用走到它。
+	var mark uint32
+	if idx > 0 {
+		mark = domain.MarkFor(idx)
+	}
 	// iface 同样走 CASE 保护：空串表示"这次不改接口名"。它曾被无条件写入，于是
 	// PATCH /profiles/{id}（只改规格、iface 传空）会把接口名抹成空串，配置路径与
 	// 观测目标随之失去指向 —— 一次改 MTU 就打断一条正在跑的隧道。
@@ -231,6 +237,78 @@ func (s *Store) ReleaseIdx(ctx context.Context, profileID string) error {
 	// 幂等：从未分配过（或已释放过）的 profile 不报错 —— 调用点常见于"创建失败后归还"。
 	_, err := s.db.ExecContext(ctx, `UPDATE idx_alloc SET released=1 WHERE profile_id=? AND released=0`, profileID)
 	return classifyErr(err)
+}
+
+// CompactReport 是一次编号整理的结果。
+type CompactReport struct {
+	Reclaimed []int `json:"reclaimed"`
+}
+
+// CompactIdx 回收「已释放且无任何 profile 引用」的编号行。必须是显式动作
+// （不随 apply 自动跑）：它会让旧日志/旧快照里的 idx 指向新实例。
+//
+// 与 AllocateIdx 的分工：AllocateIdx 只挑"整行不存在"的最小编号，因此同一 idx
+// 永不会被二次分配给另一个实例；本方法把 released=1 且**没有任何 profile 的
+// table_id 与之相同**的行整行删除，从而把编号还给分配池。二者合起来的语义是：
+// 编号默认永不回收，回收只能由用户显式触发。
+//
+// dryRun 只报告不删行（给 UI 预览用）。
+func (s *Store) CompactIdx(ctx context.Context, dryRun bool) (CompactReport, error) {
+	rep := CompactReport{}
+	rows, err := s.db.QueryContext(ctx, `
+SELECT a.idx FROM idx_alloc a LEFT JOIN profiles p ON p.table_id = a.idx
+WHERE a.released=1 AND p.id IS NULL ORDER BY a.idx`)
+	if err != nil {
+		return rep, classifyErr(err)
+	}
+	defer func() { _ = rows.Close() }()
+	for rows.Next() {
+		var idx int
+		if err := rows.Scan(&idx); err != nil {
+			return rep, classifyErr(err)
+		}
+		rep.Reclaimed = append(rep.Reclaimed, idx)
+	}
+	if err := rows.Err(); err != nil {
+		return rep, classifyErr(err)
+	}
+	if dryRun || len(rep.Reclaimed) == 0 {
+		return rep, nil
+	}
+	// 报告只列**真正删掉**的行：SELECT 是快照，若两语句之间有 profile 指向了该 idx，
+	// reclaimIdx 的守卫会拒绝删除 —— 此时不能把"想删"谎报成"已回收"。
+	kept := rep.Reclaimed[:0]
+	for _, idx := range rep.Reclaimed {
+		n, err := s.reclaimIdx(ctx, idx)
+		if err != nil {
+			return rep, err
+		}
+		if n > 0 {
+			kept = append(kept, idx)
+		}
+	}
+	rep.Reclaimed = kept
+	return rep, nil
+}
+
+// reclaimIdx 删除一行可回收的编号，返回实际删除的行数（0 = 守卫拒绝）。
+//
+// 守卫必须在 DELETE 自身上，不能只依赖 CompactIdx 的 SELECT：SELECT 只是快照。
+// 万一将来出现绕过 AllocateIdx 直接写 profiles.table_id 的路径，仅凭 `released=1`
+// 就会把**在跑实例**的编号回收再分配给别人（两条隧道抢同一个 mark/table）。
+// 因此单语句里同时要求两件事：该行已释放，且没有任何 profile 的 table_id 指向它。
+func (s *Store) reclaimIdx(ctx context.Context, idx int) (int64, error) {
+	res, err := s.db.ExecContext(ctx, `DELETE FROM idx_alloc
+WHERE idx=? AND released=1
+  AND NOT EXISTS (SELECT 1 FROM profiles p WHERE p.table_id = idx_alloc.idx)`, idx)
+	if err != nil {
+		return 0, classifyErr(err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return 0, classifyErr(err)
+	}
+	return n, nil
 }
 
 // SetProfileEnabled 同步 profiles.enabled（对外可见的"是否启用"）。

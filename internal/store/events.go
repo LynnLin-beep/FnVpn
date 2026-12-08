@@ -69,6 +69,19 @@ func (s *Store) ListEvents(ctx context.Context, sinceID int64, limit int) ([]Eve
 }
 
 // SetSetting 写设置项（upsert）。
+// settings 里与"部署环境"有关的键。
+//
+// 为什么常量在这里：这些值被 api（守卫/冲突校验）与 app（引擎装配、Doctor）**共读**。
+// 两处各写一份字符串字面量，改一处漏一处就会让"编译期守卫用的网段"与"运行期用的网段"
+// 悄悄不同 —— 而守卫失效的表现正是"开了 VPN 把自己锁在门外"。
+const (
+	// SettingLocalCIDRs 是本机 LAN 网段清单（逗号/空白分隔的 IPv4 CIDR）。
+	// 它是守卫**源维度**的前提：没有它，按源分类的策略无法判定是否会命中管理面。
+	SettingLocalCIDRs = "routing.local_cidrs"
+	// SettingMgmtCIDRs 是额外的管理面目标网段（除 127.0.0.0/8 与监听地址之外）。
+	SettingMgmtCIDRs = "routing.management_cidrs"
+)
+
 func (s *Store) SetSetting(ctx context.Context, k, v string) error {
 	_, err := s.db.ExecContext(ctx, `INSERT INTO settings(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v`, k, v)
 	return classifyErr(err)

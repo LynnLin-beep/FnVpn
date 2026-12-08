@@ -6,6 +6,14 @@ import (
 	"strings"
 )
 
+// nft 的三种用法（-c -f 预检 / -f 装载 / -j list 取计数器）与 ip 的
+// rule/route/route get 都走这里；探测 socket（SO_BINDTODEVICE）不经 Executor。
+//
+// 也就是说：本白名单覆盖的是"**argv 型**副作用"，不覆盖 socket 选项 ——
+// SO_BINDTODEVICE / SO_MARK 只能施加于本进程的 socket（见 internal/netctl/dial.go），
+// 无法施加于子进程。这正是 spec §6.2 删除 exec.Command.BindTo 的原因：
+// 想给子进程绑接口只能用 LD_PRELOAD 之类的注入，与本项目"无 shell、无注入"冲突。
+
 // allowedBins 是 Argv[0] 的绝对路径白名单。
 //
 // 只允许这些二进制，是因为它们是本项目的全部外部依赖：WireGuard / IPsec / 防火墙 /

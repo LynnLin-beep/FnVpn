@@ -15,6 +15,7 @@ import (
 	"github.com/fnosvpn/fnosvpn/internal/domain"
 	"github.com/fnosvpn/fnosvpn/internal/driver/wireguard"
 	"github.com/fnosvpn/fnosvpn/internal/pki"
+	"github.com/fnosvpn/fnosvpn/internal/routing"
 	"github.com/fnosvpn/fnosvpn/internal/store"
 )
 
@@ -42,6 +43,10 @@ func (s *Server) handleListPeers(w http.ResponseWriter, r *http.Request) {
 }
 
 // peerView 是对端的对外表示：只有公钥与隧道地址，绝无 PSK/私钥。
+//
+// allowed_cidrs 是**站点**对端宣告的远端网段：它是网段清单（不是密钥材料），
+// T17 的「站点到站点」区块要显示它才能回答"这台机器为哪些远端网段铺了主表路由"。
+// 少了这个字段，UI 只能显示空列表 —— 那会把"已配置的站点"显示成"没配"。
 func peerView(p *domain.Peer) map[string]any {
 	ip := ""
 	if p.TunnelIP.IsValid() {
@@ -50,7 +55,7 @@ func peerView(p *domain.Peer) map[string]any {
 	return map[string]any{
 		"id": p.ID, "name": p.Name, "kind": p.Kind, "public_key": p.PublicKey,
 		"tunnel_ip": ip, "enabled": p.Enabled, "revoked": p.RevokedAt != nil,
-		"created_at": p.CreatedAt,
+		"created_at": p.CreatedAt, "allowed_cidrs": prefixStrings(p.AllowedCIDRs),
 	}
 }
 
@@ -138,6 +143,12 @@ func (s *Server) handleCreatePeer(w http.ResponseWriter, r *http.Request) {
 		Name     string `json:"name"`
 		Kind     string `json:"kind"`
 		Endpoint string `json:"endpoint"`
+		// AllowedCIDRs 是**站点**对端宣告的远端网段（P2 T14 的站点到站点）。
+		//
+		// 服务端会把每个非 /32 前缀铺成一条 main 表路由（`ip route replace <cidr> dev
+		// fnv-*`），并靠 spec.PrevSiteCIDRs 记住"上一代铺过什么"来撤销陈旧路由。
+		// 这里严格校验（不合法就 422）：一个被静默丢掉的网段会让用户以为站点已经通了。
+		AllowedCIDRs []string `json:"allowed_cidrs"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&req); err != nil {
 		WriteErr(w, http.StatusBadRequest, "BAD_JSON", "请求体不是合法 JSON", "")
@@ -226,12 +237,26 @@ func (s *Server) handleCreatePeer(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// AllowedCIDRs 刻意留空：服务端配置里该对端的 AllowedIPs 会退化成
+	// AllowedCIDRs 默认留空：服务端配置里该对端的 AllowedIPs 会退化成
 	// `<tunnel_ip>/32`。若在这里填整个服务端网段，每个对端都会写一条
 	// 10.181.0.0/24 —— 内核按最长前缀只能命中一个，其余对端直接不可达。
+	// 站点对端才需要显式给出"远端 LAN 网段"（请求里的 allowed_cidrs）。
+	cidrs, iss := parsePeerCIDRs(req.AllowedCIDRs)
+	if domain.HasErrors(iss) {
+		writeIssues(w, http.StatusUnprocessableEntity, iss)
+		return
+	}
 	peer := &domain.Peer{
 		ID: peerID, ProfileID: p.ID, Name: req.Name, Kind: kind,
 		PublicKey: pub, Enabled: true, CreatedAt: s.d.Now().UTC(),
+		AllowedCIDRs: cidrs,
+	}
+	// 站点冲突必须在**落库前**拦（与策略保存同一道门禁、同一实现）：
+	// 把本机 LAN 网段指向隧道会让整个局域网（含管理面）被吸进站点，
+	// 现象是"突然全断"而不是"这条不通"，事后极难归因。
+	if gis := s.siteConflictForNewPeer(ctx, *peer); domain.HasErrors(gis) {
+		writeIssues(w, http.StatusUnprocessableEntity, gis)
+		return
 	}
 	sealedPSK, err := s.d.Sealer.Seal([]byte(psk))
 	if err != nil {
@@ -403,4 +428,47 @@ func (s *Server) handlePeerBundle(w http.ResponseWriter, r *http.Request) {
 	WriteErr(w, http.StatusNotImplemented, "BUNDLE_UNAVAILABLE",
 		"配置只在创建对端时显示一次",
 		"如需重新分发，请删除该对端后重建（P1.1 将支持加密保存客户端私钥）")
+}
+
+// parsePeerCIDRs 解析请求里的远端网段清单（严格：非法项直接拒绝，不静默丢弃）。
+//
+// 与 domain.ParsePrefixList 的分工：那个用于**配置串**（宽松、丢弃并回报），
+// 这里用于**用户输入**（422 + 逐条 issue）—— 用户填错一个网段时静默丢掉它，
+// 等于告诉他"站点已连通"，而实际什么路由都没铺。
+func parsePeerCIDRs(raw []string) ([]netip.Prefix, []domain.Issue) {
+	var out []netip.Prefix
+	var iss []domain.Issue
+	for _, s := range raw {
+		s = strings.TrimSpace(s)
+		if s == "" {
+			continue
+		}
+		p, err := netip.ParsePrefix(s)
+		if err != nil || !p.Addr().Is4() {
+			iss = append(iss, domain.Issue{Field: "allowed_cidrs", Code: "PREFIX_INVALID",
+				Severity: domain.SeverityError,
+				Message:  "远端网段 " + s + " 不是合法 IPv4 CIDR", Hint: "例如 192.168.50.0/24"})
+			continue
+		}
+		out = append(out, p.Masked())
+	}
+	return domain.MergeCIDRs(out), iss
+}
+
+// siteConflictForNewPeer 在落库前检查"新增该对端会不会造成站点网段冲突"。
+//
+// 用**全部对端 + 这个新对端**做一次检查（跨 profile），判据与 apply 前的门禁同一实现
+// （routing.SiteConflictIssues）。本机 LAN 网段来自 settings（未配置时该维度不参与判定，
+// Doctor 的 routing-lan-cidrs 会提示）。
+func (s *Server) siteConflictForNewPeer(ctx context.Context, candidate domain.Peer) []domain.Issue {
+	if len(candidate.AllowedCIDRs) == 0 {
+		return nil
+	}
+	peers, err := s.allPeers(ctx)
+	if err != nil {
+		return []domain.Issue{{Field: "", Code: "STORE_ERROR", Severity: domain.SeverityError,
+			Message: "读取站点配置失败", Hint: safeErr(err)}}
+	}
+	peers = append(peers, candidate)
+	return routing.SiteConflictIssues(peers, s.localCIDRs(ctx))
 }

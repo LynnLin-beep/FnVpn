@@ -335,7 +335,8 @@ code,
 }
 
 input,
-select {
+select,
+textarea {
   width: 100%;
   padding: 8px 10px;
   background: var(--panel-2);
@@ -543,4 +544,66 @@ select:focus {
     width: 100%;
     height: auto;
   }
+}
+
+/* ---------- 策略路由（P2） ---------- */
+
+/* 红条：规则集状态不可信时**每一页**都要看得见。
+   .notice 只有 ok/warn 两档，fail 是这里新增的第三档（不可信 ≠ 警告）。 */
+.notice.fail {
+  border-color: #4d1f1c;
+  background: #1c1214;
+  color: var(--danger);
+}
+
+.global-banner {
+  margin: 10px 0 0;
+}
+
+/* on_all_down 是两个互斥选项（阻断/直连），刻意用卡片式单选而不是 <select>：
+   这是安全语义（是否回落明文出口），藏在下拉里等于让人随手改掉。 */
+.radios {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+  gap: 10px;
+}
+
+.radio {
+  display: flex;
+  gap: 10px;
+  align-items: flex-start;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--panel-2);
+  cursor: pointer;
+}
+
+.radio input {
+  width: auto;
+  margin-top: 3px;
+}
+
+.radio.selected {
+  border-color: var(--accent);
+}
+
+/* 拖拽中的候选行：给出明确的位置反馈（拖拽本身在无鼠标环境下不可用，
+   所以每行还有 ↑ ↓ 按钮 —— 两条路径都调同一个 moveHop）。 */
+tr.dragging {
+  opacity: 0.5;
+}
+
+/* 字段级错误（CIDR_OVERLAP / S2S_CIDR_CONFLICT）贴在输入下方：
+   只在页面顶部列一遍，用户会以为"点保存没反应"。 */
+.field-err {
+  margin: 6px 0 0;
+  color: var(--danger);
+  font-size: 12px;
+}
+
+/* 预览里的规则集文本可能很长：限制高度并允许滚动，避免把整页撑开。 */
+pre.code {
+  max-height: 420px;
+  overflow: auto;
 }

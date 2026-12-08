@@ -2,6 +2,7 @@ package doctor
 
 import (
 	"context"
+	"net/netip"
 	"time"
 
 	"github.com/fnosvpn/fnosvpn/internal/exec"
@@ -37,6 +38,11 @@ type Env struct {
 	ManagePort string
 	DataDir    string
 	ExtraPorts []int
+	// LocalCIDRs 是本机 LAN 网段（settings: routing.local_cidrs）。
+	//
+	// 它是守卫**源维度**的前提（管理客户端从哪个网段来）。空值意味着这一维度不参与
+	// 判定 —— 路由检查因此会报 warn，而不是假装"检查过了、没问题"。
+	LocalCIDRs []netip.Prefix
 }
 
 func DefaultEnv() Env {
@@ -54,9 +60,16 @@ var checks = []checkFn{
 	checkIPForward,
 	checkNftBackend,
 	checkPorts,
-	checkCgroupV2,
 	checkDnsmasq,
 	checkDiskSpace,
+	// 策略路由（P2）：单独成组，回答的是"这台机器上路由能不能真的生效"。
+	// cgroup v2 归在这一组（checkRoutingCgroup）：它的**唯一**用途就是按进程分流的前提。
+	checkRoutingOwnTable,
+	checkRoutingRules,
+	checkRoutingForward,
+	checkRoutingNftCheck,
+	checkRoutingCgroup,
+	checkRoutingLanCIDRs,
 }
 
 // overallOf 是"最差状态"聚合：任一 fail 即 fail，否则任一 warn 即 warn，其余 ok。

@@ -1269,3 +1269,224 @@ func TestSetProfileEnabled(t *testing.T) {
 		t.Fatalf("want ErrNotFound, got %v", err)
 	}
 }
+
+// TestCompactIdxReclaimsOnlyUnreferenced 锁定显式编号整理的两条硬边界：
+//  1. 只回收「已释放（released=1）且无任何 profile 引用（table_id）」的编号 ——
+//     整理后必须保证被回收的 idx 不与任何现存 profile 冲突；
+//  2. dryRun 只报告不删行；重复整理幂等（第二次回收为空）。
+//
+// 「永不回收」的既有语义不受影响：CompactIdx 是用户显式动作，绝不随 apply/allocate 自动跑。
+func TestCompactIdxReclaimsOnlyUnreferenced(t *testing.T) {
+	ctx := context.Background()
+	s := newTestStore(t)
+
+	now := time.Now().UTC().Truncate(time.Second)
+	// 四个实例各占一个编号，分别覆盖「释放/未释放 × profile 行已删/仍在」四种组合。
+	ids := []string{"prof_aaaaaaaa", "prof_bbbbbbbb", "prof_cccccccc", "prof_dddddddd"}
+	idxOf := map[string]int{}
+	for _, id := range ids {
+		idx, err := s.AllocateIdx(ctx, id)
+		if err != nil {
+			t.Fatalf("allocate %s: %v", id, err)
+		}
+		idxOf[id] = idx
+		p := &domain.Profile{
+			ID: id, Name: id, Protocol: domain.ProtoWireGuard,
+			Role: domain.RoleServer, State: domain.StateDraft,
+			TableID: idx, Mark: domain.MarkFor(idx),
+			CreatedAt: now, UpdatedAt: now,
+		}
+		if err := s.CreateProfile(ctx, p, sealSpec(t, s, testSpec()), "{}"); err != nil {
+			t.Fatalf("create %s: %v", id, err)
+		}
+	}
+
+	// A：已释放且 profile 行已删 → 唯一可回收者。
+	if err := s.ReleaseIdx(ctx, ids[0]); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.DeleteProfile(ctx, ids[0]); err != nil {
+		t.Fatal(err)
+	}
+	// B：已释放但 profile 行仍在 → 不得回收（否则在跑实例的编号会被别人拿走）。
+	if err := s.ReleaseIdx(ctx, ids[1]); err != nil {
+		t.Fatal(err)
+	}
+	// C：持有中（released=0）且 profile 行仍在 → 不得回收。
+	// D：**未释放**（released=0）但 profile 行已删 → 不得回收：
+	//    「编号永不回收」的既有语义要求必须显式 ReleaseIdx，删实例不等于回收编号。
+	//    这条必须真删 profile 行才成立 —— 否则 D 与 C 同构，把 released=1 判据去掉
+	//    测试也不会红（恒真用例，2026-12-07 评审 F1）。
+	if err := s.DeleteProfile(ctx, ids[3]); err != nil {
+		t.Fatal(err)
+	}
+	if held, err := s.idxAllocRow(ctx, idxOf[ids[3]]); err != nil || held.released != 0 {
+		t.Fatalf("D 必须仍是 released=0 且行存在: %+v err=%v", held, err)
+	}
+
+	dry, err := s.CompactIdx(ctx, true)
+	if err != nil {
+		t.Fatalf("compact dryRun: %v", err)
+	}
+	if len(dry.Reclaimed) != 1 || dry.Reclaimed[0] != idxOf[ids[0]] {
+		t.Fatalf("dryRun reclaimed = %v, want [%d]", dry.Reclaimed, idxOf[ids[0]])
+	}
+	// dryRun 不得删行：此时 1..4 都还占着，新分配必然拿到 5。
+	if got, err := s.AllocateIdx(ctx, "prof_eeeeeeee"); err != nil || got != idxOf[ids[3]]+1 {
+		t.Fatalf("dryRun must not delete rows: got idx=%d err=%v", got, err)
+	}
+
+	real, err := s.CompactIdx(ctx, false)
+	if err != nil {
+		t.Fatalf("compact: %v", err)
+	}
+	if len(real.Reclaimed) != 1 || real.Reclaimed[0] != idxOf[ids[0]] {
+		t.Fatalf("reclaimed = %v, want [%d]", real.Reclaimed, idxOf[ids[0]])
+	}
+	// 回收后该编号可被新实例复用（显式整理的意义所在）。
+	if got, err := s.AllocateIdx(ctx, "prof_ffffffff"); err != nil || got != idxOf[ids[0]] {
+		t.Fatalf("after compact want idx=%d, got %d err=%v", idxOf[ids[0]], got, err)
+	}
+	// 幂等：再整理一次什么也回收不到。
+	again, err := s.CompactIdx(ctx, false)
+	if err != nil {
+		t.Fatalf("compact again: %v", err)
+	}
+	if len(again.Reclaimed) != 0 {
+		t.Fatalf("second compact reclaimed %v, want empty", again.Reclaimed)
+	}
+}
+
+// allocRow 是一行 idx_alloc 的观测结果（测试用）。
+type allocRow struct {
+	exists   bool
+	released int
+}
+
+// idxAllocRow 直接读 idx_alloc，用来断言"这一行到底还在不在"。
+func (s *Store) idxAllocRow(ctx context.Context, idx int) (allocRow, error) {
+	var released int
+	err := s.db.QueryRowContext(ctx, `SELECT released FROM idx_alloc WHERE idx=?`, idx).Scan(&released)
+	if err == sql.ErrNoRows {
+		return allocRow{}, nil
+	}
+	if err != nil {
+		return allocRow{}, err
+	}
+	return allocRow{exists: true, released: released}, nil
+}
+
+// TestReclaimIdxGuardRejectsReferencedIdx 直击 DELETE 自身的守卫（评审 F2）。
+//
+// 为什么必须测这一层：CompactIdx 的 SELECT 只是快照，「已释放」不足以证明可以删 ——
+// 若将来出现绕过 AllocateIdx 直写 profiles.table_id 的路径，仅凭 released=1 就会把
+// **在跑实例**的编号回收再分配（两条隧道抢同一个 mark/table）。因此 DELETE 自己也要
+// 要求"没有任何 profile 的 table_id 指向这一行"。
+func TestReclaimIdxGuardRejectsReferencedIdx(t *testing.T) {
+	ctx := context.Background()
+	s := newTestStore(t)
+	now := time.Now().UTC().Truncate(time.Second)
+
+	newProfile := func(id string, idx int) *domain.Profile {
+		return &domain.Profile{
+			ID: id, Name: id, Protocol: domain.ProtoWireGuard,
+			Role: domain.RoleServer, State: domain.StateDraft,
+			TableID: idx, Mark: domain.MarkFor(idx),
+			CreatedAt: now, UpdatedAt: now,
+		}
+	}
+
+	// 情形 1：released=1 但 profiles.table_id 仍指向它 → DELETE 必须 0 行。
+	// 现实路径：disable 时先 ReleaseIdx、profile 行保留待重新启用。
+	idxA, err := s.AllocateIdx(ctx, "prof_aaaaaaaa")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.CreateProfile(ctx, newProfile("prof_aaaaaaaa", idxA), sealSpec(t, s, testSpec()), "{}"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.ReleaseIdx(ctx, "prof_aaaaaaaa"); err != nil {
+		t.Fatal(err)
+	}
+	n, err := s.reclaimIdx(ctx, idxA)
+	if err != nil {
+		t.Fatalf("reclaimIdx: %v", err)
+	}
+	if n != 0 {
+		t.Fatalf("被 profile 引用的编号删掉了 %d 行，必须 0 行", n)
+	}
+	if row, err := s.idxAllocRow(ctx, idxA); err != nil || !row.exists {
+		t.Fatalf("被 profile 引用的编号行不得删除: %+v err=%v", row, err)
+	}
+
+	// 情形 2：profile 行删掉之后，同一行才可以被删（恰好 1 行）。
+	if err := s.DeleteProfile(ctx, "prof_aaaaaaaa"); err != nil {
+		t.Fatal(err)
+	}
+	n, err = s.reclaimIdx(ctx, idxA)
+	if err != nil {
+		t.Fatalf("reclaimIdx: %v", err)
+	}
+	if n != 1 {
+		t.Fatalf("无引用且已释放的行必须删除 1 行，got %d", n)
+	}
+	if row, err := s.idxAllocRow(ctx, idxA); err != nil || row.exists {
+		t.Fatalf("行应已删除: %+v err=%v", row, err)
+	}
+
+	// 情形 3：released=0 且 profile 已删 → DELETE 仍必须 0 行（编号永不回收）。
+	idxB, err := s.AllocateIdx(ctx, "prof_bbbbbbbb")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.CreateProfile(ctx, newProfile("prof_bbbbbbbb", idxB), sealSpec(t, s, testSpec()), "{}"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.DeleteProfile(ctx, "prof_bbbbbbbb"); err != nil {
+		t.Fatal(err)
+	}
+	n, err = s.reclaimIdx(ctx, idxB)
+	if err != nil {
+		t.Fatalf("reclaimIdx: %v", err)
+	}
+	if n != 0 {
+		t.Fatalf("未释放的编号删掉了 %d 行，必须 0 行（永不回收）", n)
+	}
+	if row, err := s.idxAllocRow(ctx, idxB); err != nil || !row.exists || row.released != 0 {
+		t.Fatalf("未释放的编号行必须原样保留: %+v err=%v", row, err)
+	}
+}
+
+// TestStoreIdentitySpaceComesFromDomain 断言 store 不再自带 mark/上限常量：
+// 上限是 spec 的 254（= domain.MaxIdx），落库的 mark 逐位等于 domain.MarkFor(idx)。
+func TestStoreIdentitySpaceComesFromDomain(t *testing.T) {
+	if MaxIdx != 254 {
+		t.Fatalf("store.MaxIdx=%d, spec §8.1 要求 254", MaxIdx)
+	}
+	if MaxIdx != domain.MaxIdx {
+		t.Fatalf("store.MaxIdx=%d 必须引用 domain.MaxIdx=%d", MaxIdx, domain.MaxIdx)
+	}
+	ctx := context.Background()
+	s := newTestStore(t)
+	now := time.Now().UTC().Truncate(time.Second)
+	p := &domain.Profile{
+		ID: "prof_aaaaaaaa", Name: "A", Protocol: domain.ProtoWireGuard,
+		Role: domain.RoleServer, State: domain.StateDraft,
+		CreatedAt: now, UpdatedAt: now,
+	}
+	if err := s.CreateProfile(ctx, p, sealSpec(t, s, testSpec()), "{}"); err != nil {
+		t.Fatal(err)
+	}
+	for _, idx := range []int{1, 15, 254} {
+		if err := s.UpdateProfileFields(ctx, p.ID, nil, "", 1, "fnv-wg-test", idx, idx); err != nil {
+			t.Fatalf("update idx=%d: %v", idx, err)
+		}
+		got, _, _, err := s.GetProfile(ctx, p.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.Mark != domain.MarkFor(idx) {
+			t.Fatalf("idx=%d: mark=%#x, want domain.MarkFor=%#x", idx, got.Mark, domain.MarkFor(idx))
+		}
+	}
+}
