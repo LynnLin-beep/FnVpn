@@ -81,16 +81,21 @@ pack_one() {
   cp LICENSE "${appdir}/LICENSE"
   [ -d docs ] && mkdir -p "${appdir}/docs" && cp -r docs/superpowers/specs "${appdir}/docs/" || true
 
+  # 桌面入口必须落在 app/ 里（安装后 = ${TRIM_APPDEST}/ui/config）。
+  # 官方文档：「app/ 目录对应安装后的 target，桌面 UI 配置必须放在 app/ui/ 下」。
+  # 放包根（Docker 应用的那种布局）会导致入口根本不注册 —— 应用卡片上没有「打开」。
+  mkdir -p "${appdir}/ui/images"
+  cp packaging/fpk/ui/config "${appdir}/ui/config"
+  # 文档约定的尺寸占位是 icon_{0}.png → 文件名叫 icon_64.png / icon_256.png
+  cp fnosvpn/ICON.PNG "${appdir}/ui/images/icon_64.png"
+  cp fnosvpn/ICON_256.PNG "${appdir}/ui/images/icon_256.png"
+
   # fpk 元数据
-  mkdir -p "${outdir}/cmd" "${outdir}/config" "${outdir}/wizard" "${outdir}/ui/images"
+  mkdir -p "${outdir}/cmd" "${outdir}/config" "${outdir}/wizard"
   cp packaging/fpk/cmd/* "${outdir}/cmd/"
   cp packaging/fpk/config/* "${outdir}/config/"
   cp packaging/fpk/wizard/* "${outdir}/wizard/"
-  cp packaging/fpk/ui/config "${outdir}/ui/config"
   cp fnosvpn/ICON.PNG fnosvpn/ICON_256.PNG "${outdir}/"
-  # 文档约定的尺寸占位是 icon_{0}.png → 文件名叫 icon_64.png / icon_256.png
-  cp fnosvpn/ICON.PNG "${outdir}/ui/images/icon_64.png"
-  cp fnosvpn/ICON_256.PNG "${outdir}/ui/images/icon_256.png"
   chmod +x "${outdir}/cmd/"*
 
   # manifest：填版本与 platform
@@ -103,6 +108,12 @@ platform = "x86" if goarch == "amd64" else ("arm" if goarch == "arm64" else "all
 src = re.sub(r"(?m)^platform\s*=.*$", f"platform        = {platform}", src)
 pathlib.Path(outdir, "manifest").write_text(src)
 PY
+
+  # 打包自检：桌面入口在 app/ 内（target/ui），包根不能有 ui ——
+  # 放错层级时飞牛不会注册入口，表现为应用卡片没有「打开」（0.1.5 踩过）。
+  tar tzf "${outdir}/app.tgz" | grep -qx './ui/config' \
+    || die "app.tgz 缺少 ./ui/config：桌面入口必须在 app/ui/ 下（否则不注册，卡片无「打开」）"
+  [ ! -e "${outdir}/ui" ] || die "包根不应存在 ui/（那是 Docker 应用布局）"
 
   # app.tgz + md5（官方要求 manifest 里写 app.tgz 的 md5）
   # 确定性打包：固定 mtime/owner/排序，gzip -n 去掉时间戳 → 同输入同字节
@@ -122,7 +133,7 @@ PY
     cp "${built}" "fnosvpn/fpk/${name}.fpk"
   else
     ( cd "${outdir}" && tar "${TARFLAGS[@]}" -cf - \
-        manifest app.tgz cmd config wizard ui ICON.PNG ICON_256.PNG | gzip -n -9 ) > "fnosvpn/fpk/${name}.fpk"
+        manifest app.tgz cmd config wizard ICON.PNG ICON_256.PNG | gzip -n -9 ) > "fnosvpn/fpk/${name}.fpk"
     warn "compat 模式：未使用 fnpack，产物布局按官方文档手工组装，上架前请用 fnpack 重打"
   fi
 

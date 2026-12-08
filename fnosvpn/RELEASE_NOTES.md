@@ -1,3 +1,15 @@
+# 0.1.6
+
+**修复应用卡片没有「打开」按钮**（点了没反应的真因）。
+
+官方布局约定：`app/` 对应安装后的 `target`（`TRIM_APPDEST`），桌面入口必须在 `app/ui/` 下。
+此前我们把 `ui/` 放在**包根**（那是 Docker 应用的布局），安装后 `target/ui/config` 不存在，
+飞牛因此从未注册入口 —— 应用在跑，但卡片上只有「停用」，没有「打开」。
+
+- `build-fpk.sh`：`ui/config` 与 `ui/images/icon_{64,256}.png` 打进 `app/`（→ `target/ui/…`）
+- 入口沿用统一网关：`gatewayPrefix=/app/fnosvpn`、`gatewaySocket=app.sock`、`type=iframe`
+- 打包自检：`app.tgz` 内必须存在 `./ui/config`
+
 # 0.1.5
 
 **修复"点图标没反应"**：原来的入口是端口服务 + `type: url`（新标签页/外部 Web 视图），
