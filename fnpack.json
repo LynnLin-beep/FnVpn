@@ -1,0 +1,52 @@
+{
+  "schema_version": "2",
+  "source_info": {
+    "name": "FnVPN",
+    "author": "fnosvpn contributors",
+    "homepage": "https://github.com/fnosvpn/fnosvpn",
+    "description": "FnVPN 外部应用源：多协议 VPN 中枢（WireGuard 已开放，OpenVPN / IKEv2 规划中）"
+  },
+  "apps": {
+    "fnosvpn": {
+      "display_name": "FnVPN",
+      "desc": "多协议 VPN 中枢：一键把飞牛变成 WireGuard 服务端（手机/笔电扫码即连），或作为客户端连上别人的服务端；按源/目标/端口/进程做策略路由，多隧道并存、健康探测与故障切换。",
+      "platform": ["x86", "arm"],
+      "categories": ["系统工具"],
+      "icon_url": "./fnosvpn/ICON_256.PNG",
+      "preview_urls": [
+        "./fnosvpn/Preview/1.png",
+        "./fnosvpn/Preview/2.png",
+        "./fnosvpn/Preview/3.png"
+      ],
+      "readme_url": "./fnosvpn/README.md",
+      "bug_report_url": "https://github.com/fnosvpn/fnosvpn/issues",
+      "maintainer": "fnosvpn contributors",
+      "maintainer_url": "https://github.com/fnosvpn/fnosvpn",
+      "distributor": "fnosvpn contributors",
+      "distributor_url": "https://github.com/fnosvpn/fnosvpn",
+      "run_as": "package",
+      "install_type": "root",
+      "is_docker": false,
+      "service_port": "8099",
+      "releases": {
+        "0.1.0": {
+          "changelog": "首个公开版本：WireGuard 服务端/客户端、对端扫码、Plan→Apply→回滚、策略路由（源/目标/端口/进程）、健康探测与故障切换、站点到站点、环境体检。",
+          "updated_at": "2026-12-08T18:40:00+08:00",
+          "os_min_version": "0.9.27",
+          "packages": {
+            "x86": {
+              "download_url": "./fnosvpn/fpk/fnosvpn_v0.1.0_amd64.fpk",
+              "sha256": "08d5a0ea2af13dbd2918f8790d3ae1030576a938494715deb16c66d4c414e206",
+              "size": 4951996
+            },
+            "arm": {
+              "download_url": "./fnosvpn/fpk/fnosvpn_v0.1.0_arm64.fpk",
+              "sha256": "a61337b51306eb9ec9832d8240d9b84a62d9b58645d4e29ee544e3716f91ddc1",
+              "size": 4550959
+            }
+          }
+        }
+      }
+    }
+  }
+}

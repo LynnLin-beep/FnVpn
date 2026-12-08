@@ -1,0 +1,115 @@
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+    branches: [master]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  go:
+    name: Go（build / vet / test / e2e）
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.22'
+          cache: true
+      - name: 构建
+        run: go build ./...
+      - name: 静态检查
+        run: go vet ./...
+      - name: 单元/集成测试（含 DryRun 端到端不变量）
+        run: go test ./... -count=1
+      - name: 端到端旅程（e2e 标签）
+        run: go test -tags=e2e ./internal/api -count=1
+      - name: 跨平台编译冒烟（darwin 不支持运行时，仅验证编译）
+        run: GOOS=darwin go build ./...
+
+  web:
+    name: 前端（typecheck / 断言脚本 / 构建产物一致性）
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm run test
+      - run: npm run build
+      - name: internal/web/dist 必须与构建结果一致（go:embed 依赖它入库）
+        working-directory: .
+        run: |
+          rm -rf internal/web/dist && mkdir -p internal/web/dist && cp -r web/dist/. internal/web/dist/
+          if [ -n "$(git status --porcelain internal/web/dist)" ]; then
+            echo "::error::internal/web/dist 与 web/ 构建结果不一致，请本地 npm run build 后提交"
+            git status --porcelain internal/web/dist
+            exit 1
+          fi
+
+  assets:
+    name: 应用商店资源（图标/示意图可复现）
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python3 scripts/gen-assets.py --check
+
+  fpk:
+    name: 打包 .fpk（x86 + arm）
+    runs-on: ubuntu-latest
+    needs: [go, web, assets]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.22'
+          cache: true
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - name: 构建前端
+        working-directory: web
+        run: npm ci && npm run build
+      - name: 组装 fpk
+        run: |
+          rm -rf internal/web/dist && mkdir -p internal/web/dist && cp -r web/dist/. internal/web/dist/
+          scripts/build-fpk.sh --version "${GITHUB_REF_NAME#v}" --arch all
+      - name: 校验 fnpack.json 与产物一致
+        run: |
+          python3 - <<'PY'
+          import json, hashlib, pathlib, sys
+          src = json.load(open("fnpack.json"))["apps"]["fnosvpn"]["releases"]
+          ver, meta = next(iter(src.items()))
+          ok = True
+          for key, pkg in meta["packages"].items():
+              p = pathlib.Path(pkg["download_url"])
+              if not p.exists():
+                  print(f"::error::缺文件 {p}"); ok = False; continue
+              h = hashlib.sha256(p.read_bytes()).hexdigest()
+              if h != pkg["sha256"]:
+                  print(f"::error::{p} sha256 不匹配\n  实际 {h}\n  声明 {pkg['sha256']}")
+                  ok = False
+          sys.exit(0 if ok else 1)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: fnosvpn-fpk
+          path: fnosvpn/fpk/*.fpk
+          if-no-files-found: error

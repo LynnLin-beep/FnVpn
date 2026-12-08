@@ -1,0 +1,13 @@
+#!/bin/bash
+# 安装后：注册桌面入口所需资源已由 fnOS 处理；这里只做首次启动尝试。
+set -uo pipefail
+LOGFILE="${TRIM_TEMP_LOGFILE:-/dev/null}"
+log() { echo "$(date '+%F %T') $*" >>"${TRIM_PKGVAR:-/tmp}/fnosvpn-lifecycle.log" 2>/dev/null || true; }
+
+log "install_callback: attempting first start"
+if ! sudo -n /usr/bin/systemctl start fnosvpn 2>/dev/null; then
+  echo "应用已安装，但控制面服务尚未启动（需要 root 侧安装）。
+请执行：sudo /var/apps/fnosvpn/target/scripts/install.sh
+然后访问：http://<NAS地址>:8099" >>"${LOGFILE}" 2>/dev/null || true
+fi
+exit 0

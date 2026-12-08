@@ -1,9 +1,16 @@
-/fnosvpn
+# 构建产物
+/bin/
+/build/
+/fpks/
 /web/node_modules/
 /web/dist/
 # internal/web/dist 必须入库：go:embed 在构建期读取它
+
+# 本地状态与缓存
 *.db
 *.db-wal
 *.db-shm
 /.tmp/
 /.cache/
+
+# 由 scripts/gen-assets.py 生成，必须入库；此处仅提示不要手工改二进制

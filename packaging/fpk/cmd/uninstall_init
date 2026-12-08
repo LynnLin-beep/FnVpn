@@ -1,0 +1,6 @@
+#!/bin/bash
+# 卸载前：先停服务，避免卸载过程中数据面仍在跑。
+set -uo pipefail
+sudo -n /usr/bin/systemctl stop fnosvpn 2>/dev/null || true
+sudo -n /usr/bin/systemctl disable fnosvpn 2>/dev/null || true
+exit 0

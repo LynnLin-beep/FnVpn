@@ -1,0 +1,17 @@
+[
+  {
+    "stepTitle": "安装 FnVPN",
+    "items": [
+      {
+        "type": "tips",
+        "helpText": "FnVPN 会把 VPN 数据面运行在宿主网络命名空间，需要一次 root 侧安装（systemd unit 与极窄 sudoers）。安装完成后按 README 执行 <code>sudo ./scripts/install.sh</code>。"
+      },
+      {
+        "type": "switch",
+        "field": "wizard_autostart",
+        "label": "开机自动启动控制面",
+        "initValue": "true"
+      }
+    ]
+  }
+]

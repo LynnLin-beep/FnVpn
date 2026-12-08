@@ -1,0 +1,18 @@
+[
+  {
+    "stepTitle": "卸载 FnVPN",
+    "items": [
+      {
+        "type": "radio",
+        "field": "wizard_keep_data",
+        "label": "数据保留",
+        "initValue": "keep",
+        "options": [
+          { "label": "保留配置与数据库（推荐，重装可恢复）", "value": "keep" },
+          { "label": "全部删除（含实例、对端、密钥，不可恢复）", "value": "delete" }
+        ],
+        "rules": [{ "required": true, "message": "请选择数据处理方式" }]
+      }
+    ]
+  }
+]

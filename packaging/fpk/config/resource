@@ -1,0 +1,12 @@
+{
+  "data-share": {
+    "shares": [
+      {
+        "name": "fnosvpn",
+        "permission": {
+          "rw": ["fnosvpn"]
+        }
+      }
+    ]
+  }
+}

@@ -1,0 +1,143 @@
+#!/bin/bash
+# 构建 .fpk 安装包（含前端与 Go 二进制）。
+#
+# 两种模式：
+#   1) 有 fnpack  → 用官方工具打包（推荐，产物可直接上架）
+#   2) 无 fnpack  → 按官方文档的 fpk 布局产出 tar.gz（compat 模式，**未经 fnpack 校验**，
+#                  仅供本地验证与 GitHub Release 附件；上架前请用 fnpack 重打）
+#
+# 用法：
+#   scripts/build-fpk.sh                    # 当前架构
+#   scripts/build-fpk.sh --arch all         # x86_64 + aarch64
+#   scripts/build-fpk.sh --version 0.1.0 --no-web
+set -euo pipefail
+
+ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+cd "${ROOT}"
+
+VERSION=$(git describe --tags --always --dirty 2>/dev/null | sed 's/^v//' || echo 0.1.0)
+ARCHS="$(uname -m)"
+WITH_WEB=1
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --arch) ARCHS="$2"; shift 2 ;;
+    --arch=*) ARCHS="${1#*=}"; shift ;;
+    --version) VERSION="$2"; shift 2 ;;
+    --version=*) VERSION="${1#*=}"; shift ;;
+    --no-web) WITH_WEB=0; shift ;;
+    -h|--help) sed -n '2,14p' "$0"; exit 0 ;;
+    *) echo "未知参数：$1" >&2; exit 2 ;;
+  esac
+done
+
+say() { printf '\033[32m[fpk]\033[0m %s\n' "$*"; }
+warn() { printf '\033[33m[fpk]\033[0m %s\n' "$*"; }
+die() { printf '\033[31m[fpk]\033[0m %s\n' "$*" >&2; exit 1; }
+
+command -v go >/dev/null || die "缺少 go（建议先 . scripts/dev-env.sh）"
+
+# 1) 前端
+if [ "${WITH_WEB}" -eq 1 ]; then
+  if [ -d web/node_modules ]; then
+    say "构建前端…"
+    (cd web && npm run build >/dev/null)
+    rm -rf internal/web/dist && mkdir -p internal/web/dist
+    cp -r web/dist/. internal/web/dist/
+  else
+    warn "web/node_modules 不存在，跳过前端构建（使用已入库的 internal/web/dist）"
+  fi
+fi
+
+# 2) 图标（确保与生成器一致）
+python3 scripts/gen-assets.py >/dev/null
+
+map_arch() {
+  case "$1" in
+    x86_64|amd64) echo "amd64" ;;
+    aarch64|arm64) echo "arm64" ;;
+    all) echo "all" ;;
+    *) die "不支持的架构：$1" ;;
+  esac
+}
+
+pack_one() {
+  local goarch="$1"
+  local outdir="${ROOT}/build/fpk/${goarch}"
+  local appdir="${outdir}/app/server"
+  rm -rf "${outdir}"
+  mkdir -p "${appdir}"
+
+  say "编译 linux/${goarch}…"
+  CGO_ENABLED=0 GOOS=linux GOARCH="${goarch}" \
+    go build -trimpath -ldflags "-s -w -X main.version=${VERSION}" \
+    -o "${appdir}/fnosvpn" ./cmd/fnosvpn
+
+  # fpk 载荷：二进制 + root 侧安装材料（用户装完后按 README 跑一次）
+  cp -r packaging/systemd "${appdir}/systemd"
+  mkdir -p "${appdir}/scripts"
+  cp scripts/install.sh scripts/uninstall.sh "${appdir}/scripts/"
+  cp LICENSE "${appdir}/LICENSE"
+  [ -d docs ] && mkdir -p "${appdir}/docs" && cp -r docs/superpowers/specs "${appdir}/docs/" || true
+
+  # fpk 元数据
+  mkdir -p "${outdir}/cmd" "${outdir}/config" "${outdir}/wizard" "${outdir}/ui/images"
+  cp packaging/fpk/cmd/* "${outdir}/cmd/"
+  cp packaging/fpk/config/* "${outdir}/config/"
+  cp packaging/fpk/wizard/* "${outdir}/wizard/"
+  cp packaging/fpk/ui/config "${outdir}/ui/config"
+  cp fnosvpn/ICON.PNG fnosvpn/ICON_256.PNG "${outdir}/"
+  cp fnosvpn/ICON.PNG "${outdir}/ui/images/icon-64.png"
+  cp fnosvpn/ICON_256.PNG "${outdir}/ui/images/icon-256.png"
+  chmod +x "${outdir}/cmd/"*
+
+  # manifest：填版本与 platform
+  python3 - "$outdir" "$VERSION" "$goarch" <<'PY'
+import re, sys, pathlib
+outdir, version, goarch = sys.argv[1], sys.argv[2], sys.argv[3]
+src = pathlib.Path("packaging/fpk/manifest").read_text()
+src = re.sub(r"(?m)^version\s*=.*$", f"version         = {version}", src)
+platform = "x86" if goarch == "amd64" else ("arm" if goarch == "arm64" else "all")
+src = re.sub(r"(?m)^platform\s*=.*$", f"platform        = {platform}", src)
+pathlib.Path(outdir, "manifest").write_text(src)
+PY
+
+  # app.tgz + md5（官方要求 manifest 里写 app.tgz 的 md5）
+  ( cd "${appdir}" && tar czf "${outdir}/app.tgz" . ) || die "打包 app.tgz 失败"
+  local md5
+  md5=$(md5sum "${outdir}/app.tgz" | awk '{print $1}') || die "计算 app.tgz md5 失败"
+  printf 'md5             = %s\n' "${md5}" >>"${outdir}/manifest"
+
+  local name="fnosvpn_v${VERSION}_${goarch}"
+  mkdir -p fnosvpn/fpk
+  if command -v fnpack >/dev/null; then
+    ( cd "${outdir}" && fnpack build >/dev/null )
+    local built
+    built=$(find "${outdir}" -maxdepth 1 -name '*.fpk' | head -n1)
+    [ -n "${built}" ] || die "fnpack 未产出 .fpk"
+    cp "${built}" "fnosvpn/fpk/${name}.fpk"
+  else
+    tar czf "fnosvpn/fpk/${name}.fpk" -C "${outdir}" \
+      manifest app.tgz cmd config wizard ui ICON.PNG ICON_256.PNG
+    warn "compat 模式：未使用 fnpack，产物布局按官方文档手工组装，上架前请用 fnpack 重打"
+  fi
+
+  local fpk="fnosvpn/fpk/${name}.fpk"
+  local sha size
+  sha=$(sha256sum "${fpk}" | awk '{print $1}')
+  size=$(stat -c %s "${fpk}")
+  say "产出 ${fpk}"
+  printf '  arch=%s\n  sha256=%s\n  size=%s\n' "${goarch}" "${sha}" "${size}"
+  printf '{"arch":"%s","file":"%s","sha256":"%s","size":%s}\n' "${goarch}" "${fpk}" "${sha}" "${size}" \
+    >>build/fpk-index.jsonl
+}
+
+for a in ${ARCHS//,/ }; do
+  case "$(map_arch "$a")" in
+    all) pack_one amd64; pack_one arm64 ;;
+    *) pack_one "$(map_arch "$a")" ;;
+  esac
+done
+
+say "完成。索引：build/fpk-index.jsonl"
+warn "changelog / os_min_version / 发布信息见 fnpack.json；版本号请与 manifest 保持一致。"

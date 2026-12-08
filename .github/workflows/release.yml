@@ -1,0 +1,55 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: '要发布的 tag（如 v0.1.0）'
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.22'
+          cache: true
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: 测试（发布前必须全绿）
+        run: |
+          go vet ./...
+          go test ./... -count=1
+          go test -tags=e2e ./internal/api -count=1
+
+      - name: 构建前端与 fpk
+        run: |
+          (cd web && npm ci && npm run build)
+          rm -rf internal/web/dist && mkdir -p internal/web/dist && cp -r web/dist/. internal/web/dist/
+          scripts/build-fpk.sh --version "${GITHUB_REF_NAME#v}" --arch all
+
+      - name: 发布
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.event.inputs.tag || github.ref_name }}
+        run: |
+          gh release create "$TAG" fnosvpn/fpk/*.fpk \
+            --title "$TAG" \
+            --notes-file fnosvpn/RELEASE_NOTES.md \
+            --verify-tag || \
+          gh release upload "$TAG" fnosvpn/fpk/*.fpk --clobber
+
+      - name: 提醒
+        run: |
+          echo "::notice::发布完成。若版本号或安装包有变，请更新 fnpack.json 的 releases 段（download_url / sha256 / size）。"

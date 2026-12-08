@@ -1,0 +1,10 @@
+#!/bin/bash
+# 升级前：停服务 + 备份数据库（失败不阻断，但会写日志）。
+set -uo pipefail
+log() { echo "$(date '+%F %T') $*" >>"${TRIM_PKGVAR:-/tmp}/fnosvpn-lifecycle.log" 2>/dev/null || true; }
+sudo -n /usr/bin/systemctl stop fnosvpn 2>/dev/null || true
+if [ -f /var/lib/fnosvpn/state.db ]; then
+  sudo -n /usr/bin/cp -a /var/lib/fnosvpn/state.db \
+    "/var/lib/fnosvpn/state.db.bak.$(date +%Y%m%d%H%M%S)" 2>/dev/null || log "warn: db backup failed"
+fi
+exit 0

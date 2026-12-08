@@ -1,0 +1,46 @@
+#!/bin/bash
+# fnosvpn 生命周期入口。fnOS 会在启动/停止/轮询时调用本脚本。
+#
+# 设计约束（见 docs/superpowers/specs/2026-12-07-fnos-multi-vpn-platform-design.md §15.2）：
+#   - fpk 应用以 package 身份运行，**没有** root；真正的数据面需要 CAP_NET_ADMIN。
+#   - 因此控制面以 root 常驻服务（systemd unit）运行，本脚本只做"极窄授权"的启停：
+#     /etc/sudoers.d/fnosvpn 仅允许 systemctl start|stop|restart|is-active fnosvpn。
+#   - 不写 rc.local、不注册开机钩子、不阻塞 boot（unit 为 Type=notify + After=network-online）。
+set -uo pipefail
+
+UNIT="fnosvpn"
+LOGFILE="${TRIM_TEMP_LOGFILE:-/dev/null}"
+SERVICE_UNIT="${TRIM_APPDEST:-/var/apps/fnosvpn/target}/systemd/fnosvpn.service"
+
+log() { echo "$(date '+%F %T') $*" >>"${TRIM_PKGVAR:-/tmp}/fnosvpn-lifecycle.log" 2>/dev/null || true; }
+fail() {
+  # 写系统可见日志后以非零退出，fnOS 会把内容展示给用户
+  echo "$*" >"${LOGFILE}" 2>/dev/null || true
+  log "ERROR: $*"
+  exit 1
+}
+
+ctl() { sudo -n /usr/bin/systemctl "$@" "${UNIT}" 2>&1; }
+
+case "${1:-}" in
+  start)
+    log "start requested"
+    out=$(ctl start) || fail "启动失败：${out}
+请确认已按 README 完成 root 侧安装（systemd unit + sudoers），或手动执行：sudo systemctl start ${UNIT}"
+    exit 0
+    ;;
+  stop)
+    log "stop requested"
+    out=$(ctl stop) || fail "停止失败：${out}"
+    exit 0
+    ;;
+  status)
+    if ctl is-active --quiet; then
+      exit 0
+    fi
+    exit 3
+    ;;
+  *)
+    exit 1
+    ;;
+esac

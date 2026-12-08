@@ -1,0 +1,27 @@
+#!/bin/bash
+# 安装前：环境自检。fpk 以 package 身份安装，这里只做"能不能装"的判断，不做特权操作。
+set -uo pipefail
+LOGFILE="${TRIM_TEMP_LOGFILE:-/dev/null}"
+
+note() { echo "$*" >"${LOGFILE}" 2>/dev/null || true; }
+
+case "$(uname -m)" in
+  x86_64|aarch64) ;;
+  *) note "不支持的架构：$(uname -m)（仅支持 x86_64 / aarch64）"; exit 1 ;;
+esac
+
+for cmd in /usr/bin/systemctl /usr/sbin/ip /usr/sbin/nft; do
+  if [ ! -x "${cmd}" ]; then
+    note "缺少依赖：${cmd}
+请先安装：apt install systemd iproute2 nftables"
+    exit 1
+  fi
+done
+
+# 控制面需要 root 侧安装（systemd unit + sudoers）。此处只提示，不阻断安装，
+# 因为用户可能先装应用再按 README 做一次 root 安装。
+if ! sudo -n /usr/bin/systemctl is-active --quiet fnosvpn 2>/dev/null; then
+  echo "提示：FnVPN 控制面尚未作为系统服务安装。安装完成后请按 README 执行一次：
+  sudo ./scripts/install.sh    # 或按安装包内说明手动放置 systemd unit 与 sudoers" >>"${LOGFILE}" 2>/dev/null || true
+fi
+exit 0

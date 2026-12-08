@@ -1,0 +1,5 @@
+#!/bin/bash
+set -uo pipefail
+sudo -n /usr/bin/systemctl daemon-reload 2>/dev/null || true
+sudo -n /usr/bin/systemctl start fnosvpn 2>/dev/null || true
+exit 0

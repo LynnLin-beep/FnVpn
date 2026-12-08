@@ -1,0 +1,5 @@
+#!/bin/bash
+# 配置变更后重启服务使监听地址等生效（失败不阻断，用户可在 UI 内改）。
+set -uo pipefail
+sudo -n /usr/bin/systemctl restart fnosvpn 2>/dev/null || true
+exit 0
