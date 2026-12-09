@@ -1082,6 +1082,17 @@ func (s *Server) handleProfileStatus(w http.ResponseWriter, r *http.Request) {
 			iface = ifaceNameFor(p.Protocol, p.TableID)
 		}
 	}
+	// 协议分派：WireGuard 读内核，OpenVPN 读 pidfile/状态文件，IKEv2 查 swanctl。
+	if p.Protocol == domain.ProtoOpenVPN {
+		st := probe.CollectOpenVPN(openvpn.PidPath(p.ID), openvpn.StatusPath(p.ID))
+		WriteJSON(w, http.StatusOK, map[string]any{"profile_id": p.ID, "state": p.State, "probe": st})
+		return
+	}
+	if p.Protocol == domain.ProtoIKEv2 {
+		st := probe.CollectIKEv2(r.Context(), s.d.Exec, "fnv-"+p.ID)
+		WriteJSON(w, http.StatusOK, map[string]any{"profile_id": p.ID, "state": p.State, "probe": st})
+		return
+	}
 	st, perr := probe.NewWireGuard(s.d.Exec).Collect(r.Context(), iface)
 	if perr != nil {
 		WriteErr(w, http.StatusBadGateway, "PROBE_UNKNOWN", "无法获取隧道状态", safeErr(perr))
