@@ -297,3 +297,53 @@ func (d *ovpnDriver) DownCommands(p domain.Profile) []exec.Command {
 		{Argv: []string{pkillBin, "-F", PidPath(p.ID)}, Timeout: stopTimeout, AcceptExitCodes: []int{1}},
 	}
 }
+
+// RenderClientOvpn 生成可直接导入的 .ovpn 客户端配置（证书与密钥**内联**）。
+//
+// 为什么内联而不是像服务端那样给路径：客户端要的是"一个文件拖进 OpenVPN 客户端
+// 就能用"，路径引用在别人机器上必然不存在。内联块也被 QR 码承载，省一次文件传输。
+func RenderClientOvpn(s domain.OpenVPNClientSpec) (string, error) {
+	if iss := s.Validate(); domain.HasErrors(iss) {
+		return "", fmt.Errorf("openvpn: invalid client spec: %s", firstIssue(iss))
+	}
+	var b strings.Builder
+	w := func(format string, args ...any) { fmt.Fprintf(&b, format+"\n", args...) }
+	w("# 由 FnVPN 生成；导入后即可使用")
+	w("client")
+	w("dev tun")
+	w("proto %s", s.Proto)
+	w("remote %s %d", sanitizeHost(s.RemoteHost), s.RemotePort)
+	w("resolv-retry infinite")
+	w("nobind")
+	w("persist-key")
+	w("persist-tun")
+	if s.MTU > 0 {
+		w("tun-mtu %d", s.MTU)
+	}
+	if s.RemoteCertTLS {
+		w("remote-cert-tls server")
+	}
+	for _, d := range s.DNS {
+		if d.IsValid() {
+			w("dhcp-option DNS %s", d.String())
+		}
+	}
+	w("auth SHA256")
+	w("verb 3")
+	inline := func(tag, body string) {
+		w("<%s>", tag)
+		b.WriteString(strings.TrimRight(body, "\n"))
+		b.WriteString("\n")
+		w("</%s>", tag)
+	}
+	inline("ca", s.CACertPEM)
+	inline("cert", s.ClientCertPEM)
+	inline("key", s.ClientKeyPEM)
+	if strings.TrimSpace(s.TLSCryptKey) != "" {
+		inline("tls-crypt", formatTLSCryptKey(s.TLSCryptKey))
+	}
+	return b.String(), nil
+}
+
+// TLSCryptArmor 把 hex 密钥转成 OpenVPN armor 文本（导出给 IKEv2/外部工具时用）。
+func TLSCryptArmor(hexKey string) string { return formatTLSCryptKey(hexKey) }

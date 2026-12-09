@@ -2,17 +2,21 @@ package api
 
 import (
 	"context"
+	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"net"
 	"net/http"
 	"net/netip"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/LynnLin-beep/FnVpn/internal/bundle"
 	"github.com/LynnLin-beep/FnVpn/internal/domain"
+	"github.com/LynnLin-beep/FnVpn/internal/driver/openvpn"
 	"github.com/LynnLin-beep/FnVpn/internal/driver/wireguard"
 	"github.com/LynnLin-beep/FnVpn/internal/pki"
 	"github.com/LynnLin-beep/FnVpn/internal/routing"
@@ -55,7 +59,9 @@ func peerView(p *domain.Peer) map[string]any {
 	return map[string]any{
 		"id": p.ID, "name": p.Name, "kind": p.Kind, "public_key": p.PublicKey,
 		"tunnel_ip": ip, "enabled": p.Enabled, "revoked": p.RevokedAt != nil,
-		"created_at": p.CreatedAt, "allowed_cidrs": prefixStrings(p.AllowedCIDRs),
+		// cert_serial 只对证书型协议（OpenVPN）有意义：吊销与审计都靠它定位证书。
+		"cert_serial": p.CertSerial,
+		"created_at":  p.CreatedAt, "allowed_cidrs": prefixStrings(p.AllowedCIDRs),
 	}
 }
 
@@ -130,9 +136,14 @@ func (s *Server) handleCreatePeer(w http.ResponseWriter, r *http.Request) {
 		WriteErr(w, http.StatusUnprocessableEntity, "ROLE_MISMATCH", "只有服务端实例可以新增对端", "")
 		return
 	}
+	// 协议分派：OpenVPN 对端是"签发一张客户端证书"，与 WireGuard 的密钥对模型不同。
+	if ovpn, ok := p.Spec.(domain.OpenVPNServerSpec); ok {
+		s.createOpenVPNPeer(w, r, p, ovpn)
+		return
+	}
 	spec, ok := p.Spec.(domain.WGServerSpec)
 	if !ok {
-		WriteErr(w, http.StatusUnprocessableEntity, "SPEC_INVALID", "实例规格不是 WireGuard 服务端", "")
+		WriteErr(w, http.StatusUnprocessableEntity, "SPEC_INVALID", "实例规格无法识别", "")
 		return
 	}
 	if s.d.Sealer == nil {
@@ -309,6 +320,176 @@ func (s *Server) handleCreatePeer(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// createOpenVPNPeer 创建 OpenVPN 对端：签发客户端证书 + 分配隧道地址 + 导出 .ovpn。
+//
+// 与 WireGuard 的差异（也是这里的全部复杂度）：
+//   - 凭据不是"密钥对"而是"CA 签发的一张证书"，因此需要 CA 私钥（只存在 profile spec 里）；
+//   - 证书序列号必须记下来（吊销与审计都要靠它定位到具体那张证书）；
+//   - 导出的 .ovpn 自包含（内联 ca/cert/key/tls-crypt），可扫码或下载。
+//
+// 私钥只在"创建这一次"离开控制面：库里存的是 Sealer 密文，响应里是唯一一次明文。
+func (s *Server) createOpenVPNPeer(w http.ResponseWriter, r *http.Request, p *domain.Profile, spec domain.OpenVPNServerSpec) {
+	ctx := r.Context()
+	var req struct {
+		Name     string `json:"name"`
+		Kind     string `json:"kind"`
+		Endpoint string `json:"endpoint"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&req); err != nil {
+		WriteErr(w, http.StatusBadRequest, "BAD_JSON", "请求体不是合法 JSON", "")
+		return
+	}
+	req.Name = strings.TrimSpace(req.Name)
+	if req.Name == "" {
+		WriteErr(w, http.StatusBadRequest, "NAME_REQUIRED", "请填写对端名称", "")
+		return
+	}
+	kind := domain.PeerDevice
+	if req.Kind != "" {
+		switch k := domain.PeerKind(req.Kind); k {
+		case domain.PeerDevice, domain.PeerSite, domain.PeerUser:
+			kind = k
+		default:
+			WriteErr(w, http.StatusUnprocessableEntity, "KIND_INVALID", "对端类型非法", "可选 device|site|user")
+			return
+		}
+	}
+	if s.d.Sealer == nil {
+		writeMappedErr(w, errSealerMissing, http.StatusInternalServerError, "INTERNAL", "创建对端失败")
+		return
+	}
+
+	ca, err := pki.LoadCA([]byte(spec.CACertPEM), []byte(spec.CAKeyPEM))
+	if err != nil {
+		writeMappedErr(w, err, http.StatusInternalServerError, "CA_INVALID", "实例的 CA 不可用")
+		return
+	}
+	peerID, err := newPeerID()
+	if err != nil {
+		WriteErr(w, http.StatusInternalServerError, "INTERNAL", "生成对端 ID 失败", "")
+		return
+	}
+	certPEM, keyPEM, err := ca.Issue(pki.IssueOptions{
+		CommonName: peerID, Validity: 2 * 365 * 24 * time.Hour,
+	})
+	if err != nil {
+		WriteErr(w, http.StatusInternalServerError, "INTERNAL", "签发客户端证书失败", "")
+		return
+	}
+	serial := ""
+	if blk, _ := pem.Decode(certPEM); blk != nil {
+		if c, err := x509.ParseCertificate(blk.Bytes); err == nil {
+			serial = c.SerialNumber.Text(16)
+		}
+	}
+
+	endpoint := strings.TrimSpace(req.Endpoint)
+	if endpoint == "" {
+		endpoint = peerEndpoint(r, spec.ListenPort)
+	}
+	host, port := splitEndpoint(endpoint, spec.ListenPort)
+	if host == "" {
+		WriteErr(w, http.StatusUnprocessableEntity, "ENDPOINT_REQUIRED",
+			"无法从请求推断对外地址", "请显式提供 endpoint（如 vpn.example.com:1194）")
+		return
+	}
+
+	creds, err := json.Marshal(map[string]string{"cert_pem": string(certPEM), "key_pem": string(keyPEM)})
+	if err != nil {
+		WriteErr(w, http.StatusInternalServerError, "INTERNAL", "编码凭据失败", "")
+		return
+	}
+	sealed, err := s.d.Sealer.Seal(creds)
+	if err != nil {
+		WriteErr(w, http.StatusInternalServerError, "INTERNAL", "封存凭据失败", "")
+		return
+	}
+
+	existing, err := s.d.Store.ListPeers(ctx, p.ID)
+	if err != nil {
+		writeMappedErr(w, err, http.StatusInternalServerError, "LOAD_FAILED", "读取对端失败")
+		return
+	}
+	used := map[netip.Addr]bool{spec.ServerAddr: true}
+	for _, e := range existing {
+		if e.TunnelIP.IsValid() {
+			used[e.TunnelIP] = true
+		}
+	}
+
+	peer := &domain.Peer{
+		ID: peerID, ProfileID: p.ID, Name: req.Name, Kind: kind,
+		Enabled: true, CreatedAt: s.d.Now().UTC(), CertSerial: serial,
+	}
+	ip, err := createPeerWithIPRetry(ctx,
+		func(int) (netip.Addr, error) { return nextTunnelIP(spec.Network, used) },
+		func(ip netip.Addr) error {
+			cp := *peer
+			cp.TunnelIP = ip
+			if err := s.d.Store.CreatePeer(ctx, &cp, nil); err != nil {
+				return err
+			}
+			return s.d.Store.SetPeerCredentials(ctx, cp.ID, serial, sealed)
+		})
+	if err != nil {
+		s.writePeerCreateErr(w, r, p.ID, peer.Name, err)
+		return
+	}
+	peer.TunnelIP = ip
+
+	ovpnText, err := openvpn.RenderClientOvpn(domain.OpenVPNClientSpec{
+		RemoteHost: host, RemotePort: port, Proto: spec.Proto, MTU: spec.MTU,
+		CACertPEM: spec.CACertPEM, ClientCertPEM: string(certPEM), ClientKeyPEM: string(keyPEM),
+		TLSCryptKey: spec.TLSCryptKey, RemoteCertTLS: true, DNS: spec.DNS,
+	})
+	if err != nil {
+		WriteErr(w, http.StatusInternalServerError, "INTERNAL", "渲染 .ovpn 失败", "")
+		return
+	}
+	// 二维码容量有限：内联了证书的 .ovpn 通常 3–5KB，超过单张二维码上限。
+	// 这种情况**不编造**二维码，而是明确告诉用户"请下载 .ovpn 文件"
+	// （静默丢掉二维码，用户会以为扫不出来是自己手机的问题）。
+	qrPNG, qrNote := []byte(nil), ""
+	if len(ovpnText) <= maxQRPayloadBytes {
+		qrPNG, err = bundle.QRPNG(ovpnText, peerQRSize)
+		if err != nil {
+			qrPNG, qrNote = nil, "二维码生成失败，请下载 .ovpn 文件"
+		}
+	} else {
+		qrNote = "配置过大（含证书），二维码不适用于 OpenVPN；请下载 .ovpn 文件"
+	}
+
+	_ = s.d.Store.AppendEvent(ctx, store.Event{Kind: "peer.added", ProfileID: p.ID, PeerID: peer.ID,
+		Message: "新增对端 " + peer.Name, Actor: s.clientIP(r)})
+	_ = s.d.Store.AppendEvent(ctx, store.Event{Kind: "peer.key_exported", Severity: "audit",
+		ProfileID: p.ID, PeerID: peer.ID, Actor: s.clientIP(r),
+		Message: "导出对端 " + peer.Name + " 的 .ovpn（一次性）",
+		Detail:  "endpoint=" + endpoint + " serial=" + serial})
+
+	WriteJSON(w, http.StatusCreated, map[string]any{
+		"id": peer.ID, "name": peer.Name, "kind": peer.Kind, "tunnel_ip": ip.String(),
+		"cert_serial": serial, "endpoint": endpoint,
+		"config_text": ovpnText,
+		"qr_png":      qrDataURL(qrPNG),
+		"qr_note":     qrNote,
+	})
+}
+
+// splitEndpoint 把 "host:port" 拆开；只有 host 时用默认端口补齐。
+func splitEndpoint(endpoint string, defaultPort int) (string, int) {
+	endpoint = strings.TrimSpace(endpoint)
+	if endpoint == "" {
+		return "", 0
+	}
+	if h, ps, err := net.SplitHostPort(endpoint); err == nil {
+		if n, err := strconv.Atoi(ps); err == nil && n > 0 && n <= 65535 {
+			return h, n
+		}
+		return h, defaultPort
+	}
+	return endpoint, defaultPort
+}
+
 // pickPeerIP 选中该实例下一个可用隧道地址。
 //
 // 它只做"读现有对端 + 挑一个没用的地址"：真正的独占性由
@@ -471,4 +652,16 @@ func (s *Server) siteConflictForNewPeer(ctx context.Context, candidate domain.Pe
 	}
 	peers = append(peers, candidate)
 	return routing.SiteConflictIssues(peers, s.localCIDRs(ctx))
+}
+
+// maxQRPayloadBytes 是单张二维码能容纳的近似上限（约 2.9KB 为二进制上限，
+// 这里留出保守余量）。超过它就不该再尝试生成二维码。
+const maxQRPayloadBytes = 2000
+
+// qrDataURL 把 PNG 包成 data URL；空 PNG 返回空串（表示"本次没有二维码"）。
+func qrDataURL(png []byte) string {
+	if len(png) == 0 {
+		return ""
+	}
+	return "data:image/png;base64," + base64.StdEncoding.EncodeToString(png)
 }

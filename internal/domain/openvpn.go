@@ -26,6 +26,9 @@ type OpenVPNServerSpec struct {
 	Keepalive       int    `json:"keepalive,omitempty"`
 
 	// 证书与密钥（PEM / tls-crypt 原文）。只经渲染写盘，绝不进日志与 API 响应。
+	// CAKeyPEM 是 CA 私钥：**必须**随 spec 加密保存在库里，否则无法再签发对端证书。
+	// 它绝不出现在 Plan 的 Files 里（CA 私钥不落盘），也不进日志与 API 响应。
+	CAKeyPEM      string `json:"ca_key_pem"`
 	CACertPEM     string `json:"ca_cert_pem"`
 	ServerCertPEM string `json:"server_cert_pem"`
 	ServerKeyPEM  string `json:"server_key_pem"`
@@ -57,6 +60,9 @@ func (s OpenVPNServerSpec) Validate() []Issue {
 	if s.MTU != 0 && (s.MTU < 576 || s.MTU > 1600) {
 		iss = append(iss, errIssue("mtu", "MTU_RANGE", "MTU 必须在 576-1600", "默认 1500"))
 	}
+	if !pemBlockRe.MatchString(s.CAKeyPEM) {
+		iss = append(iss, errIssue("ca_key_pem", "KEY_MISSING", "缺少 CA 私钥", "创建实例时会自动生成"))
+	}
 	if !pemBlockRe.MatchString(s.CACertPEM) {
 		iss = append(iss, errIssue("ca_cert_pem", "CERT_MISSING", "缺少 CA 证书", "创建实例时会自动生成"))
 	}
@@ -79,6 +85,7 @@ type OpenVPNClientSpec struct {
 	Proto      string `json:"proto"`
 	MTU        int    `json:"mtu,omitempty"`
 	// 客户端侧地址由服务端分配（topology subnet + pull），因此这里不写死。
+	// 客户端**不持有** CA 私钥：它只带自己的证书与 CA 证书。
 	CACertPEM     string `json:"ca_cert_pem"`
 	ClientCertPEM string `json:"client_cert_pem"`
 	ClientKeyPEM  string `json:"client_key_pem"`

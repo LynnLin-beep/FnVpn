@@ -103,3 +103,33 @@ func parseCert(t *testing.T, pemBytes []byte) *x509.Certificate {
 	}
 	return c
 }
+
+// 从 PEM 恢复的 CA 必须能继续签发（否则"实例建好后再加对端"这条路就断了）。
+func TestLoadCAStillSigns(t *testing.T) {
+	ca, err := NewCA("FnVPN Test CA", time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := LoadCA(ca.CertPEM, ca.KeyPEM)
+	if err != nil {
+		t.Fatalf("LoadCA: %v", err)
+	}
+	certPEM, keyPEM, err := loaded.Issue(IssueOptions{CommonName: "peer-x", Validity: time.Hour})
+	if err != nil {
+		t.Fatalf("Issue with loaded CA: %v", err)
+	}
+	if len(certPEM) == 0 || len(keyPEM) == 0 {
+		t.Fatal("必须返回证书与私钥")
+	}
+	pool := x509.NewCertPool()
+	pool.AppendCertsFromPEM(ca.CertPEM)
+	if _, err := parseCert(t, certPEM).Verify(x509.VerifyOptions{
+		Roots: pool, KeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
+	}); err != nil {
+		t.Fatalf("恢复的 CA 签出的证书必须能验链: %v", err)
+	}
+	// 坏的 CA 私钥必须报错，而不是悄悄生成新 CA。
+	if _, err := LoadCA(ca.CertPEM, []byte("bogus")); err == nil {
+		t.Fatal("非法 CA 私钥必须报错")
+	}
+}

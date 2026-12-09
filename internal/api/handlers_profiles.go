@@ -359,6 +359,7 @@ func (s *Server) openVPNSpecFromReq(role domain.Role, raw json.RawMessage, prevC
 		Cipher          string   `json:"cipher"`
 		Keepalive       int      `json:"keepalive"`
 		Proto           string   `json:"proto"`
+		CAKeyPEM        string   `json:"ca_key_pem"`
 		CACertPEM       string   `json:"ca_cert_pem"`
 		ServerCertPEM   string   `json:"server_cert_pem"`
 		ServerKeyPEM    string   `json:"server_key_pem"`
@@ -420,14 +421,14 @@ func (s *Server) openVPNSpecFromReq(role domain.Role, raw json.RawMessage, prevC
 		proto = "udp"
 	}
 
-	caCert, srvCert, srvKey, tlsKey := sp.CACertPEM, sp.ServerCertPEM, sp.ServerKeyPEM, sp.TLSCryptKey
+	caKey, caCert, srvCert, srvKey, tlsKey := sp.CAKeyPEM, sp.CACertPEM, sp.ServerCertPEM, sp.ServerKeyPEM, sp.TLSCryptKey
 	// prevCerts 是上一代 spec 的 JSON（见 privateKeyOf 的 OpenVPN 分支）。
-	if caCert == "" || srvCert == "" || srvKey == "" || tlsKey == "" {
+	if caKey == "" || caCert == "" || srvCert == "" || srvKey == "" || tlsKey == "" {
 		if prev, ok := decodeOpenVPNCerts(prevCerts); ok {
-			caCert, srvCert, srvKey, tlsKey = prev[0], prev[1], prev[2], prev[3]
+			caKey, caCert, srvCert, srvKey, tlsKey = prev[0], prev[1], prev[2], prev[3], prev[4]
 		}
 	}
-	if caCert == "" || srvCert == "" || srvKey == "" || tlsKey == "" {
+	if caKey == "" || caCert == "" || srvCert == "" || srvKey == "" || tlsKey == "" {
 		ca, err := pki.NewCA("FnVPN CA", 10*365*24*time.Hour)
 		if err != nil {
 			return nil, err
@@ -447,20 +448,20 @@ func (s *Server) openVPNSpecFromReq(role domain.Role, raw json.RawMessage, prevC
 		if err != nil {
 			return nil, err
 		}
-		caCert, srvCert, srvKey, tlsKey = string(ca.CertPEM), string(cert), string(key), hex.EncodeToString(rawKey)
+		caKey, caCert, srvCert, srvKey, tlsKey = string(ca.KeyPEM), string(ca.CertPEM), string(cert), string(key), hex.EncodeToString(rawKey)
 	}
 
 	return domain.OpenVPNServerSpec{
 		ListenPort: port, Proto: proto, Network: network, ServerAddr: serverAddr,
 		MTU: sp.MTU, DNS: dns, PushRoutes: push, RedirectGateway: sp.RedirectGateway,
 		Cipher: sp.Cipher, Keepalive: sp.Keepalive,
-		CACertPEM: caCert, ServerCertPEM: srvCert, ServerKeyPEM: srvKey, TLSCryptKey: tlsKey,
+		CAKeyPEM: caKey, CACertPEM: caCert, ServerCertPEM: srvCert, ServerKeyPEM: srvKey, TLSCryptKey: tlsKey,
 	}, nil
 }
 
 // decodeOpenVPNCerts 从上一代 spec 的 JSON 里取回四件证书材料。
-func decodeOpenVPNCerts(blob string) ([4]string, bool) {
-	var out [4]string
+func decodeOpenVPNCerts(blob string) ([5]string, bool) {
+	var out [5]string
 	if strings.TrimSpace(blob) == "" {
 		return out, false
 	}
@@ -468,7 +469,7 @@ func decodeOpenVPNCerts(blob string) ([4]string, bool) {
 	if err := json.Unmarshal([]byte(blob), &prev); err != nil {
 		return out, false
 	}
-	out = [4]string{prev.CACertPEM, prev.ServerCertPEM, prev.ServerKeyPEM, prev.TLSCryptKey}
+	out = [5]string{prev.CAKeyPEM, prev.CACertPEM, prev.ServerCertPEM, prev.ServerKeyPEM, prev.TLSCryptKey}
 	return out, out[0] != ""
 }
 
@@ -845,8 +846,9 @@ func privateKeyOf(sp domain.Spec) string {
 		return v.PrivateKey
 	case domain.OpenVPNServerSpec:
 		blob, err := json.Marshal(map[string]string{
-			"ca_cert_pem": v.CACertPEM, "server_cert_pem": v.ServerCertPEM,
-			"server_key_pem": v.ServerKeyPEM, "tls_crypt_key": v.TLSCryptKey,
+			"ca_key_pem": v.CAKeyPEM, "ca_cert_pem": v.CACertPEM,
+			"server_cert_pem": v.ServerCertPEM,
+			"server_key_pem":  v.ServerKeyPEM, "tls_crypt_key": v.TLSCryptKey,
 		})
 		if err != nil {
 			return ""

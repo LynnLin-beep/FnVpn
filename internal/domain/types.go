@@ -84,6 +84,9 @@ type Peer struct {
 	QuotaBytes   int64
 	RevokedAt    *time.Time
 	CreatedAt    time.Time
+	// CertSerial 是证书型协议（OpenVPN/IKEv2）的对端证书序列号（十六进制）。
+	// 吊销/审计都靠它定位到具体那张证书；WireGuard 对端为空。
+	CertSerial string
 }
 
 // specEnvelope 让 store 层在不知道具体协议类型时也能反序列化。

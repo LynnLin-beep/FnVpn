@@ -11,7 +11,9 @@ import (
 	"github.com/LynnLin-beep/FnVpn/internal/domain"
 )
 
-const peerColumns = `id,profile_id,name,kind,pubkey,preshared_key_enc,tunnel_ip,allowed_cidrs,quota_bytes,enabled,revoked_at,created_at`
+// peerColumns 与 peers 表列一一对应。cert_serial/cred_enc 供 OpenVPN 这类
+// "证书型协议"使用（WireGuard 对端这两列为空）。
+const peerColumns = `id,profile_id,name,kind,pubkey,preshared_key_enc,tunnel_ip,allowed_cidrs,cert_serial,cred_enc,quota_bytes,enabled,revoked_at,created_at`
 
 // peerRow 是 peers 表的扫描中转：tunnel_ip / allowed_cidrs 以文本存储，读时再解析。
 type peerRow struct {
@@ -23,6 +25,8 @@ type peerRow struct {
 	PSKEnc       []byte
 	TunnelIP     string
 	AllowedCIDRs string
+	CertSerial   string
+	CredEnc      []byte
 	QuotaBytes   int64
 	Enabled      int
 	RevokedAt    sql.NullInt64
@@ -47,6 +51,7 @@ func (r peerRow) toPeer() *domain.Peer {
 			p.AllowedCIDRs = cidrs
 		}
 	}
+	p.CertSerial = r.CertSerial
 	if r.RevokedAt.Valid {
 		ts := time.Unix(r.RevokedAt.Int64, 0)
 		p.RevokedAt = &ts
@@ -120,7 +125,7 @@ func (s *Store) ListPeers(ctx context.Context, profileID string) ([]*domain.Peer
 	for rows.Next() {
 		var r peerRow
 		if err := rows.Scan(&r.ID, &r.ProfileID, &r.Name, &r.Kind, &r.Pubkey, &r.PSKEnc, &r.TunnelIP, &r.AllowedCIDRs,
-			&r.QuotaBytes, &r.Enabled, &r.RevokedAt, &r.CreatedAt); err != nil {
+			&r.CertSerial, &r.CredEnc, &r.QuotaBytes, &r.Enabled, &r.RevokedAt, &r.CreatedAt); err != nil {
 			return nil, err
 		}
 		out = append(out, r.toPeer())
@@ -133,7 +138,7 @@ func (s *Store) GetPeer(ctx context.Context, profileID, peerID string) (*domain.
 	row := s.db.QueryRowContext(ctx, `SELECT `+peerColumns+` FROM peers WHERE id=? AND profile_id=?`, peerID, profileID)
 	var r peerRow
 	err := row.Scan(&r.ID, &r.ProfileID, &r.Name, &r.Kind, &r.Pubkey, &r.PSKEnc, &r.TunnelIP, &r.AllowedCIDRs,
-		&r.QuotaBytes, &r.Enabled, &r.RevokedAt, &r.CreatedAt)
+		&r.CertSerial, &r.CredEnc, &r.QuotaBytes, &r.Enabled, &r.RevokedAt, &r.CreatedAt)
 	if err == sql.ErrNoRows {
 		return nil, nil, ErrNotFound
 	}
@@ -182,4 +187,38 @@ func nullIfEmpty(b []byte) any {
 		return nil
 	}
 	return b
+}
+
+// SetPeerCredentials 保存对端的加密凭据（OpenVPN 客户端证书+私钥）与证书序列号。
+//
+// 只接受 Sealer 产出的密文：本层不做加密（与 profiles.spec_enc 同一约定）。
+// WireGuard 对端不需要凭据，这两列留空即可。
+func (s *Store) SetPeerCredentials(ctx context.Context, peerID, certSerial string, sealed []byte) error {
+	res, err := s.db.ExecContext(ctx,
+		`UPDATE peers SET cert_serial=?, cred_enc=? WHERE id=?`, certSerial, sealed, peerID)
+	if err != nil {
+		return fmt.Errorf("store: set peer credentials %s: %w", peerID, err)
+	}
+	if n, err := res.RowsAffected(); err != nil {
+		return err
+	} else if n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// GetPeerCredentials 读回凭据密文与证书序列号。
+//
+// 返回的 sealed 仍是密文：调用方自行 Sealer.Open。这样"私钥只在需要时解封"
+// 这条边界不会被 store 层打破。
+func (s *Store) GetPeerCredentials(ctx context.Context, peerID string) (certSerial string, sealed []byte, err error) {
+	row := s.db.QueryRowContext(ctx,
+		`SELECT cert_serial, cred_enc FROM peers WHERE id=?`, peerID)
+	if err := row.Scan(&certSerial, &sealed); err != nil {
+		if err == sql.ErrNoRows {
+			return "", nil, ErrNotFound
+		}
+		return "", nil, err
+	}
+	return certSerial, sealed, nil
 }

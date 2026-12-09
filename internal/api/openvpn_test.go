@@ -140,3 +140,70 @@ func TestBearerTokenAuthenticatesWithoutCookie(t *testing.T) {
 		t.Fatalf("坏令牌必须 401，实际 %d", bad.Code)
 	}
 }
+
+// OpenVPN 对端：创建即签发客户端证书 + 分配隧道地址 + 返回自包含 .ovpn 与二维码。
+func TestCreateOpenVPNPeerIssuesCertAndOvpn(t *testing.T) {
+	srv, _ := newTestServer(t, "pw-123456")
+	h := srv.Handler()
+	c, csrf := loginOK(t, h, "pw-123456")
+	hdr := authHdr(c.String(), csrf)
+
+	rec := doJSON(t, h, "POST", "/api/v1/profiles", map[string]any{
+		"name": "家里 OpenVPN", "protocol": "openvpn", "role": "server",
+		"spec": map[string]any{"listen_port": 1194, "network": "10.9.0.0/24"},
+	}, hdr)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("create profile: %d %s", rec.Code, rec.Body.String())
+	}
+	var prof struct {
+		ID string `json:"id"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &prof); err != nil || prof.ID == "" {
+		t.Fatalf("bad profile body: %s", rec.Body.String())
+	}
+
+	rec = doJSON(t, h, "POST", "/api/v1/profiles/"+prof.ID+"/peers",
+		map[string]string{"name": "我的手机", "endpoint": "vpn.example.com:1194"}, hdr)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("create peer: %d %s", rec.Code, rec.Body.String())
+	}
+	var peer struct {
+		ID         string `json:"id"`
+		TunnelIP   string `json:"tunnel_ip"`
+		CertSerial string `json:"cert_serial"`
+		ConfigText string `json:"config_text"`
+		QRPNG      string `json:"qr_png"`
+		QRNote     string `json:"qr_note"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &peer); err != nil {
+		t.Fatalf("body: %s", rec.Body.String())
+	}
+	if peer.TunnelIP == "" || !strings.HasPrefix(peer.TunnelIP, "10.9.0.") {
+		t.Fatalf("隧道地址应在实例网段内，实际 %q", peer.TunnelIP)
+	}
+	if peer.TunnelIP == "10.9.0.1" {
+		t.Fatal("不能把服务端地址分给客户端")
+	}
+	if peer.CertSerial == "" {
+		t.Fatal("必须返回证书序列号（吊销/审计要用）")
+	}
+	for _, want := range []string{"<ca>", "<cert>", "<key>", "<tls-crypt>", "remote vpn.example.com 1194"} {
+		if !strings.Contains(peer.ConfigText, want) {
+			t.Fatalf(".ovpn 缺少 %q", want)
+		}
+	}
+	// 内联证书的 .ovpn 通常超过二维码容量：要么给二维码，要么给明确的原因，
+	// 绝不能静默返回空串（否则用户以为手机扫不出来）。
+	if peer.QRPNG == "" && peer.QRNote == "" {
+		t.Fatal("没有二维码时必须给出原因（qr_note）")
+	}
+	if peer.QRPNG != "" && !strings.HasPrefix(peer.QRPNG, "data:image/png;base64,") {
+		t.Fatalf("二维码格式不对: %.32s", peer.QRPNG)
+	}
+
+	// 对端列表里该对端应带 cert_serial（说明凭据真的落库了）。
+	rec = doJSON(t, h, "GET", "/api/v1/profiles/"+prof.ID+"/peers", nil, hdr)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), peer.CertSerial) {
+		t.Fatalf("对端列表应包含证书序列号: %d %s", rec.Code, rec.Body.String())
+	}
+}

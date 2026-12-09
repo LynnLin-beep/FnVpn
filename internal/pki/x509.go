@@ -157,3 +157,27 @@ func randomSerial() (*big.Int, error) {
 	}
 	return n, nil
 }
+
+// LoadCA 从 PEM 恢复 CA（用于"创建实例时生成一次、之后每次签发对端证书"）。
+//
+// 私钥只接受 EC PRIVATE KEY（与 NewCA 的产物一致）；解析失败一律报错，
+// 绝不退回"自签一张新 CA"——那会让已发出的客户端证书全部失效且毫无提示。
+func LoadCA(certPEM, keyPEM []byte) (*CA, error) {
+	cb, _ := pem.Decode(certPEM)
+	if cb == nil {
+		return nil, errors.New("pki: CA 证书不是合法 PEM")
+	}
+	cert, err := x509.ParseCertificate(cb.Bytes)
+	if err != nil {
+		return nil, fmt.Errorf("pki: 解析 CA 证书失败: %w", err)
+	}
+	kb, _ := pem.Decode(keyPEM)
+	if kb == nil {
+		return nil, errors.New("pki: CA 私钥不是合法 PEM")
+	}
+	key, err := x509.ParseECPrivateKey(kb.Bytes)
+	if err != nil {
+		return nil, fmt.Errorf("pki: 解析 CA 私钥失败: %w", err)
+	}
+	return &CA{Cert: cert, Key: key, CertPEM: certPEM, KeyPEM: keyPEM}, nil
+}

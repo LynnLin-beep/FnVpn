@@ -19,6 +19,7 @@ func serverSpec() domain.OpenVPNServerSpec {
 		MTU:           1500,
 		DNS:           []netip.Addr{netip.MustParseAddr("1.1.1.1")},
 		PushRoutes:    []netip.Prefix{netip.MustParsePrefix("192.168.1.0/24")},
+		CAKeyPEM:      "-----BEGIN EC PRIVATE KEY-----\nCAKEY\n-----END EC PRIVATE KEY-----\n",
 		CACertPEM:     "-----BEGIN CERTIFICATE-----\nCA\n-----END CERTIFICATE-----\n",
 		ServerCertPEM: "-----BEGIN CERTIFICATE-----\nSRV\n-----END CERTIFICATE-----\n",
 		ServerKeyPEM:  "-----BEGIN EC PRIVATE KEY-----\nKEY\n-----END EC PRIVATE KEY-----\n",
@@ -177,5 +178,31 @@ func TestDownCommandsRejectsBadID(t *testing.T) {
 	d := &ovpnDriver{}
 	if got := d.DownCommands(domain.Profile{ID: "x"}); got != nil {
 		t.Fatalf("非法 ID 应返回 nil，实际 %v", got)
+	}
+}
+
+// .ovpn 必须自包含：ca/cert/key/tls-crypt 全部内联，导入即用。
+func TestRenderClientOvpnIsSelfContained(t *testing.T) {
+	s := domain.OpenVPNClientSpec{
+		RemoteHost: "vpn.example.com", RemotePort: 1194, Proto: "udp",
+		CACertPEM:     "-----BEGIN CERTIFICATE-----\nCA\n-----END CERTIFICATE-----\n",
+		ClientCertPEM: "-----BEGIN CERTIFICATE-----\nCLI\n-----END CERTIFICATE-----\n",
+		ClientKeyPEM:  "-----BEGIN EC PRIVATE KEY-----\nKEY\n-----END EC PRIVATE KEY-----\n",
+		TLSCryptKey:   strings.Repeat("ef", 256),
+		RemoteCertTLS: true,
+	}
+	out, err := RenderClientOvpn(s)
+	if err != nil {
+		t.Fatalf("render: %v", err)
+	}
+	for _, want := range []string{"<ca>", "</ca>", "<cert>", "<key>", "<tls-crypt>",
+		"remote vpn.example.com 1194", "remote-cert-tls server", "proto udp"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf(".ovpn 缺少 %q:\n%s", want, out)
+		}
+	}
+	// 校验阶段必须拦住缺 CA 的规格（否则导出的是一份连不上的配置）。
+	if _, err := RenderClientOvpn(domain.OpenVPNClientSpec{RemoteHost: "x", RemotePort: 1, Proto: "udp"}); err == nil {
+		t.Fatal("缺 CA 必须报错")
 	}
 }
