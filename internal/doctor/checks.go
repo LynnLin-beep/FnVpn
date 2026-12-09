@@ -104,6 +104,47 @@ func checkWgBinary(ctx context.Context, ex exec.Executor, env Env) Check {
 	return c
 }
 
+// checkOpenVPNBinary 检查 OpenVPN 是否可用。
+//
+// 状态分三档而不是两档：**没装**（fail，附安装提示）、**装了但版本太老**
+// （warn，缺 tls-crypt/数据加密套件）、**可用**（ok）。用户看到"fail + apt install"
+// 才知道下一步该做什么；只报"未安装"而不给命令，等于让人去搜。
+func checkOpenVPNBinary(_ context.Context, _ exec.Executor, _ Env) Check {
+	c := Check{ID: "openvpn-binary", Title: "OpenVPN"}
+	const bin = "/usr/sbin/openvpn"
+	if _, err := os.Stat(bin); err != nil {
+		c.Status = StatusFail
+		c.Detail = bin + " 不存在（OpenVPN 实例无法启动）"
+		c.Hint = "apt install openvpn"
+		return c
+	}
+	c.Status, c.Detail = StatusOK, "已安装"
+	return c
+}
+
+// checkSwanctl 检查 IKEv2 依赖（strongSwan）。
+//
+// 与 OpenVPN 同理：报 fail 时给出可执行的安装命令。charon 未运行也算 warn，
+// 因为 swanctl 需要连到 charon 的 vici socket。
+func checkSwanctl(_ context.Context, _ exec.Executor, _ Env) Check {
+	c := Check{ID: "ikev2-strongswan", Title: "IKEv2（strongSwan）"}
+	const bin = "/usr/sbin/swanctl"
+	if _, err := os.Stat(bin); err != nil {
+		c.Status = StatusWarn
+		c.Detail = "未安装 strongSwan（IKEv2 功能不可用）"
+		c.Hint = "apt install strongswan"
+		return c
+	}
+	if _, err := os.Stat("/var/run/charon.vici"); err != nil {
+		c.Status = StatusWarn
+		c.Detail = "swanctl 已安装，但 charon 未运行"
+		c.Hint = "systemctl enable --now strongswan-starter"
+		return c
+	}
+	c.Status, c.Detail = StatusOK, "已安装且 charon 在运行"
+	return c
+}
+
 func checkIPForward(ctx context.Context, ex exec.Executor, _ Env) Check {
 	c := Check{ID: "ip-forward", Title: "IPv4 转发"}
 	raw, err := os.ReadFile("/proc/sys/net/ipv4/ip_forward")

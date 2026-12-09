@@ -57,6 +57,8 @@ var checks = []checkFn{
 	checkWireGuardModule,
 	checkTun,
 	checkWgBinary,
+	checkOpenVPNBinary,
+	checkSwanctl,
 	checkIPForward,
 	checkNftBackend,
 	checkPorts,

@@ -11,6 +11,7 @@ import (
 	"net/netip"
 	"regexp"
 	"strings"
+	"time"
 
 	"github.com/LynnLin-beep/FnVpn/internal/control"
 	"github.com/LynnLin-beep/FnVpn/internal/domain"
@@ -191,8 +192,11 @@ type createProfileReq struct {
 //   - **缺私钥就现生成**（仅服务端）：用户不该被迫先跑 `fnosvpn genkey`。生成的私钥
 //     只经 EncodeSpec→Sealer 落库，永不回显。
 func (s *Server) specFromReq(protocol, role string, raw json.RawMessage, keepPrivateKey string) (domain.Spec, error) {
+	if protocol == string(domain.ProtoOpenVPN) {
+		return s.openVPNSpecFromReq(domain.Role(role), raw, keepPrivateKey)
+	}
 	if protocol != string(domain.ProtoWireGuard) {
-		return nil, errors.New("P1 仅支持 wireguard")
+		return nil, fmt.Errorf("暂不支持协议 %q（当前支持 wireguard / openvpn）", protocol)
 	}
 	switch domain.Role(role) {
 	case domain.RoleServer:
@@ -335,6 +339,137 @@ func (s *Server) handleValidateProfile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeIssues(w, http.StatusOK, spec.Validate())
+}
+
+// openVPNSpecFromReq 构造 OpenVPN 规格。
+//
+// 证书材料只在"第一次创建"时生成：PATCH 时沿用原 spec 里的 CA/服务端证书/tls-crypt，
+// 否则每次改端口都会换 CA —— 已发出去的 .ovpn 全部失效，用户端表现是
+// "TLS handshake failed"，极难归因。因此 keepPrivateKey 在这里承载的是
+// 上一代 spec 的证书材料（不是 WG 的私钥）。
+func (s *Server) openVPNSpecFromReq(role domain.Role, raw json.RawMessage, prevCerts string) (domain.Spec, error) {
+	var sp struct {
+		ListenPort      int      `json:"listen_port"`
+		Network         string   `json:"network"`
+		ServerAddr      string   `json:"server_addr"`
+		MTU             int      `json:"mtu"`
+		DNS             []string `json:"dns"`
+		PushRoutes      []string `json:"push_routes"`
+		RedirectGateway bool     `json:"redirect_gateway"`
+		Cipher          string   `json:"cipher"`
+		Keepalive       int      `json:"keepalive"`
+		Proto           string   `json:"proto"`
+		CACertPEM       string   `json:"ca_cert_pem"`
+		ServerCertPEM   string   `json:"server_cert_pem"`
+		ServerKeyPEM    string   `json:"server_key_pem"`
+		TLSCryptKey     string   `json:"tls_crypt_key"`
+	}
+	if len(raw) > 0 {
+		if err := json.Unmarshal(raw, &sp); err != nil {
+			return nil, err
+		}
+	}
+	if role != domain.RoleServer {
+		return nil, errors.New("OpenVPN 客户端角色的图形化创建尚未开放（可用导入 .ovpn）")
+	}
+
+	port := sp.ListenPort
+	if port == 0 {
+		port = 1194
+	}
+	network := domain.OpenVPNDefaultNetwork()
+	if strings.TrimSpace(sp.Network) != "" {
+		p, err := parseOptionalPrefix(sp.Network)
+		if err != nil {
+			return nil, fmt.Errorf("network: %w", err)
+		}
+		if p.IsValid() {
+			network = p
+		}
+	}
+	serverAddr := domain.OpenVPNDefaultServerAddr()
+	if strings.TrimSpace(sp.ServerAddr) != "" {
+		a, err := netip.ParseAddr(strings.TrimSpace(sp.ServerAddr))
+		if err != nil {
+			return nil, fmt.Errorf("server_addr: %w", err)
+		}
+		serverAddr = a
+	} else if network.IsValid() {
+		// 默认取网段第一个可用地址（.1）。
+		a := network.Masked().Addr()
+		serverAddr = a.Next()
+	}
+	dns, err := parseOptionalAddrs(sp.DNS)
+	if err != nil {
+		return nil, fmt.Errorf("dns: %w", err)
+	}
+	var push []netip.Prefix
+	for _, r := range sp.PushRoutes {
+		r = strings.TrimSpace(r)
+		if r == "" {
+			continue
+		}
+		pf, err := netip.ParsePrefix(r)
+		if err != nil {
+			return nil, fmt.Errorf("push_routes: %w", err)
+		}
+		push = append(push, pf)
+	}
+	proto := strings.TrimSpace(sp.Proto)
+	if proto == "" {
+		proto = "udp"
+	}
+
+	caCert, srvCert, srvKey, tlsKey := sp.CACertPEM, sp.ServerCertPEM, sp.ServerKeyPEM, sp.TLSCryptKey
+	// prevCerts 是上一代 spec 的 JSON（见 privateKeyOf 的 OpenVPN 分支）。
+	if caCert == "" || srvCert == "" || srvKey == "" || tlsKey == "" {
+		if prev, ok := decodeOpenVPNCerts(prevCerts); ok {
+			caCert, srvCert, srvKey, tlsKey = prev[0], prev[1], prev[2], prev[3]
+		}
+	}
+	if caCert == "" || srvCert == "" || srvKey == "" || tlsKey == "" {
+		ca, err := pki.NewCA("FnVPN CA", 10*365*24*time.Hour)
+		if err != nil {
+			return nil, err
+		}
+		var srvSAN []netip.Addr
+		if serverAddr.IsValid() {
+			srvSAN = append(srvSAN, serverAddr)
+		}
+		cert, key, err := ca.Issue(pki.IssueOptions{
+			CommonName: "FnVPN", Server: true, DNS: []string{"localhost"},
+			IPs: srvSAN, Validity: 10 * 365 * 24 * time.Hour,
+		})
+		if err != nil {
+			return nil, err
+		}
+		rawKey, err := pki.NewTLSCryptKey()
+		if err != nil {
+			return nil, err
+		}
+		caCert, srvCert, srvKey, tlsKey = string(ca.CertPEM), string(cert), string(key), hex.EncodeToString(rawKey)
+	}
+
+	return domain.OpenVPNServerSpec{
+		ListenPort: port, Proto: proto, Network: network, ServerAddr: serverAddr,
+		MTU: sp.MTU, DNS: dns, PushRoutes: push, RedirectGateway: sp.RedirectGateway,
+		Cipher: sp.Cipher, Keepalive: sp.Keepalive,
+		CACertPEM: caCert, ServerCertPEM: srvCert, ServerKeyPEM: srvKey, TLSCryptKey: tlsKey,
+	}, nil
+}
+
+// decodeOpenVPNCerts 从上一代 spec 的 JSON 里取回四件证书材料。
+func decodeOpenVPNCerts(blob string) ([4]string, bool) {
+	var out [4]string
+	if strings.TrimSpace(blob) == "" {
+		return out, false
+	}
+	var prev domain.OpenVPNServerSpec
+	if err := json.Unmarshal([]byte(blob), &prev); err != nil {
+		return out, false
+	}
+	out = [4]string{prev.CACertPEM, prev.ServerCertPEM, prev.ServerKeyPEM, prev.TLSCryptKey}
+	return out, out[0] != ""
 }
 
 func (s *Server) handleCreateProfile(w http.ResponseWriter, r *http.Request) {
@@ -696,12 +831,27 @@ func (s *Server) handleGetProfile(w http.ResponseWriter, r *http.Request) {
 }
 
 // privateKeyOf 取出规格里的私钥（只在本进程内用于"沿用旧钥"，绝不外传）。
+// privateKeyOf 返回"PATCH 时必须沿用、绝不能重新生成"的材料。
+//
+//   - WireGuard：私钥（换钥 = 所有对端掉线）；
+//   - OpenVPN server：CA/服务端证书/私钥/tls-crypt（换 CA = 所有已发 .ovpn 失效）。
+//
+// OpenVPN 的四件材料装成 JSON 字符串随 keepPrivateKey 传递，避免再加一个参数。
 func privateKeyOf(sp domain.Spec) string {
 	switch v := sp.(type) {
 	case domain.WGServerSpec:
 		return v.PrivateKey
 	case domain.WGClientSpec:
 		return v.PrivateKey
+	case domain.OpenVPNServerSpec:
+		blob, err := json.Marshal(map[string]string{
+			"ca_cert_pem": v.CACertPEM, "server_cert_pem": v.ServerCertPEM,
+			"server_key_pem": v.ServerKeyPEM, "tls_crypt_key": v.TLSCryptKey,
+		})
+		if err != nil {
+			return ""
+		}
+		return string(blob)
 	}
 	return ""
 }
