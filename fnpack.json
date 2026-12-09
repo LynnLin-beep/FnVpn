@@ -34,20 +34,20 @@
       "is_docker": false,
       "service_port": "8099",
       "releases": {
-        "0.8.1": {
-          "changelog": "修复首次登录报 404 not_found：网关把应用挂在无尾斜杠路径时前端算错 API 基址，请求打到未代理的前缀；同时探测失败不再静默回退登录页，改为可诊断提示（含页面路径与实际请求基址）。",
-          "updated_at": "2026-12-10T01:35:00+08:00",
+        "0.8.2": {
+          "changelog": "口令以库为准（CLI 重置后立刻生效，无需重启）；改口令不再顺手创建无用会话；网关回环转发时按 X-Forwarded-For 区分客户端身份（避免所有人共享一个失败计数被连带锁定）。",
+          "updated_at": "2026-12-10T01:45:00+08:00",
           "os_min_version": "0.9.27",
           "packages": {
             "x86": {
-              "download_url": "./fnosvpn/fpk/fnosvpn_v0.8.1_amd64.fpk",
-              "sha256": "1cc98c0da616c2742b18ce4e7ca700d79529ecedf9aeffc19cdc8b14a6030114",
-              "size": 5083198
+              "download_url": "./fnosvpn/fpk/fnosvpn_v0.8.2_amd64.fpk",
+              "sha256": "4e306c7fb4c05960ad88dbd744b8066b3c356692c8e1ffd83327a7174377c9f6",
+              "size": 5085737
             },
             "arm": {
-              "download_url": "./fnosvpn/fpk/fnosvpn_v0.8.1_arm64.fpk",
-              "sha256": "8d2a3bd78bbd4104d4cb1e93a32f419de6f16eb8ba6552bb3c787d7157c3d3ed",
-              "size": 4683332
+              "download_url": "./fnosvpn/fpk/fnosvpn_v0.8.2_arm64.fpk",
+              "sha256": "fa9775c18b07d93d071bfa965cb7f7f26ae1462b13d43b2f8dcc6c87cfedf08a",
+              "size": 4683281
             }
           }
         }

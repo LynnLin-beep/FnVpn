@@ -193,18 +193,28 @@ func (rl *rateLimiter) evictOldestLocked() {
 // 无条件采信等于让攻击者每次请求换一个"IP"，5 次失败锁定与 20 次/分钟限流全部失效。
 // 只有显式配置了 TrustProxy（部署在自己信任的反向代理之后）才解析 XFF，
 // 且只取最左一跳；任何不合法的值一律退回 RemoteAddr。
+// clientIP 返回用于限流/锁定的客户端身份。
+//
+// 三条规则，顺序不能换：
+//  1. 显式 TrustProxy（部署在自己的反代之后）→ 采信 X-Forwarded-For 第一段；
+//  2. 请求来自**本机回环**（fnOS 统一网关就是这种形态）→ 也采信 XFF。
+//     不这样就出大问题：网关转发过来时 RemoteAddr 恒为 127.0.0.1，
+//     所有人共享一个失败计数 —— 一个陌生人在别的设备上输错 5 次，
+//     管理员本人也会被锁 15 分钟，而且审计里根本看不出是谁。
+//  3. 其余一律用 TCP 层地址（XFF 是客户端完全可控的头，直连时采信等于给攻击者换源）。
 func (s *Server) clientIP(r *http.Request) string {
-	if s.d.TrustProxy {
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		host = r.RemoteAddr
+	}
+	viaLoopback := host == "127.0.0.1" || host == "::1"
+	if s.d.TrustProxy || viaLoopback {
 		if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
 			left := strings.TrimSpace(strings.Split(xff, ",")[0])
 			if net.ParseIP(left) != nil {
 				return left
 			}
 		}
-	}
-	host, _, err := net.SplitHostPort(r.RemoteAddr)
-	if err != nil {
-		return r.RemoteAddr
 	}
 	return host
 }

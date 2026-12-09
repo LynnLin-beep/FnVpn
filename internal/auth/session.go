@@ -230,7 +230,23 @@ func (m *Manager) Login(ctx context.Context, pw, ua, ip string) (*store.Session,
 		return nil, ErrLocked
 	}
 
-	ok, err := VerifyPassword(m.pwHash, pw)
+	// 口令哈希**以库为准**，不能只信构造时缓存的那一份：
+	// `fnosvpn admin reset-password` 由另一个进程写库，若这里读缓存，
+	// 用户重置完口令后必须重启服务才能登录 —— 那是运维现场最常见的"改了没用"。
+	hash, err := m.st.GetSetting(ctx, SettingAdminPasswordHash)
+	if err != nil && !errors.Is(err, store.ErrNotFound) {
+		// 读库失败 ≠ 口令错误：不记失败次数，避免把"库暂时读不到"演成"账户被锁"。
+		return nil, err
+	}
+	if hash != "" {
+		m.mu.Lock()
+		m.pwHash = hash // 顺手刷新缓存，后续并发登录少一次查询
+		m.mu.Unlock()
+	} else {
+		hash = m.pwHash
+	}
+
+	ok, err := VerifyPassword(hash, pw)
 	if err != nil || !ok {
 		m.noteFailure(ip)
 		return nil, ErrBadCredentials
@@ -247,6 +263,36 @@ func (m *Manager) Login(ctx context.Context, pw, ua, ip string) (*store.Session,
 		return nil, err
 	}
 	return m.st.LookupSession(ctx, tok)
+}
+
+// VerifyPassword 只校验口令是否正确，**不创建会话**。
+//
+// 为什么需要它：改口令等敏感操作前要"再确认一次当前口令"。若用 Login 来校验，
+// 每改一次口令就会在 sessions 表里多一条永远不会被使用的记录，还会把失败计数清零
+// （等于给撞库者一个"重置计数"的机会）。
+func (m *Manager) VerifyPassword(ctx context.Context, pw, ip string) error {
+	if m.checkLocked(ip) {
+		return ErrLocked
+	}
+	hash, err := m.st.GetSetting(ctx, SettingAdminPasswordHash)
+	if err != nil && !errors.Is(err, store.ErrNotFound) {
+		return err
+	}
+	if hash == "" {
+		m.mu.Lock()
+		hash = m.pwHash
+		m.mu.Unlock()
+	}
+	if ok, verr := VerifyPassword(hash, pw); verr != nil || !ok {
+		m.noteFailure(ip)
+		return ErrBadCredentials
+	}
+	m.mu.Lock()
+	delete(m.failures, ip)
+	delete(m.lastSeen, ip)
+	delete(m.lockUntil, ip)
+	m.mu.Unlock()
+	return nil
 }
 
 func (m *Manager) Lookup(ctx context.Context, tok string) (*store.Session, error) {

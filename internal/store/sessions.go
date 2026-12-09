@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
+	"fmt"
 	"time"
 )
 
@@ -85,4 +86,16 @@ func (s *Store) DeleteSession(ctx context.Context, tok string) error {
 func (s *Store) DeleteAllSessions(ctx context.Context) error {
 	_, err := s.db.ExecContext(ctx, `DELETE FROM sessions`)
 	return classifyErr(err)
+}
+
+// CountSessions 返回当前会话条数。
+//
+// 用途：测试里断言"某个操作不应创建会话"（例如改口令前的口令复核），
+// 以及将来在体检页展示"当前有几个活动会话"。只读、无副作用。
+func (s *Store) CountSessions(ctx context.Context) (int, error) {
+	var n int
+	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM sessions`).Scan(&n); err != nil {
+		return 0, fmt.Errorf("store: count sessions: %w", err)
+	}
+	return n, nil
 }

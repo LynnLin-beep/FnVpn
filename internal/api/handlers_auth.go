@@ -200,8 +200,9 @@ func (s *Server) handleChangePassword(w http.ResponseWriter, r *http.Request) {
 		WriteErr(w, http.StatusBadRequest, "BAD_JSON", "请求体不是合法 JSON", "")
 		return
 	}
-	// 用登录路径验证当前口令：它自带失败计数与锁定，能顺带防"在线撞库"。
-	if _, err := s.d.Auth.Login(r.Context(), req.Current, r.UserAgent(), ip); err != nil {
+	// 只校验当前口令，**不建会话**：改口令前用它既能防"在线撞库"（同样计入失败与锁定），
+	// 又不会在 sessions 表里留下一条永远不会被使用的记录。
+	if err := s.d.Auth.VerifyPassword(r.Context(), req.Current, ip); err != nil {
 		s.auditLogin(r.Context(), ip, false, "change_password_bad_current")
 		WriteErr(w, http.StatusUnauthorized, "AUTH_BAD_CREDENTIALS", "当前口令不正确", "")
 		return

@@ -696,3 +696,24 @@ func TestLoginCookieAttributes(t *testing.T) {
 		t.Error("cookie must not claim Secure on plain HTTP management plane (would never be sent)")
 	}
 }
+
+// 回环来源（fnOS 统一网关的形态）采信 XFF：否则所有用户共享同一个失败计数，
+// 别人输错 5 次会把管理员一起锁掉，审计里也看不出是谁。
+func TestClientIPTrustsXFFFromLoopback(t *testing.T) {
+	srv, _ := newTestServer(t, "pw-123456") // TrustProxy=false
+	for _, remote := range []string{"127.0.0.1:5555", "[::1]:5555"} {
+		req := requestWith(t, "POST", "/api/v1/auth/login", remote, map[string]string{
+			"X-Forwarded-For": "9.9.9.9",
+		})
+		if got := srv.clientIP(req); got != "9.9.9.9" {
+			t.Fatalf("%s：回环来源应采信 XFF，得到 %q", remote, got)
+		}
+	}
+	// 非回环仍然不采信（直连场景 XFF 是客户端可控的头）。
+	req := requestWith(t, "POST", "/api/v1/auth/login", "192.168.1.50:5555", map[string]string{
+		"X-Forwarded-For": "9.9.9.9",
+	})
+	if got := srv.clientIP(req); got != "192.168.1.50" {
+		t.Fatalf("非回环不得采信 XFF，得到 %q", got)
+	}
+}
