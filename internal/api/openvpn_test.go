@@ -207,3 +207,49 @@ func TestCreateOpenVPNPeerIssuesCertAndOvpn(t *testing.T) {
 		t.Fatalf("对端列表应包含证书序列号: %d %s", rec.Code, rec.Body.String())
 	}
 }
+
+// .ovpn 可以**反复导出**（证书已存库）：换机/丢配置时不必删了重建。
+func TestReExportOpenVPNPeerOvpn(t *testing.T) {
+	srv, _ := newTestServer(t, "pw-123456")
+	h := srv.Handler()
+	c, csrf := loginOK(t, h, "pw-123456")
+	hdr := authHdr(c.String(), csrf)
+
+	rec := doJSON(t, h, "POST", "/api/v1/profiles", map[string]any{
+		"name": "导出测试", "protocol": "openvpn", "role": "server",
+		"spec": map[string]any{"listen_port": 1194, "network": "10.11.0.0/24"},
+	}, hdr)
+	var prof struct {
+		ID string `json:"id"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &prof)
+	if prof.ID == "" {
+		t.Fatalf("profile: %s", rec.Body.String())
+	}
+	rec = doJSON(t, h, "POST", "/api/v1/profiles/"+prof.ID+"/peers",
+		map[string]string{"name": "笔电", "endpoint": "vpn.example.com:1194"}, hdr)
+	var peer struct {
+		ID string `json:"id"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &peer)
+	if peer.ID == "" {
+		t.Fatalf("peer: %s", rec.Body.String())
+	}
+
+	rec = doJSON(t, h, "GET", "/api/v1/profiles/"+prof.ID+"/peers/"+peer.ID+"/ovpn", nil, hdr)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("export ovpn: %d %s", rec.Code, rec.Body.String())
+	}
+	body := rec.Body.String()
+	for _, want := range []string{"<ca>", "<cert>", "<key>", "remote vpn.example.com 1194"} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("导出的 .ovpn 缺少 %q", want)
+		}
+	}
+	if ct := rec.Header().Get("Content-Type"); !strings.Contains(ct, "openvpn") {
+		t.Fatalf("Content-Type 应是 openvpn profile，实际 %q", ct)
+	}
+	if cd := rec.Header().Get("Content-Disposition"); !strings.Contains(cd, "attachment") {
+		t.Fatalf("应作为附件下载，实际 %q", cd)
+	}
+}

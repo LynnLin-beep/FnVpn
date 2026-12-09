@@ -158,6 +158,8 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /api/v1/profiles/{id}/peers", s.requireSession(s.requireCSRF(s.requireWritable(s.handleCreatePeer))))
 	s.mux.HandleFunc("DELETE /api/v1/profiles/{id}/peers/{pid}", s.requireSession(s.requireCSRF(s.requireWritable(s.handleDeletePeer))))
 	s.mux.HandleFunc("GET /api/v1/profiles/{id}/peers/{pid}/bundle", s.requireSession(s.handlePeerBundle))
+	// 单独导出 .ovpn（text/plain 附件）：OpenVPN 的证书是保存下来的，可反复导出。
+	s.mux.HandleFunc("GET /api/v1/profiles/{id}/peers/{pid}/ovpn", s.requireSession(s.handlePeerBundle))
 	// 策略路由（P2）。写方法一律 会话 → CSRF → 只读；预览/观测/自检只经会话。
 	//
 	// 这里**没有**"逐策略 apply"：规则集是全局单一产物（R3），所以变更分两步 ——

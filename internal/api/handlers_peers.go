@@ -394,7 +394,11 @@ func (s *Server) createOpenVPNPeer(w http.ResponseWriter, r *http.Request, p *do
 		return
 	}
 
-	creds, err := json.Marshal(map[string]string{"cert_pem": string(certPEM), "key_pem": string(keyPEM)})
+	// endpoint 一起封存：重新导出 .ovpn 时必须用**当初这个对端**的对外地址，
+	// 否则换一次导出口（内网 IP / 域名）就会得到一份连不上或连错地方的配置。
+	creds, err := json.Marshal(map[string]string{
+		"cert_pem": string(certPEM), "key_pem": string(keyPEM), "endpoint": endpoint,
+	})
 	if err != nil {
 		WriteErr(w, http.StatusInternalServerError, "INTERNAL", "编码凭据失败", "")
 		return
@@ -602,13 +606,116 @@ func (s *Server) handleDeletePeer(w http.ResponseWriter, r *http.Request) {
 //
 // P1.1 会把客户端私钥加密落库后再开放重复导出，届时此 handler 换成真正的 zip。
 func (s *Server) handlePeerBundle(w http.ResponseWriter, r *http.Request) {
-	if _, err := s.loadProfile(r); err != nil {
+	p, err := s.loadProfile(r)
+	if err != nil {
 		writeMappedErr(w, err, http.StatusInternalServerError, "LOAD_FAILED", "读取实例失败")
+		return
+	}
+	// OpenVPN 的客户端证书是**保存下来的**（ca/cert/key 经 Sealer 封存），
+	// 因此可以随时重新导出 .ovpn —— 不需要"删了重建"。这在实用上很重要：
+	// 用户手机换机、配置文件丢了，都要能再拿一份。
+	if spec, ok := p.Spec.(domain.OpenVPNServerSpec); ok {
+		s.serveOpenVPNPeerOvpn(w, r, p, spec)
 		return
 	}
 	WriteErr(w, http.StatusNotImplemented, "BUNDLE_UNAVAILABLE",
 		"配置只在创建对端时显示一次",
 		"如需重新分发，请删除该对端后重建（P1.1 将支持加密保存客户端私钥）")
+}
+
+// serveOpenVPNPeerOvpn 重新导出某个 OpenVPN 对端的 .ovpn（text/plain 附件）。
+//
+// 私钥在内存里解封、随响应发出，之后立刻丢弃：不落临时文件、不进日志。
+func (s *Server) serveOpenVPNPeerOvpn(w http.ResponseWriter, r *http.Request, p *domain.Profile, spec domain.OpenVPNServerSpec) {
+	if s.d.Sealer == nil {
+		writeMappedErr(w, errSealerMissing, http.StatusInternalServerError, "INTERNAL", "读取凭据失败")
+		return
+	}
+	peerID := r.PathValue("pid")
+	peer, _, err := s.d.Store.GetPeer(r.Context(), p.ID, peerID)
+	if err != nil {
+		writeMappedErr(w, err, http.StatusNotFound, "PEER_NOT_FOUND", "对端不存在")
+		return
+	}
+	_, sealed, err := s.d.Store.GetPeerCredentials(r.Context(), peerID)
+	if err != nil || len(sealed) == 0 {
+		WriteErr(w, http.StatusNotFound, "NO_CREDENTIALS", "该对端没有已保存的证书", "请重新创建对端")
+		return
+	}
+	raw, err := s.d.Sealer.Open(sealed)
+	if err != nil {
+		WriteErr(w, http.StatusInternalServerError, "INTERNAL", "解封凭据失败", "")
+		return
+	}
+	var creds struct {
+		CertPEM  string `json:"cert_pem"`
+		KeyPEM   string `json:"key_pem"`
+		Endpoint string `json:"endpoint"`
+	}
+	if err := json.Unmarshal(raw, &creds); err != nil {
+		WriteErr(w, http.StatusInternalServerError, "INTERNAL", "凭据内容损坏", "")
+		return
+	}
+	endpoint := creds.Endpoint
+	if q := strings.TrimSpace(r.URL.Query().Get("endpoint")); q != "" && endpointClean(q) {
+		endpoint = q // 显式覆盖（例如对外地址变了、或当初存的是内网地址）
+	}
+	host, port := splitEndpoint(endpoint, spec.ListenPort)
+	if host == "" {
+		host, port = peerEndpointHost(r, spec.ListenPort)
+	}
+	if host == "" {
+		WriteErr(w, http.StatusUnprocessableEntity, "ENDPOINT_REQUIRED",
+			"无法推断对外地址", "请用 ?endpoint=vpn.example.com:1194 指定")
+		return
+	}
+	ovpn, err := openvpn.RenderClientOvpn(domain.OpenVPNClientSpec{
+		RemoteHost: host, RemotePort: port, Proto: spec.Proto, MTU: spec.MTU,
+		CACertPEM: spec.CACertPEM, ClientCertPEM: creds.CertPEM, ClientKeyPEM: creds.KeyPEM,
+		TLSCryptKey: spec.TLSCryptKey, RemoteCertTLS: true, DNS: spec.DNS,
+	})
+	if err != nil {
+		WriteErr(w, http.StatusInternalServerError, "INTERNAL", "渲染 .ovpn 失败", "")
+		return
+	}
+	_ = s.d.Store.AppendEvent(r.Context(), store.Event{Kind: "peer.key_exported", Severity: "audit",
+		ProfileID: p.ID, PeerID: peerID, Actor: s.clientIP(r),
+		Message: "重新导出对端 " + peer.Name + " 的 .ovpn", Detail: "endpoint=" + host})
+
+	name := safeDownloadName(p.Name + "-" + peer.Name)
+	w.Header().Set("Content-Type", "application/x-openvpn-profile")
+	w.Header().Set("Content-Disposition", `attachment; filename="`+name+`.ovpn"`)
+	w.Header().Set("Cache-Control", "no-store")
+	_, _ = w.Write([]byte(ovpn))
+}
+
+// peerEndpointHost 取导出用的对外地址：优先 ?endpoint=，其次从请求推断。
+func peerEndpointHost(r *http.Request, defaultPort int) (string, int) {
+	if q := strings.TrimSpace(r.URL.Query().Get("endpoint")); q != "" {
+		if !endpointClean(q) {
+			return "", 0
+		}
+		return splitEndpoint(q, defaultPort)
+	}
+	return splitEndpoint(peerEndpoint(r, defaultPort), defaultPort)
+}
+
+// safeDownloadName 把用户可控的文件名压成安全形状（去路径分隔符与控制字符）。
+func safeDownloadName(s string) string {
+	var b strings.Builder
+	for _, r := range s {
+		switch {
+		case r < 0x20 || r == 0x7f || r == '/' || r == '\\' || r == '"':
+			b.WriteRune('-')
+		default:
+			b.WriteRune(r)
+		}
+	}
+	out := strings.Trim(b.String(), "-. ")
+	if out == "" {
+		return "fnosvpn"
+	}
+	return out
 }
 
 // parsePeerCIDRs 解析请求里的远端网段清单（严格：非法项直接拒绝，不静默丢弃）。
