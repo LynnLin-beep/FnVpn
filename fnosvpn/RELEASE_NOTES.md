@@ -1,3 +1,19 @@
+# 0.3.0
+
+**OpenVPN 服务端上线（原生，不用 Docker）**：
+
+- 新建实例可选 **OpenVPN**：创建时自动生成 CA、服务端证书（带 SAN）与 tls-crypt 密钥，
+  全部以 Sealer 密文入库（CA 私钥不落盘）
+- 「新增对端」即签发客户端证书（CN=对端 ID，2 年）并分配隧道地址；
+  返回**自包含 .ovpn**（内联 ca/cert/key/tls-crypt）
+- 对端证书持续保存 → 支持**反复导出**：`GET /profiles/{id}/peers/{pid}/ovpn`（附件下载）
+- 启停用 pidfile（`pkill -F` + `openvpn --daemon`），不依赖 systemd
+- 体检新增 `openvpn-binary`（缺失时直接给出 `apt install openvpn`）与 `ikev2-strongswan`
+- 已知限制：OpenVPN **客户端角色**暂未开放（可用导入 .ovpn 的方式）；二维码对含证书的大配置不适用，
+  界面会明确提示「请下载 .ovpn」
+
+前置条件：宿主机需安装 openvpn（应用内体检会提示）。
+
 # 0.2.2
 
 **修复"登录成功却立刻 401 · 会话已失效"**：

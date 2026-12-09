@@ -100,11 +100,14 @@ export type NewPeer = {
   name: string;
   kind: string;
   tunnel_ip: string;
-  public_key: string;
-  preshared: boolean;
+  public_key?: string;
+  preshared?: boolean;
   endpoint: string;
   config_text: string;
   qr_png: string;
+  // OpenVPN：证书序列号与"没有二维码时的原因"。
+  cert_serial?: string;
+  qr_note?: string;
 };
 
 export type Issue = {
@@ -409,6 +412,24 @@ export type NewPeerReq = {
   endpoint?: string;
   allowed_cidrs?: string[];
 };
+
+// downloadPeerOvpn 取回某个 OpenVPN 对端的 .ovpn 文本（可反复导出）。
+//
+// 走 fetch 而不是 <a href>：会话可能以 Bearer 头携带，普通链接带不上。
+export async function downloadPeerOvpn(profileID: string, peerID: string): Promise<string> {
+  const tok = getToken();
+  const res = await fetch(
+    `${API_BASE}/api/v1/profiles/${encodeURIComponent(profileID)}/peers/${encodeURIComponent(peerID)}/ovpn`,
+    { headers: tok ? { Authorization: "Bearer " + tok } : {}, credentials: "same-origin" },
+  );
+  if (res.status === 401) {
+    setToken("");
+    onUnauthorized?.();
+    throw new ApiError(401, "AUTH_REQUIRED", "会话已失效，请重新登录");
+  }
+  if (!res.ok) throw new ApiError(res.status, "EXPORT_FAILED", "导出 .ovpn 失败", "确认该对端仍存在");
+  return res.text();
+}
 
 export async function createPeer(id: string, body: NewPeerReq): Promise<NewPeer> {
   const payload: Record<string, unknown> = { name: body.name };

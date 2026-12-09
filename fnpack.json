@@ -34,20 +34,20 @@
       "is_docker": false,
       "service_port": "8099",
       "releases": {
-        "0.2.2": {
-          "changelog": "修复登录后立刻 401：新增 Authorization: Bearer 会话通道（令牌存 sessionStorage），Cookie 改 SameSite=Lax；纯 HTTP 部署不再受 Cookie 策略影响。",
-          "updated_at": "2026-12-09T22:10:00+08:00",
+        "0.3.0": {
+          "changelog": "新增 OpenVPN 服务端：创建实例自动生成 CA/服务端证书/tls-crypt，新增对端即签发客户端证书并导出 .ovpn（可反复下载），启停走 pidfile（不需 systemd），doctor 会检查 openvpn 依赖并给出安装命令。",
+          "updated_at": "2026-12-09T21:40:00+08:00",
           "os_min_version": "0.9.27",
           "packages": {
             "x86": {
-              "download_url": "./fnosvpn/fpk/fnosvpn_v0.2.2_amd64.fpk",
-              "sha256": "4ddfc26e9325996cfffc86b90186ae590db6d54aeba260f794457d5eea95fc34",
-              "size": 5040389
+              "download_url": "./fnosvpn/fpk/fnosvpn_v0.3.0_amd64.fpk",
+              "sha256": "53697fedb6e342e7a0b9075db3103d622c03e09563ec123d522dfcc6248a5735",
+              "size": 5056709
             },
             "arm": {
-              "download_url": "./fnosvpn/fpk/fnosvpn_v0.2.2_arm64.fpk",
-              "sha256": "eb618532e03adbf09c0546ca8f71e6bf9a39a30d8279ebc2f4e9542124c25d51",
-              "size": 4643661
+              "download_url": "./fnosvpn/fpk/fnosvpn_v0.3.0_arm64.fpk",
+              "sha256": "9f69cf6b8748d04da307317a9fe31e6e05d6ad8a4cdbe85ed92971b310d7b9ec",
+              "size": 4654538
             }
           }
         }

@@ -8,8 +8,8 @@ type Proto = "wireguard" | "openvpn" | "ikev2";
 
 const protocols: { id: Proto; name: string; note: string; phase: string; ready: boolean }[] = [
   { id: "wireguard", name: "WireGuard", phase: "P1 可用", note: "UDP、内核态、配置短；手机/桌面客户端原生支持，扫码即连。", ready: true },
-  { id: "openvpn", name: "OpenVPN", phase: "后续阶段（P3）", note: "需要 PKI/CA/CRL 与 management 接口，落地在 P3。", ready: false },
-  { id: "ikev2", name: "IKEv2", phase: "后续阶段（P4）", note: "需要 IKEv2 与四平台分发包，落地在 P4。", ready: false },
+  { id: "openvpn", name: "OpenVPN", phase: "P3 可用（服务端）", note: "自带 CA 与证书签发，导出 .ovpn 即可导入官方客户端；客户端角色待后续。", ready: true },
+  { id: "ikev2", name: "IKEv2", phase: "后续阶段（P4）", note: "依赖 strongSwan（swanctl），落地在 P4。", ready: false },
 ];
 
 export function Profiles() {
@@ -23,6 +23,10 @@ export function Profiles() {
   const [listenPort, setListenPort] = useState("51820");
   const [address, setAddress] = useState("10.181.0.1/24");
   const [mtu, setMtu] = useState("1420");
+
+  // OpenVPN 服务端
+  const [ovpnPort, setOvpnPort] = useState("1194");
+  const [ovpnNetwork, setOvpnNetwork] = useState("10.8.0.0/24");
 
   // 客户端（导入既有凭据）
   const [clientAddr, setClientAddr] = useState("10.181.0.2/24");
@@ -56,6 +60,15 @@ export function Profiles() {
   }, []);
 
   function payload(): api.CreateProfileReq {
+    if (proto === "openvpn" && role === "server") {
+      return {
+        name: name.trim(),
+        protocol: proto,
+        role,
+        // OpenVPN 服务端只需要端口与网段：CA/证书/tls-crypt 由后端在创建时生成并加密入库。
+        spec: { listen_port: Number(ovpnPort), network: ovpnNetwork, proto: "udp" },
+      };
+    }
     const spec =
       role === "server"
         ? { listen_port: Number(listenPort), address, mtu: Number(mtu) }
@@ -197,7 +210,21 @@ export function Profiles() {
             </select>
           </label>
 
-          {role === "server" ? (
+          {proto === "openvpn" && role === "server" ? (
+            <>
+              <label class="field">
+                <span>监听端口（UDP）</span>
+                <input value={ovpnPort} onInput={(e) => setOvpnPort((e.target as HTMLInputElement).value)} />
+              </label>
+              <label class="field">
+                <span>隧道网段</span>
+                <input value={ovpnNetwork} onInput={(e) => setOvpnNetwork((e.target as HTMLInputElement).value)} />
+              </label>
+              <p class="muted small" style={{ gridColumn: "1 / -1" }}>
+                CA、服务端证书与 tls-crypt 会在创建时自动生成并加密保存在实例里；对端证书在「新增对端」时签发。
+              </p>
+            </>
+          ) : role === "server" ? (
             <>
               <label class="field">
                 <span>监听端口（UDP）</span>

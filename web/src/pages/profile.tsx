@@ -241,6 +241,24 @@ export function ProfilePage({ id }: { id: string }) {
     }
   }
 
+  // downloadOvpn：把 .ovpn 作为文件保存到本地。
+  // OpenVPN 的证书已存库，可反复导出 —— 换机、丢配置都不必删了重建。
+  async function downloadOvpn(pid: string, pname: string) {
+    setPeerErr(null);
+    try {
+      const text = await api.downloadPeerOvpn(id, pid);
+      const blob = new Blob([text], { type: "application/x-openvpn-profile" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `${pname || "fnosvpn"}.ovpn`;
+      a.click();
+      URL.revokeObjectURL(url);
+    } catch (e) {
+      setPeerErr(api.toApiError(e));
+    }
+  }
+
   async function removePeer(pid: string, pname: string) {
     if (!confirm(`删除对端「${pname}」？已下发的配置会立刻失效，且无法从控制台重新取回。`)) return;
     setBusy(true);
@@ -511,6 +529,11 @@ export function ProfilePage({ id }: { id: string }) {
                     </Badge>
                   </td>
                   <td>
+                    {profile?.protocol === "openvpn" && (
+                      <Action onClick={() => downloadOvpn(x.id, x.name)} busy={busy}>
+                        下载 .ovpn
+                      </Action>
+                    )}{" "}
                     <Action onClick={() => removePeer(x.id, x.name)} busy={busy} danger>
                       删除
                     </Action>
@@ -577,6 +600,7 @@ export function ProfilePage({ id }: { id: string }) {
             </p>
             <div class="newpeer-body">
               {newPeer.qr_png && <img class="qr" alt="客户端配置二维码" src={newPeer.qr_png} width={280} height={280} />}
+              {!newPeer.qr_png && newPeer.qr_note && <p class="notice warn small">{newPeer.qr_note}</p>}
               <div class="grow">
                 <p class="mono muted">
                   {newPeer.name} · {newPeer.tunnel_ip} · {newPeer.endpoint}
