@@ -139,6 +139,27 @@ export function toApiError(e: unknown): ApiError {
   return new ApiError(0, "CLIENT_ERROR", String(e));
 }
 
+// 会话令牌的本地副本：以 Authorization: Bearer 发送，不依赖 Cookie。
+// 为什么不用 localStorage：管理面令牌不该在关掉标签页后还留着。
+const TOKEN_KEY = "fnosvpn.session";
+
+function getToken(): string {
+  try {
+    return sessionStorage.getItem(TOKEN_KEY) ?? "";
+  } catch {
+    return "";
+  }
+}
+
+export function setToken(t: string) {
+  try {
+    if (t) sessionStorage.setItem(TOKEN_KEY, t);
+    else sessionStorage.removeItem(TOKEN_KEY);
+  } catch {
+    // 隐私模式下 sessionStorage 可能不可用：此时仅靠 Cookie，功能仍可工作（同源直连场景）。
+  }
+}
+
 let csrf = "";
 let onUnauthorized: (() => void) | null = null;
 
@@ -174,6 +195,8 @@ async function req<T>(path: string, init: RequestInit = {}): Promise<T> {
   const headers = new Headers(init.headers);
   if (init.body !== undefined) headers.set("Content-Type", "application/json");
   if (csrf && method !== "GET" && method !== "HEAD") headers.set("X-CSRF-Token", csrf);
+  const tok = getToken();
+  if (tok) headers.set("Authorization", "Bearer " + tok);
 
   let res: Response;
   try {
@@ -184,6 +207,7 @@ async function req<T>(path: string, init: RequestInit = {}): Promise<T> {
   }
 
   if (res.status === 401) {
+    setToken("");
     onUnauthorized?.();
     throw new ApiError(401, "AUTH_REQUIRED", "会话已失效，请重新登录");
   }
@@ -232,25 +256,34 @@ export function authState(): Promise<AuthState> {
 
 // setup 只在"尚未设置口令"时可用（服务端会 409 ALREADY_SETUP）。
 // 成功后直接拿到会话，不需要再登录一次。
-export function setup(password: string, confirm?: string): Promise<Me> {
-  return req<Me>("/api/v1/auth/setup", {
+export async function setup(password: string, confirm?: string): Promise<Me> {
+  const body = await req<Me & { token?: string }>("/api/v1/auth/setup", {
     method: "POST",
     body: JSON.stringify({ password, confirm }),
   });
+  if (body.token) setToken(body.token);
+  setCSRF(body.csrf);
+  return body;
 }
 
 export async function login(password: string): Promise<Me> {
-  const body = await req<Me>("/api/v1/auth/login", {
+  // 注意：req 的返回类型是 Me，但登录响应还额外带 token —— 这里先按 unknown 取。
+  const body = await req<Me & { token?: string }>("/api/v1/auth/login", {
     method: "POST",
     body: JSON.stringify({ password }),
   });
+  if (body.token) setToken(body.token);
   setCSRF(body.csrf);
   return body;
 }
 
 export async function logout(): Promise<void> {
-  await req<void>("/api/v1/auth/logout", { method: "POST" });
-  setCSRF("");
+  try {
+    await req<void>("/api/v1/auth/logout", { method: "POST" });
+  } finally {
+    setToken("");
+    setCSRF("");
+  }
 }
 
 export async function me(): Promise<Me> {

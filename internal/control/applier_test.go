@@ -277,7 +277,8 @@ func TestBuildPlanIsDeterministic(t *testing.T) {
 func TestBuildPlanUnregisteredProtocol(t *testing.T) {
 	a := NewApplier(exec.NewDryRun(t.TempDir()), t.TempDir())
 	p := serverProfile()
-	p.Protocol = domain.ProtoOpenVPN
+	// openvpn 已注册；用尚未实现的 ikev2 代表"没有驱动"。
+	p.Protocol = domain.ProtoIKEv2
 	if _, err := a.BuildPlan(p, nil); err == nil || !strings.Contains(err.Error(), "not registered") {
 		t.Fatalf("want driver-not-registered error, got %v", err)
 	}

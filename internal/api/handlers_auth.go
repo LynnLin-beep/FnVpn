@@ -25,6 +25,10 @@ type loginReq struct {
 }
 
 type loginResp struct {
+	// Token 与 Cookie 里的是同一份会话令牌，供前端存进 sessionStorage 并以
+	// Authorization: Bearer 发送 —— 绕开 iframe/第三方 Cookie 导致"登录后立刻 401"。
+	// 它只出现在**登录成功的响应体**里，不在任何其它接口回显。
+	Token    string `json:"token"`
 	CSRF     string `json:"csrf"`
 	ReadOnly bool   `json:"readonly"`
 	Version  string `json:"version"`
@@ -86,7 +90,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		HttpOnly: true, SameSite: http.SameSiteStrictMode,
 		Expires: sess.Expires,
 	})
-	WriteJSON(w, http.StatusOK, loginResp{CSRF: sess.CSRF, ReadOnly: sess.ReadOnly, Version: s.d.Version, DryRun: s.d.DryRun})
+	WriteJSON(w, http.StatusOK, loginResp{Token: sess.Token, CSRF: sess.CSRF, ReadOnly: sess.ReadOnly, Version: s.d.Version, DryRun: s.d.DryRun})
 }
 
 // authState 是登录页/引导页的入口状态。
@@ -170,7 +174,7 @@ func (s *Server) handleSetup(w http.ResponseWriter, r *http.Request) {
 		Expires: sess.Expires,
 	})
 	s.logr.Info("setup: admin password configured", "ip", ip)
-	WriteJSON(w, http.StatusOK, loginResp{CSRF: sess.CSRF, ReadOnly: sess.ReadOnly, Version: s.d.Version, DryRun: s.d.DryRun})
+	WriteJSON(w, http.StatusOK, loginResp{Token: sess.Token, CSRF: sess.CSRF, ReadOnly: sess.ReadOnly, Version: s.d.Version, DryRun: s.d.DryRun})
 }
 
 type changePasswordReq struct {

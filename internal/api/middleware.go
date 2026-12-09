@@ -210,14 +210,32 @@ func (s *Server) clientIP(r *http.Request) string {
 }
 
 // requireSession 解析会话；缺失/过期返回 401。
+// sessionToken 从请求里取会话令牌，支持两种通道：
+//
+//  1. Cookie（同源直连/反向代理场景，HttpOnly、SameSite=Lax）
+//  2. Authorization: Bearer <token>（前端 sessionStorage）
+//
+// 为什么必须两者都有：fnOS 桌面用 iframe 打开控制台，而浏览器对第三方 Cookie、
+// SameSite=Strict 的处理会让 Cookie"静默丢失"——登录成功、下一次请求就 401。
+// Bearer 通道不吃任何 Cookie 策略，也不要求 HTTPS（http 部署同样可用）。
+func sessionToken(r *http.Request) string {
+	if c, err := r.Cookie(sessionCookie); err == nil && c.Value != "" {
+		return c.Value
+	}
+	if h := r.Header.Get("Authorization"); strings.HasPrefix(h, "Bearer ") {
+		return strings.TrimSpace(strings.TrimPrefix(h, "Bearer "))
+	}
+	return ""
+}
+
 func (s *Server) requireSession(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		c, err := r.Cookie(sessionCookie)
-		if err != nil {
+		tok := sessionToken(r)
+		if tok == "" {
 			WriteErr(w, http.StatusUnauthorized, "AUTH_REQUIRED", "请先登录", "")
 			return
 		}
-		sess, err := s.d.Auth.Lookup(r.Context(), c.Value)
+		sess, err := s.d.Auth.Lookup(r.Context(), tok)
 		if err != nil {
 			WriteErr(w, http.StatusUnauthorized, "AUTH_REQUIRED", "会话已失效，请重新登录", "")
 			return

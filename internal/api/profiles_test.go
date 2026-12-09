@@ -653,8 +653,9 @@ func TestCreateProfileRejectsInvalidSpecWithIssues(t *testing.T) {
 	}
 
 	// 未知协议同样 422 且带 issue 列表（形状统一，前端只需一套渲染）。
+	// 注意：openvpn 自 0.3.0 起已支持，这里用尚未实现的 ikev2 代表"未知协议"。
 	rec = doJSON(t, h, "POST", "/api/v1/profiles", map[string]any{
-		"name": "ovpn", "protocol": "openvpn", "role": "server",
+		"name": "ike", "protocol": "ikev2", "role": "server",
 	}, hdr)
 	if rec.Code != http.StatusUnprocessableEntity {
 		t.Fatalf("unsupported protocol must 422, got %d %s", rec.Code, rec.Body)

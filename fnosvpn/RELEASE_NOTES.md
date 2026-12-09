@@ -1,3 +1,16 @@
+# 0.2.2
+
+**修复"登录成功却立刻 401 · 会话已失效"**：
+
+真机在 fnOS 桌面（iframe）里打开控制台时，浏览器会按第三方 Cookie 策略丢弃
+`SameSite=Strict` 的会话 Cookie —— 登录 200，下一次请求就 401。
+
+- 新增 **`Authorization: Bearer <token>`** 通道：登录/引导接口在响应体里回传会话令牌，
+  前端存进 `sessionStorage` 并随每个请求发送；**不依赖 Cookie**，纯 HTTP 部署同样可用
+- Cookie 仍会下发（供同源直连/反向代理场景），`SameSite` 从 Strict 降为 **Lax**
+- 401 时自动清除本地令牌，避免拿着失效令牌反复重试
+- CSRF 仍然必需：Bearer 只解决"会话身份"，不替代写操作的 CSRF 校验
+
 # 0.2.1
 
 **开箱即用 + 改口令入口**：
