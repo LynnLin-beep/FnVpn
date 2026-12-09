@@ -39,3 +39,12 @@ type Driver interface {
 	// Plan 必须是纯函数：不执行、不写盘、不读环境。
 	Plan(p domain.Profile, peers []domain.Peer) (Artifacts, error)
 }
+
+// Stopper 是可选能力：需要"停止"语义的协议实现它。
+//
+// 为什么不是 Driver 的必需方法：WireGuard 的 down 是 `ip link del`（由包内纯函数给出），
+// 而 OpenVPN/IPsec 是长驻守护进程，停止=按 pidfile 杀进程。把两者塞进同一个签名会让
+// WireGuard 驱动被迫知道 pidfile 这类它根本用不到的概念。
+type Stopper interface {
+	DownCommands(p domain.Profile) []exec.Command
+}

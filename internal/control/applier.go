@@ -367,7 +367,18 @@ func summarizeStderr(s string) string {
 //     还在跑的接口再 up 一次。
 func (a *Applier) Stop(ctx context.Context, p domain.Profile) error {
 	// DownCommands 是纯函数（不读盘、不跑命令）：先算出来，好在锁外打日志。
+	//
+	// 按协议分派：WireGuard 用 `ip link del`（wireguard.DownCommands），
+	// OpenVPN/IPsec 这类长驻进程实现 driver.Stopper，按 pidfile 停。
+	// 协议为空（老数据）时按 WireGuard 处理，保持向后兼容。
 	cmds := wireguard.DownCommands(p.ID, p.TableID)
+	if p.Protocol != "" {
+		if d, ok := driver.Get(p.Protocol); ok {
+			if st, ok2 := d.(driver.Stopper); ok2 {
+				cmds = st.DownCommands(p)
+			}
+		}
+	}
 	if len(cmds) == 0 {
 		a.logger().Warn("stop: no down command produced; nothing was stopped",
 			"profile_id", p.ID,

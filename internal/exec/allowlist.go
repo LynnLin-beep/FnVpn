@@ -37,6 +37,9 @@ var allowedBins = map[string]bool{
 	"/usr/sbin/dnsmasq":   true,
 	"/usr/bin/resolvectl": true,
 	"/usr/bin/kill":       true,
+	// pkill -F <pidfile>：长驻协议（OpenVPN/IPsec）的停止通道。用 pidfile 限定范围，
+	// 不按名字匹配（那会误杀同名的其它进程）。
+	"/usr/bin/pkill": true,
 }
 
 // shellLike 一律拒绝，即便路径伪装（如 /usr/bin/../bin/sh 这类穿越写法）。
