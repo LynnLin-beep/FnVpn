@@ -416,6 +416,14 @@ export type NewPeerReq = {
 // downloadPeerOvpn 取回某个 OpenVPN 对端的 .ovpn 文本（可反复导出）。
 //
 // 走 fetch 而不是 <a href>：会话可能以 Bearer 头携带，普通链接带不上。
+// installDeps 在宿主机安装依赖（仅 openvpn / strongswan 白名单；需要 live 模式）。
+export function installDeps(packages: string[]): Promise<{ ok: boolean; installed: string[] }> {
+  return req<{ ok: boolean; installed: string[] }>("/api/v1/system/deps/install", {
+    method: "POST",
+    body: JSON.stringify({ packages }),
+  });
+}
+
 export async function downloadPeerOvpn(profileID: string, peerID: string): Promise<string> {
   const tok = getToken();
   const res = await fetch(

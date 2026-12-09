@@ -40,6 +40,9 @@ var allowedBins = map[string]bool{
 	// pkill -F <pidfile>：长驻协议（OpenVPN/IPsec）的停止通道。用 pidfile 限定范围，
 	// 不按名字匹配（那会误杀同名的其它进程）。
 	"/usr/bin/pkill": true,
+	// apt-get：仅用于"体检页显式点击安装依赖"这一条路径（见 api.handleInstallDeps）。
+	// 参数由服务端固定（install -y <白名单包>），不接受客户端传入的包名。
+	"/usr/bin/apt-get": true,
 }
 
 // shellLike 一律拒绝，即便路径伪装（如 /usr/bin/../bin/sh 这类穿越写法）。

@@ -17,13 +17,13 @@
       "categories": [
         "系统工具"
       ],
-      "icon_url": "https://raw.githubusercontent.com/LynnLin-beep/FnVpn/v0.6.0/fnosvpn/ICON_256.PNG",
+      "icon_url": "https://raw.githubusercontent.com/LynnLin-beep/FnVpn/v0.7.0/fnosvpn/ICON_256.PNG",
       "preview_urls": [
-        "https://raw.githubusercontent.com/LynnLin-beep/FnVpn/v0.6.0/fnosvpn/Preview/1.png",
-        "https://raw.githubusercontent.com/LynnLin-beep/FnVpn/v0.6.0/fnosvpn/Preview/2.png",
-        "https://raw.githubusercontent.com/LynnLin-beep/FnVpn/v0.6.0/fnosvpn/Preview/3.png"
+        "https://raw.githubusercontent.com/LynnLin-beep/FnVpn/v0.7.0/fnosvpn/Preview/1.png",
+        "https://raw.githubusercontent.com/LynnLin-beep/FnVpn/v0.7.0/fnosvpn/Preview/2.png",
+        "https://raw.githubusercontent.com/LynnLin-beep/FnVpn/v0.7.0/fnosvpn/Preview/3.png"
       ],
-      "readme_url": "https://raw.githubusercontent.com/LynnLin-beep/FnVpn/v0.6.0/fnosvpn/README.md",
+      "readme_url": "https://raw.githubusercontent.com/LynnLin-beep/FnVpn/v0.7.0/fnosvpn/README.md",
       "bug_report_url": "https://github.com/LynnLin-beep/FnVpn/issues",
       "maintainer": "LynnLin-beep",
       "maintainer_url": "https://github.com/LynnLin-beep",
@@ -34,20 +34,20 @@
       "is_docker": false,
       "service_port": "8099",
       "releases": {
-        "0.6.0": {
-          "changelog": "策略路由接入多协议：接口名按协议生成（fnv-wg/fnv-ovpn）、OpenVPN 的可达集按网段与推送路由计算、IKEv2 交由 strongSwan 自管路由不参与本面板编译；实例 iface 以库中记录为准。",
-          "updated_at": "2026-12-09T22:05:00+08:00",
+        "0.7.0": {
+          "changelog": "体检页支持一键安装依赖（openvpn / strongswan）：接口走包名白名单、会话+CSRF+非只读，dry-run 模式直接拒绝；装完自动刷新体检。",
+          "updated_at": "2026-12-09T22:15:00+08:00",
           "os_min_version": "0.9.27",
           "packages": {
             "x86": {
-              "download_url": "https://raw.githubusercontent.com/LynnLin-beep/FnVpn/v0.6.0/fnosvpn/fpk/fnosvpn_v0.6.0_amd64.fpk",
-              "sha256": "dc76a95034cc80ff85823b2b9966a28f750549b9baebe2a93127639d21aadfd9",
-              "size": 5074506
+              "download_url": "https://raw.githubusercontent.com/LynnLin-beep/FnVpn/v0.7.0/fnosvpn/fpk/fnosvpn_v0.7.0_amd64.fpk",
+              "sha256": "af24e79ebec18839ef28e2f5dd68538d8abfd3d1003a7c90c568ef881fadeafb",
+              "size": 5078495
             },
             "arm": {
-              "download_url": "https://raw.githubusercontent.com/LynnLin-beep/FnVpn/v0.6.0/fnosvpn/fpk/fnosvpn_v0.6.0_arm64.fpk",
-              "sha256": "83b8eb6b4ed1f641b1b09b4843cb055333011dc15dbf7437ff2d72ad3484cc02",
-              "size": 4674058
+              "download_url": "https://raw.githubusercontent.com/LynnLin-beep/FnVpn/v0.7.0/fnosvpn/fpk/fnosvpn_v0.7.0_arm64.fpk",
+              "sha256": "d10e0f097e3263cb5e5b9416ca96d4099aec73ba6ac35bbf84c7a2c1caee1b49",
+              "size": 4677135
             }
           }
         }

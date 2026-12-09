@@ -382,3 +382,24 @@ KEY
 		t.Fatalf("应给出 INLINE_MISSING 具体原因: %s", rec.Body.String())
 	}
 }
+
+// 依赖安装：白名单外一律拒绝；dry-run 模式拒绝（模拟模式不该改宿主机）。
+func TestInstallDepsGuards(t *testing.T) {
+	srv, _ := newTestServer(t, "pw-123456")
+	h := srv.Handler()
+	c, csrf := loginOK(t, h, "pw-123456")
+	hdr := authHdr(c.String(), csrf)
+
+	// 测试服务器是 dry-run：必须 409。
+	rec := doJSON(t, h, "POST", "/api/v1/system/deps/install",
+		map[string]any{"packages": []string{"openvpn"}}, hdr)
+	if rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), "DRY_RUN") {
+		t.Fatalf("dry-run 必须拒绝安装，实际 %d %s", rec.Code, rec.Body.String())
+	}
+	// 白名单外（即使 dry-run 也要先挡包名，避免"换个包名试试"产生噪声）。
+	rec = doJSON(t, h, "POST", "/api/v1/system/deps/install",
+		map[string]any{"packages": []string{"curl"}}, hdr)
+	if rec.Code != http.StatusConflict && rec.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("非白名单包必须被拒，实际 %d %s", rec.Code, rec.Body.String())
+	}
+}

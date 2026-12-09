@@ -1,3 +1,12 @@
+# 0.7.0
+
+**依赖一键安装**（体检页）：
+
+- 检测到缺 `openvpn` 或 `strongSwan` 时，体检页出现「一键安装」按钮
+- 接口 `POST /api/v1/system/deps/install`：会话 + CSRF + 非只读；**包名白名单**
+  （只接受 openvpn / strongswan，绝不接受客户端传入任意包名）；dry-run 模式直接拒绝
+- 命令固定为 `apt-get install -y <pkgs>`，不经 shell；装完自动刷新体检
+
 # 0.6.0
 
 **策略路由接入多协议**（P2 的分流体系对三种协议统一生效）：

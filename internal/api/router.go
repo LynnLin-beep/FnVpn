@@ -187,6 +187,9 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("GET /api/v1/events/sse", s.requireSession(s.handleSSE))
 	// 健康探针：不鉴权，供"网关是否通到本进程"这类排查使用（不含任何敏感信息）。
 	s.mux.HandleFunc("GET /healthz", s.handleHealthz)
+	// 依赖安装：写操作（会话 + CSRF + 非只读），包名走白名单。
+	s.mux.HandleFunc("POST /api/v1/system/deps/install",
+		s.requireSession(s.requireCSRF(s.requireWritable(s.handleInstallDeps))))
 	// 静态资源
 	s.mux.Handle("/", web.Handler())
 }
