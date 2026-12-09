@@ -255,8 +255,22 @@ func ensureAdminPassword(ctx context.Context, st *store.Store, cfg config.Config
 
 	pw := strings.TrimSpace(cfg.DevAdminPassword)
 	if pw == "" {
-		// 不生成、不落库、不打印口令：把"设什么口令"这件事交还给用户。
-		fmt.Fprintln(stderr, "fnosvpn: 尚未设置管理员口令；首次打开控制台时会引导你设置。")
+		// 开箱即用：写入默认口令（111）并打上"仍为默认"标记，界面上会常驻警示。
+		// 用 PutSettingIfAbsent 仲裁，多个进程同时首启也不会互相覆盖。
+		hash, err := auth.HashPassword(auth.DefaultAdminPassword)
+		if err != nil {
+			return fmt.Errorf("app: 计算默认口令哈希失败: %w", err)
+		}
+		won, err := st.PutSettingIfAbsent(ctx, settingAdminPasswordHash, hash)
+		if err != nil {
+			return fmt.Errorf("app: 写入默认管理员口令失败: %w", err)
+		}
+		if won {
+			if err := st.SetSetting(ctx, auth.SettingPasswordIsDefault, "1"); err != nil {
+				return fmt.Errorf("app: 记录默认口令标记失败: %w", err)
+			}
+			fmt.Fprintf(stderr, "fnosvpn: 已启用默认管理员口令 %q（界面会提示尽快修改）。\n", auth.DefaultAdminPassword)
+		}
 		return nil
 	}
 	hash, err := auth.HashPassword(pw)

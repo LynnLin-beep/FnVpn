@@ -15,6 +15,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/LynnLin-beep/FnVpn/internal/auth"
 	"github.com/LynnLin-beep/FnVpn/internal/config"
 	"github.com/LynnLin-beep/FnVpn/internal/domain"
 	"github.com/LynnLin-beep/FnVpn/internal/exec"
@@ -148,12 +149,13 @@ func TestBootstrapKeepsExistingPassword(t *testing.T) {
 	}
 }
 
-// ②b 没给 DevAdminPassword 时**不生成口令**：留给用户首次打开控制台时设置。
+// ②b 没给 DevAdminPassword 时启用**默认口令 111**（开箱即用），并打上"仍为默认"标记。
 //
-// 这是 0.2.0 的语义变更：安装期打印的随机口令用户根本看不到（真机反馈），
-// 改为"首次进入设置"。因此这里要证明三件事：
-// 库里没有哈希、stderr 给出引导提示、且登录一定失败（不存在的口令不能被用）。
-func TestBootstrapLeavesPasswordUnsetUntilUserSetsIt(t *testing.T) {
+// 产品决定：家用 NAS 首次打开就要能登进去，所以默认口令固定 111；
+// 安全兜底是界面常驻警示 + 登录失败锁定。这里验证：
+// 库里是 argon2id 哈希、111 能登录、state 报告 default_password=true、
+// 改口令后旧口令失效且标记被清除。
+func TestBootstrapUsesDefaultPassword111(t *testing.T) {
 	cfg := testConfig(t) // DevAdminPassword 空
 	var stderr bytes.Buffer
 	a, err := build(context.Background(), cfg, quietLogger(), &stderr)
@@ -162,60 +164,73 @@ func TestBootstrapLeavesPasswordUnsetUntilUserSetsIt(t *testing.T) {
 	}
 	defer func() { _ = a.Close() }()
 
-	if _, err := a.Store.GetSetting(context.Background(), settingAdminPasswordHash); err == nil {
-		t.Fatal("引导阶段不应写入任何口令哈希")
+	hash, err := a.Store.GetSetting(context.Background(), settingAdminPasswordHash)
+	if err != nil || !strings.HasPrefix(hash, "$argon2id$") {
+		t.Fatalf("默认口令必须以 argon2id 哈希落库: %v %q", err, hash)
 	}
-	if !strings.Contains(stderr.String(), "尚未设置管理员口令") {
-		t.Fatalf("stderr 必须提示首次访问需设置口令: %q", stderr.String())
+	if !strings.Contains(stderr.String(), "默认管理员口令") {
+		t.Fatalf("stderr 必须说明启用了默认口令: %q", stderr.String())
 	}
-	if code := loginPassword(t, a.Handler, "anything-goes-1"); code != http.StatusUnauthorized {
-		t.Fatalf("未设置口令时登录必须 401，实际 %d", code)
+	if code := loginPassword(t, a.Handler, "111"); code != http.StatusOK {
+		t.Fatalf("默认口令 111 必须能登录，实际 %d", code)
 	}
 
-	// 引导态：state 说 needs_setup，setup 能一次设好并直接拿到会话。
 	rec := doJSON(t, a.Handler, "GET", "/api/v1/auth/state", nil, nil)
-	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"needs_setup":true`) {
-		t.Fatalf("state 应报告 needs_setup=true: %d %s", rec.Code, rec.Body.String())
+	body := rec.Body.String()
+	if !strings.Contains(body, `"default_password":true`) || strings.Contains(body, `"needs_setup":true`) {
+		t.Fatalf("state 应报告 default_password=true 且 needs_setup=false: %s", body)
 	}
-	rec = doJSON(t, a.Handler, "POST", "/api/v1/auth/setup",
-		map[string]string{"password": "correct-horse-9", "confirm": "correct-horse-9"}, nil)
-	if rec.Code != http.StatusOK {
-		t.Fatalf("setup 应成功: %d %s", rec.Code, rec.Body.String())
+
+	// 改口令：必须带会话 + CSRF，且要先验证当前口令。
+	login := doJSON(t, a.Handler, "POST", "/api/v1/auth/login", map[string]string{"password": "111"}, nil)
+	if login.Code != http.StatusOK {
+		t.Fatalf("login: %d %s", login.Code, login.Body.String())
 	}
-	cookie := ""
-	for _, c := range rec.Result().Cookies() {
+	var lr struct {
+		CSRF string `json:"csrf"`
+	}
+	if err := json.Unmarshal(login.Body.Bytes(), &lr); err != nil {
+		t.Fatalf("login body: %v", err)
+	}
+	var ck string
+	for _, c := range login.Result().Cookies() {
 		if c.Name == "fnv_session" {
-			cookie = c.Value
+			ck = c.Value
 		}
 	}
-	if cookie == "" {
-		t.Fatal("setup 必须直接下发会话，否则用户要再登录一次")
+	hdr := map[string]string{"Cookie": "fnv_session=" + ck, "X-CSRF-Token": lr.CSRF}
+
+	// 当前口令错 → 401，且新口令不生效。
+	rec = doJSON(t, a.Handler, "POST", "/api/v1/auth/password",
+		map[string]string{"current": "wrong", "new": "newpass-9"}, hdr)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("当前口令错误必须 401，实际 %d", rec.Code)
 	}
-	if rec := doJSON(t, a.Handler, "GET", "/api/v1/auth/me", nil, map[string]string{"Cookie": "fnv_session=" + cookie}); rec.Code != http.StatusOK {
-		t.Fatalf("setup 后的会话应有效: %d %s", rec.Code, rec.Body.String())
-	}
-	if rec := doJSON(t, a.Handler, "GET", "/api/v1/auth/state", nil, nil); strings.Contains(rec.Body.String(), `"needs_setup":true`) {
-		t.Fatal("设置完成后 state 不应再报告 needs_setup")
-	}
-	// 再来一次必须 409：否则这个公开接口就是"任何人可改口令"的后门。
-	rec = doJSON(t, a.Handler, "POST", "/api/v1/auth/setup", map[string]string{"password": "another-one-9"}, nil)
-	if rec.Code != http.StatusConflict {
-		t.Fatalf("已设置后 setup 必须 409，实际 %d", rec.Code)
-	}
-	// 太短的口令必须被拒（且不落库）。
-	cfg2 := testConfig(t)
-	a2, err := build(context.Background(), cfg2, quietLogger(), io.Discard)
-	if err != nil {
-		t.Fatalf("build2: %v", err)
-	}
-	defer func() { _ = a2.Close() }()
-	rec = doJSON(t, a2.Handler, "POST", "/api/v1/auth/setup", map[string]string{"password": "short"}, nil)
+	// 新口令过短 → 400。
+	rec = doJSON(t, a.Handler, "POST", "/api/v1/auth/password",
+		map[string]string{"current": "111", "new": "x"}, hdr)
 	if rec.Code != http.StatusBadRequest {
-		t.Fatalf("过短口令必须 400，实际 %d", rec.Code)
+		t.Fatalf("过短新口令必须 400，实际 %d", rec.Code)
+	}
+	// 正常修改。
+	rec = doJSON(t, a.Handler, "POST", "/api/v1/auth/password",
+		map[string]string{"current": "111", "new": "newpass-9"}, hdr)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("改口令失败: %d %s", rec.Code, rec.Body.String())
+	}
+	if code := loginPassword(t, a.Handler, "111"); code != http.StatusUnauthorized {
+		t.Fatalf("旧口令必须失效，实际 %d", code)
+	}
+	if code := loginPassword(t, a.Handler, "newpass-9"); code != http.StatusOK {
+		t.Fatalf("新口令必须可用，实际 %d", code)
+	}
+	rec = doJSON(t, a.Handler, "GET", "/api/v1/auth/state", nil, nil)
+	if strings.Contains(rec.Body.String(), `"default_password":true`) {
+		t.Fatalf("改口令后不应再报告默认口令: %s", rec.Body.String())
 	}
 }
 
-// ③ 用户自己设置的口令也不得进日志（logger 是会被采集的，stderr 才是当场可见的那一屏）。
+// ③ 用户设置的口令也不得进日志（logger 会被采集，stderr 才是当场可见的那一屏）。
 func TestSetupPasswordNeverReachesLogger(t *testing.T) {
 	cfg := testConfig(t)
 	var logBuf bytes.Buffer
@@ -227,11 +242,34 @@ func TestSetupPasswordNeverReachesLogger(t *testing.T) {
 	defer func() { _ = a.Close() }()
 
 	const pw = "logger-must-not-see-1"
-	if rec := doJSON(t, a.Handler, "POST", "/api/v1/auth/setup", map[string]string{"password": pw}, nil); rec.Code != http.StatusOK {
-		t.Fatalf("setup: %d %s", rec.Code, rec.Body.String())
+	login := doJSON(t, a.Handler, "POST", "/api/v1/auth/login",
+		map[string]string{"password": auth.DefaultAdminPassword}, nil)
+	if login.Code != http.StatusOK {
+		t.Fatalf("login: %d %s", login.Code, login.Body.String())
+	}
+	var lr struct {
+		CSRF string `json:"csrf"`
+	}
+	if err := json.Unmarshal(login.Body.Bytes(), &lr); err != nil {
+		t.Fatalf("login body: %v", err)
+	}
+	var ck string
+	for _, c := range login.Result().Cookies() {
+		if c.Name == "fnv_session" {
+			ck = c.Value
+		}
+	}
+	rec := doJSON(t, a.Handler, "POST", "/api/v1/auth/password",
+		map[string]string{"current": auth.DefaultAdminPassword, "new": pw},
+		map[string]string{"Cookie": "fnv_session=" + ck, "X-CSRF-Token": lr.CSRF})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("change password: %d %s", rec.Code, rec.Body.String())
 	}
 	if strings.Contains(logBuf.String(), pw) {
 		t.Fatal("管理员口令泄露进了 logger")
+	}
+	if strings.Contains(logBuf.String(), auth.DefaultAdminPassword) {
+		t.Fatal("默认口令明文不应出现在日志里")
 	}
 }
 
@@ -386,11 +424,8 @@ func TestBuildWiresTrustProxyToAPI(t *testing.T) {
 	}
 }
 
-// 并发首启（空 DevAdminPassword）必须都成功、都不写口令、都不刷屏。
-//
-// 旧语义是"抢一个赢家打印随机口令"；0.2.0 改为"首次访问设置"后，
-// 正确行为变成：多进程同时起来也只是各自看到 needs_setup，不产生任何库写入。
-func TestConcurrentBuildsLeaveSetupPending(t *testing.T) {
+// 并发首启（空 DevAdminPassword）都必须成功，且库里最终只有一份默认口令。
+func TestConcurrentBuildsShareDefaultPassword(t *testing.T) {
 	cfg := testConfig(t)
 	dbPath := filepath.Join(cfg.DataDir, "state.db")
 
@@ -437,18 +472,17 @@ func TestConcurrentBuildsLeaveSetupPending(t *testing.T) {
 				first = r.app
 			}
 		}
-		if !strings.Contains(r.stderr, "尚未设置管理员口令") {
-			t.Fatalf("每个进程都应提示首次设置: %q", r.stderr)
-		}
-		if strings.Contains(r.stderr, "只显示一次") {
-			t.Fatalf("不应再打印任何生成口令: %q", r.stderr)
-		}
 	}
 	if first == nil {
 		t.Fatal("至少应有一个实例")
 	}
-	if _, err := first.Store.GetSetting(context.Background(), settingAdminPasswordHash); err == nil {
-		t.Fatal("并发引导不应写入口令哈希")
+	h1, err := first.Store.GetSetting(context.Background(), settingAdminPasswordHash)
+	if err != nil || h1 == "" {
+		t.Fatalf("默认口令哈希必须落库: %v", err)
+	}
+	// 无论谁先写，最终生效的口令都必须是 111。
+	if code := loginPassword(t, first.Handler, auth.DefaultAdminPassword); code != http.StatusOK {
+		t.Fatalf("默认口令必须可登录，实际 %d", code)
 	}
 }
 

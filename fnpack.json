@@ -34,18 +34,18 @@
       "is_docker": false,
       "service_port": "8099",
       "releases": {
-        "0.2.0": {
-          "changelog": "首次使用改为「自己设口令」：安装不再生成/打印随机口令，第一次打开控制台时引导设置管理员口令（≥10 位），之后每次进入输入该口令；新增 /api/v1/auth/state 与 /api/v1/auth/setup（只在未设置时可用）。",
-          "updated_at": "2026-12-09T07:10:00+08:00",
+        "0.2.1": {
+          "changelog": "开箱即用：默认管理员口令 111（登录后界面常驻警示）；新增「设置 → 修改管理员口令」（需先验证当前口令，改后默认口令标记自动清除）。",
+          "updated_at": "2026-12-09T21:05:00+08:00",
           "os_min_version": "0.9.27",
           "packages": {
             "x86": {
-              "download_url": "./fnosvpn/fpk/fnosvpn_v0.2.0_amd64.fpk",
+              "download_url": "./fnosvpn/fpk/fnosvpn_v0.2.1_amd64.fpk",
               "sha256": "3ff9e6b2565de4be722086c7769dff420ad227d4c079d8991ee13baba46c6203",
               "size": 4974521
             },
             "arm": {
-              "download_url": "./fnosvpn/fpk/fnosvpn_v0.2.0_arm64.fpk",
+              "download_url": "./fnosvpn/fpk/fnosvpn_v0.2.1_arm64.fpk",
               "sha256": "d1d47b9dccc862ccf64d64f3407ea4f92573ec3e3c4c05dcb14dab22808b0c6f",
               "size": 4581995
             }

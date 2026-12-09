@@ -90,9 +90,9 @@ func TestServeRunsAndShutsDownGracefully(t *testing.T) {
 	}
 	_ = resp.Body.Close()
 
-	// 没给 DevAdminPassword ⇒ 不生成口令，只提示"首次访问时设置"（0.2.0 起）。
-	if !strings.Contains(stderr.String(), "尚未设置管理员口令") {
-		t.Fatalf("first-run setup notice missing from stderr: %q", stderr.String())
+	// 没给 DevAdminPassword ⇒ 启用默认口令 111，并在 stderr 说明（0.2.1 起）。
+	if !strings.Contains(stderr.String(), "默认管理员口令") {
+		t.Fatalf("default-password notice missing from stderr: %q", stderr.String())
 	}
 
 	if err := syscall.Kill(os.Getpid(), syscall.SIGTERM); err != nil {

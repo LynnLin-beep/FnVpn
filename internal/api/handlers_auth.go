@@ -94,18 +94,21 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 // 只暴露"是否需要设置口令"这一个布尔值与版本信息：不泄露是否有人正在登录、
 // 失败计数、口令长度之类可用于侦察的细节。
 type authState struct {
-	NeedsSetup bool   `json:"needs_setup"`
-	MinLen     int    `json:"min_password_len"`
-	Version    string `json:"version"`
-	DryRun     bool   `json:"dry_run"`
+	NeedsSetup bool `json:"needs_setup"`
+	// DefaultPassword 表示仍在使用默认口令（111）：界面必须常驻警示。
+	DefaultPassword bool   `json:"default_password"`
+	MinLen          int    `json:"min_password_len"`
+	Version         string `json:"version"`
+	DryRun          bool   `json:"dry_run"`
 }
 
 func (s *Server) handleAuthState(w http.ResponseWriter, r *http.Request) {
 	WriteJSON(w, http.StatusOK, authState{
-		NeedsSetup: s.d.Auth.NeedsSetup(r.Context()),
-		MinLen:     auth.MinPasswordLen,
-		Version:    s.d.Version,
-		DryRun:     s.d.DryRun,
+		NeedsSetup:      s.d.Auth.NeedsSetup(r.Context()),
+		DefaultPassword: s.d.Auth.IsUsingDefaultPassword(r.Context()),
+		MinLen:          auth.MinPasswordLen,
+		Version:         s.d.Version,
+		DryRun:          s.d.DryRun,
 	})
 }
 
@@ -168,6 +171,49 @@ func (s *Server) handleSetup(w http.ResponseWriter, r *http.Request) {
 	})
 	s.logr.Info("setup: admin password configured", "ip", ip)
 	WriteJSON(w, http.StatusOK, loginResp{CSRF: sess.CSRF, ReadOnly: sess.ReadOnly, Version: s.d.Version, DryRun: s.d.DryRun})
+}
+
+type changePasswordReq struct {
+	Current string `json:"current"`
+	New     string `json:"new"`
+}
+
+// handleChangePassword 修改管理员口令。
+//
+// 安全边界：
+//   - 必须带会话 + CSRF（写操作，且改的是登录凭据本身）；
+//   - 必须先验证**当前口令**：仅有会话是不够的 —— 会话可能被遗留在共享设备上；
+//   - 新口令长度走 auth.MinPasswordLen；改成功后清除"默认口令"标记，
+//     界面上的警示条随之消失。
+func (s *Server) handleChangePassword(w http.ResponseWriter, r *http.Request) {
+	ip := s.clientIP(r)
+	if !s.rl.allow(ip) {
+		WriteErr(w, http.StatusTooManyRequests, "RATE_LIMITED", "请求过于频繁，请稍后再试", "")
+		return
+	}
+	var req changePasswordReq
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&req); err != nil {
+		WriteErr(w, http.StatusBadRequest, "BAD_JSON", "请求体不是合法 JSON", "")
+		return
+	}
+	// 用登录路径验证当前口令：它自带失败计数与锁定，能顺带防"在线撞库"。
+	if _, err := s.d.Auth.Login(r.Context(), req.Current, r.UserAgent(), ip); err != nil {
+		s.auditLogin(r.Context(), ip, false, "change_password_bad_current")
+		WriteErr(w, http.StatusUnauthorized, "AUTH_BAD_CREDENTIALS", "当前口令不正确", "")
+		return
+	}
+	if err := s.d.Auth.SetPassword(r.Context(), req.New); err != nil {
+		if errors.Is(err, auth.ErrPasswordTooShort) {
+			WriteErr(w, http.StatusBadRequest, "PASSWORD_TOO_SHORT",
+				fmt.Sprintf("口令至少 %d 位", auth.MinPasswordLen), "")
+			return
+		}
+		s.logr.Warn("change password: set failed", "error", err.Error())
+		WriteErr(w, http.StatusInternalServerError, "INTERNAL", "修改口令失败", "")
+		return
+	}
+	s.logr.Info("password changed", "ip", ip)
+	WriteJSON(w, http.StatusOK, map[string]any{"ok": true, "default_password": false})
 }
 
 func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {

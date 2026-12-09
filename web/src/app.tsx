@@ -2,6 +2,7 @@ import { useEffect, useState } from "preact/hooks";
 import * as api from "./api";
 import { SessionContext, type Session } from "./session";
 import { Login } from "./pages/login";
+import { Settings } from "./pages/settings";
 import { Setup } from "./pages/setup";
 import { Dashboard } from "./pages/dashboard";
 import { Profiles } from "./pages/profiles";
@@ -70,6 +71,8 @@ export function App() {
   const [authed, setAuthed] = useState<boolean | null>(null);
   // state 为 null = 还没问到"是否需要设置口令"；先问它，再决定第一屏。
   const [authState, setAuthState] = useState<api.AuthState | null>(null);
+  // 是否仍在使用默认口令（111）：为真时全局条与设置页都要警示。
+  const [usingDefault, setUsingDefault] = useState(false);
   const [sess, setSess] = useState<api.Me | null>(null);
   const [route, setRoute] = useState<Route>(parse());
 
@@ -87,6 +90,7 @@ export function App() {
       .authState()
       .then(async (st) => {
         setAuthState(st);
+        setUsingDefault(!!st.default_password);
         if (st.needs_setup) {
           setAuthed(false);
           return;
@@ -109,6 +113,7 @@ export function App() {
         minLen={authState.min_password_len}
         onDone={(m) => {
           setAuthState({ ...authState, needs_setup: false });
+          setUsingDefault(false);
           setSess(m);
           setAuthed(true);
         }}
@@ -165,12 +170,21 @@ export function App() {
             <a href="#/doctor" class={route.name === "doctor" ? "active" : ""}>
               体检
             </a>
+            <a href="#/settings" class={route.name === "settings" ? "active" : ""}>
+              设置
+            </a>
           </nav>
           {/* 登出不是业务写操作：只读会话也可以退出（否则用户被永久困在只读界面）。 */}
           <button type="button" class="btn ghost" onClick={logout} title="结束本会话">
             退出
           </button>
         </header>
+
+        {usingDefault && (
+          <div class="notice warn global-banner">
+            正在使用<strong>默认口令 111</strong>：请到<a href="#/settings">设置</a>修改，或任何能访问本机的人都能登录。
+          </div>
+        )}
 
         <RoutingBanner />
 
@@ -180,7 +194,10 @@ export function App() {
         {route.name === "policies" && <Policies />}
         {route.name === "routing" && <Routing />}
         {route.name === "doctor" && <Doctor />}
-        {!["dashboard", "profiles", "policies", "routing", "doctor"].includes(route.name) && (
+        {route.name === "settings" && (
+          <Settings usingDefault={usingDefault} onPasswordChanged={() => setUsingDefault(false)} />
+        )}
+        {!["dashboard", "profiles", "policies", "routing", "doctor", "settings"].includes(route.name) && (
           <div class="card">
             <h3 style={{ marginTop: 0 }}>页面不存在</h3>
             <p class="muted">

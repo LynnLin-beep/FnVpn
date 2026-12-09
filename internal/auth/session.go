@@ -31,10 +31,23 @@ const (
 // 全部归 auth 管，app 只是调用方。API 层也需要读它来判断"是否还需要引导设置"。
 const SettingAdminPasswordHash = "admin.password_hash"
 
-// MinPasswordLen 是设置口令时的最小长度。
-// 这是"唯一一次由用户自己决定口令"的场景（安装期不再生成随机口令），
-// 太短的弱口令比随机 16 位更容易被撞开，因此下限设 10。
-const MinPasswordLen = 10
+// MinPasswordLen 是修改口令时的最小长度。
+//
+// 设为 3 是刻意的产品决定：家用 NAS 的默认口令是 `111`（开箱即用），
+// 若把下限提到 10，"改口令"这条路就会被自己的策略堵死。
+// 安全兜底不靠长度，而靠：默认口令在界面上常驻警示 + 登录失败 5 次锁定来源 15 分钟。
+const MinPasswordLen = 3
+
+// DefaultAdminPassword 是**未设置口令时**使用的默认口令（开箱即用）。
+//
+// 它一定会在界面上被显式提示（"正在使用默认口令"），并且一旦用户改口令即失效。
+const DefaultAdminPassword = "111"
+
+// SettingPasswordIsDefault 记录"当前口令是否仍是默认口令"。
+//
+// 为什么要单独存一个标志，而不是每次拿哈希去试：argon2id 校验要 ~100ms，
+// 每次进站都试一遍没有意义；而"是否默认口令"直接决定要不要显示安全警示条。
+const SettingPasswordIsDefault = "admin.password_is_default"
 
 type Manager struct {
 	st        *store.Store
@@ -72,6 +85,20 @@ func (m *Manager) NeedsSetup(ctx context.Context) bool {
 	}
 }
 
+// IsUsingDefaultPassword 报告当前是否仍在使用默认口令（用于常驻警示条）。
+func (m *Manager) IsUsingDefaultPassword(ctx context.Context) bool {
+	v, err := m.st.GetSetting(ctx, SettingPasswordIsDefault)
+	return err == nil && v == "1"
+}
+
+// SetDefaultPassword 只在"从未设置过口令"时写入默认口令（111）并打上标记。
+//
+// 用 PutSettingIfAbsent 仲裁：多个进程同时首启时只会有一个真正写入，
+// 其余进程读到的仍是"已经设置"的状态，不会互相覆盖。
+func (m *Manager) SetDefaultPassword(ctx context.Context) error {
+	return m.writePassword(ctx, DefaultAdminPassword, true, true)
+}
+
 // SetPassword 设置（覆盖）管理员口令，并同步内存里的哈希。
 //
 // 只应由两类调用方使用：首次引导（API /auth/setup，且必须校验当前未设置）
@@ -80,17 +107,39 @@ func (m *Manager) SetPassword(ctx context.Context, pw string) error {
 	if len([]rune(pw)) < MinPasswordLen {
 		return ErrPasswordTooShort
 	}
+	return m.writePassword(ctx, pw, false, false)
+}
+
+// writePassword 是两条路径（默认口令 / 用户口令）的共同实现。
+//
+//	onlyIfAbsent=true  → 只在此前没有口令时写入（首次引导，避免覆盖用户已改的口令）
+//	isDefault=true     → 打上"仍在使用默认口令"标记，界面上会常驻警示
+func (m *Manager) writePassword(ctx context.Context, pw string, onlyIfAbsent, isDefault bool) error {
 	hash, err := HashPassword(pw)
 	if err != nil {
 		return err
 	}
-	if err := m.st.SetSetting(ctx, SettingAdminPasswordHash, hash); err != nil {
+	if onlyIfAbsent {
+		won, err := m.st.PutSettingIfAbsent(ctx, SettingAdminPasswordHash, hash)
+		if err != nil {
+			return err
+		}
+		if !won {
+			return nil // 别人已经写过，保持库里的那一份
+		}
+	} else if err := m.st.SetSetting(ctx, SettingAdminPasswordHash, hash); err != nil {
 		return err
 	}
+
 	m.mu.Lock()
 	m.pwHash = hash
 	m.mu.Unlock()
-	return nil
+
+	flag := "0"
+	if isDefault {
+		flag = "1"
+	}
+	return m.st.SetSetting(ctx, SettingPasswordIsDefault, flag)
 }
 
 // LockFor 返回当前锁定窗口长度。上层（API 层）用它渲染"多久后自动解锁"，

@@ -8,6 +8,8 @@
 
 export type AuthState = {
   needs_setup: boolean;
+  // default_password：仍在使用默认口令 111，界面必须常驻警示。
+  default_password: boolean;
   min_password_len: number;
   version: string;
   dry_run: boolean;
@@ -213,6 +215,14 @@ async function req<T>(path: string, init: RequestInit = {}): Promise<T> {
     );
   }
   return body as T;
+}
+
+// changePassword 修改管理员口令：必须先验证当前口令（服务端用登录路径校验）。
+export function changePassword(current: string, next: string): Promise<{ ok: boolean }> {
+  return req<{ ok: boolean }>("/api/v1/auth/password", {
+    method: "POST",
+    body: JSON.stringify({ current, new: next }),
+  });
 }
 
 // authState 决定进站第一屏：需要设置口令 → 引导页，否则 → 登录页。

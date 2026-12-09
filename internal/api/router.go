@@ -132,6 +132,8 @@ func (s *Server) routes() {
 	// 若按写操作拦截，只读会话的用户就永远退不出去（只能手动清 Cookie）。
 	s.mux.HandleFunc("POST /api/v1/auth/logout", s.requireSession(s.requireCSRF(s.handleLogout)))
 	s.mux.HandleFunc("GET /api/v1/auth/me", s.requireSession(s.handleMe))
+	// 修改口令：需要会话 + CSRF（这是写操作，且能改变登录凭据本身）。
+	s.mux.HandleFunc("POST /api/v1/auth/password", s.requireSession(s.requireCSRF(s.handleChangePassword)))
 	// 系统
 	s.mux.HandleFunc("GET /api/v1/system/doctor", s.requireSession(s.handleDoctor))
 	// 实例（读操作只要会话；写操作再经 CSRF 与只读拦截）
