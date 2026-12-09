@@ -97,3 +97,44 @@ func TestParseRequiresRemote(t *testing.T) {
 		t.Fatal("缺 remote 必须报 issue")
 	}
 }
+
+// 非 ASCII 内容（中文注释、全角字符）出现在内联块之前时，切片不得错位。
+//
+// 这是 strings.ToLower 的经典坑：某些字符折叠后字节数变化，用它算出的下标
+// 去切原串会截断/错位证书——表现为"能导入、永远握手失败"。
+func TestParseWithNonASCIIBeforeBlocks(t *testing.T) {
+	text := "# 中文注释：İstanbul 测试\nİ\n" + sampleOvpn
+	sp, iss, err := ParseClientOvpn(text)
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	if len(iss) != 0 {
+		t.Fatalf("不应有 issue: %+v", iss)
+	}
+	if !strings.Contains(sp.CACertPEM, "BEGIN CERTIFICATE") || !strings.HasSuffix(strings.TrimSpace(sp.CACertPEM), "-----END CERTIFICATE-----") {
+		t.Fatalf("CA 段被错位截断:\n%s", sp.CACertPEM)
+	}
+	if !strings.Contains(sp.ClientKeyPEM, "BEGIN PRIVATE KEY") {
+		t.Fatalf("私钥段被错位截断:\n%s", sp.ClientKeyPEM)
+	}
+}
+
+// 缺块报错的顺序必须稳定（否则界面上同一次错误的提示顺序随机）。
+func TestParseIssueOrderIsStable(t *testing.T) {
+	text := "client\nremote a.example 1194\n"
+	var first []string
+	for i := 0; i < 5; i++ {
+		_, iss, _ := ParseClientOvpn(text)
+		var codes []string
+		for _, x := range iss {
+			codes = append(codes, x.Message)
+		}
+		if i == 0 {
+			first = codes
+			continue
+		}
+		if strings.Join(codes, "|") != strings.Join(first, "|") {
+			t.Fatalf("报错顺序不稳定:\n%v\n%v", first, codes)
+		}
+	}
+}

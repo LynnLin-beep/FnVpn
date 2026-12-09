@@ -65,6 +65,12 @@ func CollectOpenVPN(pidPath, statusPath string) DaemonStatus {
 // 失败时返回 observed=false + 原因，绝不把"查不到"写成"未运行"。
 func CollectIKEv2(ctx context.Context, ex exec.Executor, connName string) DaemonStatus {
 	st := DaemonStatus{Protocol: "ikev2"}
+	// 模拟模式下命令根本不会执行（DryRun 返回空结果、退出码 0）。此时若照常解析，
+	// 会得到 "observed=true + 未运行" —— 那是把"没看"说成"看了且没跑"，是谎报。
+	if ex.Mode() == exec.ModeDryRun {
+		st.Note = "模拟模式：未连接真实 charon，状态不可观测"
+		return st
+	}
 	res, err := ex.Run(ctx, exec.Command{
 		Argv:    []string{"/usr/sbin/swanctl", "--list-sas"},
 		Timeout: 5 * time.Second,

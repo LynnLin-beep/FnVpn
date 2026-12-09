@@ -78,13 +78,13 @@ func ParseClientOvpn(text string) (domain.OpenVPNClientSpec, []domain.Issue, err
 		iss = append(iss, domain.Issue{Field: "ovpn_text", Code: "REMOTE_MISSING",
 			Severity: domain.SeverityError, Message: ".ovpn 里找不到 remote 指令", Hint: "至少要有 remote <host> <port>"})
 	}
-	for field, name := range map[string]string{
-		"ca": "CA 证书", "cert": "客户端证书", "key": "客户端私钥",
+	for _, want := range []struct{ field, name string }{
+		{"ca", "CA 证书"}, {"cert", "客户端证书"}, {"key", "客户端私钥"},
 	} {
-		if blocks[field] == "" {
+		if blocks[want.field] == "" {
 			iss = append(iss, domain.Issue{Field: "ovpn_text", Code: "INLINE_MISSING",
 				Severity: domain.SeverityError,
-				Message:  fmt.Sprintf(".ovpn 缺少内联 %s（<%s> 段）", name, field),
+				Message:  fmt.Sprintf(".ovpn 缺少内联 %s（<%s> 段）", want.name, want.field),
 				Hint:     "请导出含证书的完整配置（inline），而不是引用外部文件的版本"})
 		}
 	}
@@ -103,11 +103,16 @@ func ParseClientOvpn(text string) (domain.OpenVPNClientSpec, []domain.Issue, err
 }
 
 // inlineBlocks 抽取 <tag>...</tag> 段（大小写不敏感，容忍前后空白）。
+//
+// 关键细节：大小写折叠必须用**逐字节**的 ASCII 映射，不能用 strings.ToLower。
+// ToLower 对某些非 ASCII 字符会**改变字节长度**（例如 'İ' → "i̇"），
+// 一旦上游配置里有中文注释/全角字符，用 ToLower 得到的下标去切原串就会错位，
+// 结果是导出的证书被截断或错位——那是一种"能导入但永远握手失败"的故障。
 func inlineBlocks(text string) map[string]string {
 	out := map[string]string{}
+	lower := asciiLower(text)
 	for _, tag := range []string{"ca", "cert", "key", "tls-crypt", "tls-auth"} {
 		open, close := "<"+tag+">", "</"+tag+">"
-		lower := strings.ToLower(text)
 		i := strings.Index(lower, open)
 		if i < 0 {
 			continue
@@ -119,4 +124,15 @@ func inlineBlocks(text string) map[string]string {
 		out[tag] = strings.TrimSpace(text[i+len(open) : i+len(open)+j])
 	}
 	return out
+}
+
+// asciiLower 只把 A-Z 映射成 a-z，保持**字节长度不变**（切片安全）。
+func asciiLower(s string) string {
+	b := []byte(s)
+	for i := 0; i < len(b); i++ {
+		if b[i] >= 'A' && b[i] <= 'Z' {
+			b[i] += 'a' - 'A'
+		}
+	}
+	return string(b)
 }

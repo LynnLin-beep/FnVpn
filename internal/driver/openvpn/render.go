@@ -42,12 +42,29 @@ func serverCertPath(id string) string { return filepath.Join(openvpnDir(id), "se
 func serverKeyPath(id string) string  { return filepath.Join(openvpnDir(id), "server.key") }
 func tlsCryptPath(id string) string   { return filepath.Join(openvpnDir(id), "tls-crypt.key") }
 
-// PidPath 是 openvpn 的 pidfile（--writepid）。放 /run 下：重启自动清空，
-// 不会出现"pidfile 指向一个已属于别人的 pid"这种经典误杀。
-func PidPath(profileID string) string { return "/run/fnosvpn/" + profileID + ".pid" }
+// PidPath 是 openvpn 的 pidfile（--writepid）。
+//
+// 放在 profile 目录里，而不是 /run：**/run/fnosvpn 没有任何代码负责创建**，
+// 用 --writepid 指向一个不存在的目录会让 openvpn 启动即失败（ENOENT），
+// 而且报错信息只说"cannot write pid file"，很难归因。
+//
+// pid 复用问题不靠"放 /run"解决，而靠停止时**按配置路径匹配**（见 DownCommands）：
+// 即使 pidfile 过期、pid 被别的进程复用，也不会误杀。
+func PidPath(profileID string) string { return filepath.Join(openvpnDir(profileID), "openvpn.pid") }
 
 // StatusPath 是 openvpn 状态文件（--status），供观测面读取在线客户端。
-func StatusPath(profileID string) string { return "/run/fnosvpn/" + profileID + "-status.log" }
+//
+// openvpn 在启动时以 root 打开该文件并保持 fd，之后才降权到 nobody，
+// 因此后续 30s 一次的写入不受目录 0700 影响。
+func StatusPath(profileID string) string { return filepath.Join(openvpnDir(profileID), "status.log") }
+
+// stopPattern 返回"精确匹配本实例 openvpn 进程"的 pkill -f 模式。
+//
+// 用 `--config <唯一配置路径>` 而不是 pidfile：pidfile 过期 + pid 复用会误杀
+// 无关进程（那是一个比"没停掉"严重得多的事故）；配置路径每个实例独一份，不会撞。
+func stopPattern(profileID string) string {
+	return "--config " + ServerConfPath(profileID)
+}
 
 type ovpnDriver struct{}
 
@@ -99,7 +116,7 @@ func (d *ovpnDriver) Plan(p domain.Profile, _ []domain.Peer) (driver.Artifacts, 
 // 这里接受该退出码（与 `ip route del <已消失的路由>` 的幂等语义一致）。
 func restartCommands(profileID, confPath string) []exec.Command {
 	return []exec.Command{
-		{Argv: []string{pkillBin, "-F", PidPath(profileID)}, Timeout: stopTimeout, AcceptExitCodes: []int{1}},
+		{Argv: []string{pkillBin, "-TERM", "-f", "--", stopPattern(profileID)}, Timeout: stopTimeout, AcceptExitCodes: []int{1}},
 		{Argv: []string{openvpnBin, "--config", confPath,
 			"--daemon", "fnosvpn-" + profileID, "--writepid", PidPath(profileID)}, Timeout: startTimeout},
 	}
@@ -149,7 +166,6 @@ func serverConf(p domain.Profile, s domain.OpenVPNServerSpec) string {
 	w("dev-type tun")
 	w("topology subnet")
 	w("server %s %s", s.Network.Masked().Addr().String(), netmask(s.Network))
-	w("ifconfig-pool-persist %s/ipp.txt", openvpnDir(p.ID))
 	if s.MTU > 0 {
 		w("tun-mtu %d", s.MTU)
 	}
@@ -292,14 +308,16 @@ func firstIssue(iss []domain.Issue) string {
 
 // DownCommands 实现 driver.Stopper：按 pidfile 停掉本实例的 openvpn。
 //
-// 用 pkill -F（读 pidfile 取 pid）而不是按进程名匹配：后者会把同一台机器上
-// 其它 openvpn 实例一起杀掉。pidfile 不存在/进程已退出时 pkill 返回 1，接受它。
+// 按**本实例唯一的配置路径**匹配（pkill -f -- "--config <conf>"），而不是按进程名：
+//   按名字（pkill openvpn）会把同机其它实例一起杀掉；
+//   按 pidfile（pkill -F）在重启后 pid 被复用时会误杀无关进程。
+// 没有匹配进程时 pkill 返回 1，接受它（幂等停止）。
 func (d *ovpnDriver) DownCommands(p domain.Profile) []exec.Command {
 	if ValidateProfileID(p.ID) != nil {
 		return nil
 	}
 	return []exec.Command{
-		{Argv: []string{pkillBin, "-F", PidPath(p.ID)}, Timeout: stopTimeout, AcceptExitCodes: []int{1}},
+		{Argv: []string{pkillBin, "-TERM", "-f", "--", stopPattern(p.ID)}, Timeout: stopTimeout, AcceptExitCodes: []int{1}},
 	}
 }
 

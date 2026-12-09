@@ -58,8 +58,18 @@ func (s *Server) handleInstallDeps(w http.ResponseWriter, r *http.Request) {
 		seen[pkg] = true
 		pkgs = append(pkgs, pkg)
 	}
-	argv := append([]string{"/usr/bin/apt-get", "install", "-y"}, pkgs...)
-	res, err := s.d.Exec.Run(r.Context(), exec.Command{Argv: argv, Timeout: 5 * time.Minute})
+	// 非交互 + 保留现有配置：dpkg 在服务进程里**没有 stdin**，一旦弹 conffile 提示
+	// 就会一直等到 5 分钟超时，用户只会看到"安装失败"。这两个选项把它压成确定行为。
+	argv := append([]string{
+		"/usr/bin/apt-get", "install", "-y",
+		"-o", "Dpkg::Options::=--force-confold",
+		"-o", "Dpkg::Options::=--force-confdef",
+	}, pkgs...)
+	res, err := s.d.Exec.Run(r.Context(), exec.Command{
+		Argv:    argv,
+		Env:     []string{"DEBIAN_FRONTEND=noninteractive"},
+		Timeout: 5 * time.Minute,
+	})
 	if err != nil {
 		s.logr.Warn("install deps: exec failed", "error", err.Error())
 		WriteErr(w, http.StatusInternalServerError, "INSTALL_FAILED", "安装依赖失败", "查看服务日志")

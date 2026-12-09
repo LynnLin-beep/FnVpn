@@ -1,9 +1,13 @@
 package probe
 
 import (
+	"context"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
+
+	"github.com/LynnLin-beep/FnVpn/internal/exec"
 )
 
 // pidfile 指向活进程 → running；文件缺失/内容非法/进程不存在 → 明确 unknown 而不是"未运行"。
@@ -33,5 +37,18 @@ func TestCollectOpenVPN(t *testing.T) {
 	}
 	if st := CollectOpenVPN(pidPath, statusPath); st.Running {
 		t.Fatalf("进程不存在时不应报 running: %+v", st)
+	}
+}
+
+// 模拟模式绝不能谎称"已观测到未运行"：DryRun 的 Run 返回空结果，若照常解析
+// 会得到 observed=true + running=false，用户会以为隧道确实没起来。
+func TestCollectIKEv2DryRunIsUnknown(t *testing.T) {
+	ex := exec.NewDryRun(t.TempDir())
+	st := CollectIKEv2(context.Background(), ex, "fnv-x")
+	if st.Observed {
+		t.Fatalf("模拟模式必须 unknown，实际 %+v", st)
+	}
+	if !strings.Contains(st.Note, "模拟模式") {
+		t.Fatalf("必须说明原因: %q", st.Note)
 	}
 }

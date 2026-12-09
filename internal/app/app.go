@@ -155,6 +155,11 @@ func build(ctx context.Context, cfg config.Config, logger *slog.Logger, stderr i
 		go func() { _ = engine.Run(ctx) }()
 	}
 
+	// 开机重放：把启用且允许自启的实例重新拉起（NAS 重启后 VPN 接口不会自己回来）。
+	if ex.Mode() == exec.ModeLive {
+		go RestoreEnabled(ctx, st, sealer, applier, ex, logger)
+	}
+
 	denv := DoctorEnv(cfg)
 	// 路由检查要读本机 LAN 网段（守卫源维度的前提）；它存在 settings 里，
 	// 所以只能在这里补进去（DoctorEnv 本身是纯配置推导，不碰库）。

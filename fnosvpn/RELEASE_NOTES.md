@@ -1,3 +1,22 @@
+# 0.8.0
+
+**一轮主动排障，修掉 5 个会在真机上报错的问题：**
+
+1. **重启后隧道不恢复**（最严重）：`profiles.autostart` 从未被读取 —— NAS 一重启，
+   WireGuard/OpenVPN/IKEv2 的接口全部消失而面板仍显示"已启用"。现在启动时会重放
+   启用且允许自启的实例；重放时把代际归零，确保走"首次创建"而不是针对不存在接口的
+   `wg syncconf`。
+2. **OpenVPN 启动必失败**：`--writepid /run/fnosvpn/<id>.pid` 的目录没有任何代码创建
+   （ENOENT）。pid/status 改落到 profile 目录。
+3. **停止可能误杀**：原用 `pkill -F <pidfile>`，重启后 pid 被复用会杀掉无关进程。
+   改为按**本实例唯一配置路径**匹配（`pkill -TERM -f -- "--config <conf>"`）。
+4. **`.ovpn` 导入可能截断证书**：用 `strings.ToLower` 求下标时，非 ASCII 字符折叠后
+   字节数变化会让切片错位（导出的证书"能导入但永远握手失败"）。改为逐字节 ASCII 小写。
+5. **依赖安装可能卡死**：`apt-get` 在无 stdin 的服务进程里遇 conffile 提示会等到超时。
+   加 `DEBIAN_FRONTEND=noninteractive` 与 `--force-confold/--force-confdef`。
+
+另修：模拟模式下 IKEv2 状态曾谎称"已观测到未运行"（DryRun 返回空结果）→ 现在明确 unknown。
+
 # 0.7.0
 
 **依赖一键安装**（体检页）：

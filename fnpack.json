@@ -34,20 +34,20 @@
       "is_docker": false,
       "service_port": "8099",
       "releases": {
-        "0.7.1": {
-          "changelog": "实例状态接口按协议分派：OpenVPN 读 pidfile 与 --status（在线客户端数），IKEv2 查 swanctl --list-sas；查不到时明确返回 unknown 而不是误报未运行。",
-          "updated_at": "2026-12-09T22:25:00+08:00",
+        "0.8.0": {
+          "changelog": "修复重启后隧道不恢复（autostart 从未被使用）；OpenVPN pidfile 目录不存在导致启动失败、停止命令可能误杀无关进程；.ovpn 导入在含非 ASCII 内容时证书被错位截断；依赖安装非交互化。",
+          "updated_at": "2026-12-10T01:05:00+08:00",
           "os_min_version": "0.9.27",
           "packages": {
             "x86": {
-              "download_url": "./fnosvpn/fpk/fnosvpn_v0.7.1_amd64.fpk",
-              "sha256": "e0054722578bcc8d7748542fd1286a64aa4d94a729cd09ceaea80240fd2faebd",
-              "size": 5081296
+              "download_url": "./fnosvpn/fpk/fnosvpn_v0.8.0_amd64.fpk",
+              "sha256": "416be1436ec8a1ab8a811c48f21e37a34d0e9899a586703161af251dd5f02ec0",
+              "size": 5082651
             },
             "arm": {
-              "download_url": "./fnosvpn/fpk/fnosvpn_v0.7.1_arm64.fpk",
-              "sha256": "11038e3103708324551ba4d848acd9ef4b3ed353eef2c7c98a9a06987f54d492",
-              "size": 4678728
+              "download_url": "./fnosvpn/fpk/fnosvpn_v0.8.0_arm64.fpk",
+              "sha256": "1d7fd036b3e1bf352e1d14bf54179d0bd7a0b52552b60f4225cc24f3b6eb2b77",
+              "size": 4682369
             }
           }
         }

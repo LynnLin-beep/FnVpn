@@ -97,8 +97,14 @@ func TestRestartCommandsAreScopedAndTolerant(t *testing.T) {
 		t.Fatalf("应有 2 条命令（停 + 起），实际 %d", len(arts.Commands))
 	}
 	stop := arts.Commands[0]
-	if stop.Argv[0] != pkillBin || stop.Argv[1] != "-F" || stop.Argv[2] != PidPath(p.ID) {
-		t.Fatalf("停止命令必须按 pidfile：%v", stop.Argv)
+	joinedStop := strings.Join(stop.Argv, " ")
+	// 按唯一配置路径匹配，绝不按进程名/pidfile（后者会误杀同机其它实例或复用 pid 的进程）。
+	if stop.Argv[0] != pkillBin || !strings.Contains(joinedStop, "-f") ||
+		!strings.Contains(joinedStop, "--config "+ServerConfPath(p.ID)) {
+		t.Fatalf("停止命令必须按配置路径匹配：%v", stop.Argv)
+	}
+	if strings.Contains(joinedStop, " -F ") {
+		t.Fatalf("不得再用 pidfile 停止（pid 复用会误杀）：%v", stop.Argv)
 	}
 	if len(stop.AcceptExitCodes) != 1 || stop.AcceptExitCodes[0] != 1 {
 		t.Fatalf("必须接受退出码 1（没有实例）：%v", stop.AcceptExitCodes)
