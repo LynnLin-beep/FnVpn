@@ -6,6 +6,8 @@
 //   3. 错误信封解析成结构化对象（code/message/hint），页面据此分行展示，
 //      绝不把失败压成一句"失败"。私钥/PSK 从不进入本文件之外的任何状态。
 
+import { apiBaseFrom } from "./base";
+
 export type AuthState = {
   needs_setup: boolean;
   // default_password：仍在使用默认口令 111，界面必须常驻警示。
@@ -184,13 +186,21 @@ type ErrorEnvelope = {
   issues?: Issue[];
 };
 
-// API_BASE：以"文档所在目录"为基准，而不是站点根。
+// apiBaseFrom 从当前页面路径推断"应用挂载点"（实现在 base.ts，便于 Node 侧回归）。
 //
-// 原因：fnOS 统一网关可能把应用挂在子路径（如 /app/fnosvpn/）下，
-// 此时写死 /api/v1/... 会请求到网关根路径 → 404 → 页面白屏或登录失败。
-const API_BASE = (() => {
-  const dir = new URL(".", window.location.href).pathname; // 一定以 / 结尾
-  return dir === "/" ? "" : dir.replace(/\/+$/, "");
+// 为什么不能直接用 `new URL(".", href)`：那只在路径以 `/` 结尾（真·目录）时才对。
+// fnOS 网关把应用挂在 `/app/fnosvpn`（**没有尾斜杠**）时，new URL(".", …) 得到 `/app`
+// —— 于是前端把请求发到 `/app/api/v1/…`，网关不认识这个前缀，直接 404 not_found。
+// 症状特别容易被误读：登录页照常显示（探测失败被当成"未登录"），一提交就 404。
+//
+// 规则：把当前路径当成"应用目录"本身，除非它明显是一个文件（末段带扩展名）。
+export const API_BASE = apiBaseFrom(window.location.pathname);
+// API_FALLBACK 是"父目录"形态（/app/fnosvpn → /app）：仅在首次请求 404 时重试一次。
+// 覆盖反向代理把 index 服在 `/app/fnosvpn/` 而把 API 挂在 `/app/` 的少数部署。
+const API_FALLBACK = (() => {
+  const p = window.location.pathname.replace(/\/+$/, "");
+  const i = p.lastIndexOf("/");
+  return i <= 0 ? "" : p.slice(0, i);
 })();
 
 async function req<T>(path: string, init: RequestInit = {}): Promise<T> {
@@ -205,6 +215,12 @@ async function req<T>(path: string, init: RequestInit = {}): Promise<T> {
   try {
     const url = path.startsWith("/") ? API_BASE + path : path;
     res = await fetch(url, { ...init, method, headers, credentials: "same-origin" });
+    // 404 且基址还有"父目录"可选 ⇒ 换一个基址重试一次。
+    // 为什么安全：404 表示请求**没有被路由到任何处理器**，服务端没有产生副作用；
+    // 真正处理过的请求不会以 404 结束，因此重试不会造成重复提交。
+    if (res.status === 404 && API_FALLBACK !== API_BASE && path.startsWith("/")) {
+      res = await fetch(API_FALLBACK + path, { ...init, method, headers, credentials: "same-origin" });
+    }
   } catch {
     throw new ApiError(0, "NETWORK_ERROR", "无法连接管理服务", "确认 fnosvpn serve 仍在运行，且页面与其同源");
   }

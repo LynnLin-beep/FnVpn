@@ -1,7 +1,7 @@
 {
   "name": "fnosvpn-web",
   "private": true,
-  "version": "0.8.0",
+  "version": "0.8.1",
   "type": "module",
   "scripts": {
     "dev": "vite",
@@ -9,7 +9,8 @@
     "check:issues": "node --experimental-strip-types scripts/check-issues.mts",
     "build": "vite build && python3 ../scripts/inline-web.py dist",
     "preview": "vite preview",
-    "test": "node --experimental-strip-types scripts/check-issues.mts && node --experimental-strip-types scripts/check-policies.mts"
+    "test": "node --experimental-strip-types scripts/check-issues.mts && node --experimental-strip-types scripts/check-policies.mts && node --experimental-strip-types scripts/check-apibase.mts",
+    "check:apibase": "node --experimental-strip-types scripts/check-apibase.mts"
   },
   "dependencies": {
     "preact": "^10.22.0"

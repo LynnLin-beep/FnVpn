@@ -73,6 +73,9 @@ export function App() {
   const [authState, setAuthState] = useState<api.AuthState | null>(null);
   // 是否仍在使用默认口令（111）：为真时全局条与设置页都要警示。
   const [usingDefault, setUsingDefault] = useState(false);
+  // 启动探测失败：**不能**再静默渲染登录页 —— 那会让"请求打到了错误前缀（404）"
+  // 伪装成"未登录"，用户输入口令后收到 404 not_found，根本无从判断问题在哪。
+  const [bootErr, setBootErr] = useState<api.ApiError | null>(null);
   const [sess, setSess] = useState<api.Me | null>(null);
   const [route, setRoute] = useState<Route>(parse());
 
@@ -102,11 +105,39 @@ export function App() {
           setAuthed(false);
         }
       })
-      .catch(() => setAuthed(false));
+      .catch((e) => {
+        setBootErr(api.toApiError(e));
+        setAuthed(false);
+      });
     return () => removeEventListener("hashchange", onHash);
   }, []);
 
   if (authed === null) return <div class="boot muted">加载中…</div>;
+  // 探测失败（404/网络）且不是"未登录"：给出可诊断的说明，而不是登录表单。
+  if (bootErr && (bootErr.status === 404 || bootErr.code === "NETWORK_ERROR" || bootErr.status === 0)) {
+    return (
+      <div class="boot">
+        <div class="card">
+          <h2 style={{ marginTop: 0 }}>无法连接到管理服务</h2>
+          <p class="notice fail">
+            {bootErr.status === 404 ? "请求被路由到了不认识的前缀（HTTP 404）" : bootErr.message}
+          </p>
+          <p class="muted small mono">
+            页面路径：{location.pathname}
+            <br />
+            请求基址：{api.API_BASE || "（站点根）"}
+          </p>
+          <p class="muted small">
+            常见原因：通过网关子路径打开，但网关只代理了部分路径。请改用桌面上的
+            <strong>「FnVPN（独立端口）」</strong>入口（http://NAS地址:8099），或把这段信息发给维护者。
+          </p>
+          <button class="btn" type="button" onClick={() => location.reload()}>
+            重新加载
+          </button>
+        </div>
+      </div>
+    );
+  }
   if (authState?.needs_setup) {
     return (
       <Setup

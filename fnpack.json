@@ -34,20 +34,20 @@
       "is_docker": false,
       "service_port": "8099",
       "releases": {
-        "0.8.0": {
-          "changelog": "修复重启后隧道不恢复（autostart 从未被使用）；OpenVPN pidfile 目录不存在导致启动失败、停止命令可能误杀无关进程；.ovpn 导入在含非 ASCII 内容时证书被错位截断；依赖安装非交互化。",
-          "updated_at": "2026-12-10T01:05:00+08:00",
+        "0.8.1": {
+          "changelog": "修复首次登录报 404 not_found：网关把应用挂在无尾斜杠路径时前端算错 API 基址，请求打到未代理的前缀；同时探测失败不再静默回退登录页，改为可诊断提示（含页面路径与实际请求基址）。",
+          "updated_at": "2026-12-10T01:35:00+08:00",
           "os_min_version": "0.9.27",
           "packages": {
             "x86": {
-              "download_url": "./fnosvpn/fpk/fnosvpn_v0.8.0_amd64.fpk",
-              "sha256": "416be1436ec8a1ab8a811c48f21e37a34d0e9899a586703161af251dd5f02ec0",
-              "size": 5082651
+              "download_url": "./fnosvpn/fpk/fnosvpn_v0.8.1_amd64.fpk",
+              "sha256": "1cc98c0da616c2742b18ce4e7ca700d79529ecedf9aeffc19cdc8b14a6030114",
+              "size": 5083198
             },
             "arm": {
-              "download_url": "./fnosvpn/fpk/fnosvpn_v0.8.0_arm64.fpk",
-              "sha256": "1d7fd036b3e1bf352e1d14bf54179d0bd7a0b52552b60f4225cc24f3b6eb2b77",
-              "size": 4682369
+              "download_url": "./fnosvpn/fpk/fnosvpn_v0.8.1_arm64.fpk",
+              "sha256": "8d2a3bd78bbd4104d4cb1e93a32f419de6f16eb8ba6552bb3c787d7157c3d3ed",
+              "size": 4683332
             }
           }
         }
