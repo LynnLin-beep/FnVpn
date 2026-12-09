@@ -119,6 +119,22 @@ func DecodeSpec(blob []byte) (Spec, error) {
 		return nil, ErrUnsupportedSpec
 	}
 	switch env.Protocol {
+	case ProtoIKEv2:
+		switch env.Role {
+		case RoleServer:
+			var s IKEv2ServerSpec
+			if err := json.Unmarshal(raw, &s); err != nil {
+				return nil, fmt.Errorf("domain: decode ikev2/server spec: %w", err)
+			}
+			return s, nil
+		case RoleClient:
+			var s IKEv2ClientSpec
+			if err := json.Unmarshal(raw, &s); err != nil {
+				return nil, fmt.Errorf("domain: decode ikev2/client spec: %w", err)
+			}
+			return s, nil
+		}
+		return nil, ErrUnsupportedSpec
 	case ProtoOpenVPN:
 		switch env.Role {
 		case RoleServer:

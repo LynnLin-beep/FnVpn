@@ -9,7 +9,7 @@ type Proto = "wireguard" | "openvpn" | "ikev2";
 const protocols: { id: Proto; name: string; note: string; phase: string; ready: boolean }[] = [
   { id: "wireguard", name: "WireGuard", phase: "P1 可用", note: "UDP、内核态、配置短；手机/桌面客户端原生支持，扫码即连。", ready: true },
   { id: "openvpn", name: "OpenVPN", phase: "P3 可用（服务端）", note: "自带 CA 与证书签发，导出 .ovpn 即可导入官方客户端；客户端角色待后续。", ready: true },
-  { id: "ikev2", name: "IKEv2", phase: "后续阶段（P4）", note: "依赖 strongSwan（swanctl），落地在 P4。", ready: false },
+  { id: "ikev2", name: "IKEv2", phase: "P4 可用（服务端）", note: "Windows/iOS/Android 原生支持；用 PSK 认证，客户端只需填服务器、用户名与密钥。", ready: true },
 ];
 
 export function Profiles() {
@@ -27,6 +27,11 @@ export function Profiles() {
   // OpenVPN 服务端
   const [ovpnPort, setOvpnPort] = useState("1194");
   const [ovpnNetwork, setOvpnNetwork] = useState("10.8.0.0/24");
+
+  // IKEv2 服务端
+  const [ikeLocalID, setIkeLocalID] = useState("");
+  const [ikePool, setIkePool] = useState("10.20.0.0/24");
+  const [ikeLAN, setIkeLAN] = useState("");
 
   // 客户端（导入既有凭据）
   const [clientAddr, setClientAddr] = useState("10.181.0.2/24");
@@ -60,6 +65,22 @@ export function Profiles() {
   }, []);
 
   function payload(): api.CreateProfileReq {
+    if (proto === "ikev2" && role === "server") {
+      return {
+        name: name.trim(),
+        protocol: proto,
+        role,
+        // IKEv2 走 PSK；local_networks 是允许客户端访问的本机网段（逗号分隔可填多个）。
+        spec: {
+          local_id: ikeLocalID.trim(),
+          pool_cidr: ikePool.trim(),
+          local_networks: ikeLAN
+            .split(/[,，\s]+/)
+            .map((x) => x.trim())
+            .filter((x) => x !== ""),
+        },
+      };
+    }
     if (proto === "openvpn" && role === "server") {
       return {
         name: name.trim(),
@@ -210,7 +231,26 @@ export function Profiles() {
             </select>
           </label>
 
-          {proto === "openvpn" && role === "server" ? (
+          {proto === "ikev2" && role === "server" ? (
+            <>
+              <label class="field">
+                <span>本机 IKE 身份（客户端会填它）</span>
+                <input value={ikeLocalID} placeholder="vpn.example.com 或公网 IP" onInput={(e) => setIkeLocalID((e.target as HTMLInputElement).value)} />
+              </label>
+              <label class="field">
+                <span>客户端虚拟 IP 池</span>
+                <input value={ikePool} onInput={(e) => setIkePool((e.target as HTMLInputElement).value)} />
+              </label>
+              <label class="field">
+                <span>允许访问的本机网段（可留空）</span>
+                <input value={ikeLAN} placeholder="192.168.1.0/24，多个用逗号分隔" onInput={(e) => setIkeLAN((e.target as HTMLInputElement).value)} />
+              </label>
+              <p class="muted small" style={{ gridColumn: "1 / -1" }}>
+                需要宿主机安装 strongSwan（<code class="mono">apt install strongswan</code>）并让 charon 运行；「体检」会检查。
+                每个对端会自动生成各自的预共享密钥。
+              </p>
+            </>
+          ) : proto === "openvpn" && role === "server" ? (
             <>
               <label class="field">
                 <span>监听端口（UDP）</span>

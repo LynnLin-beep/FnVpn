@@ -253,3 +253,70 @@ func TestReExportOpenVPNPeerOvpn(t *testing.T) {
 		t.Fatalf("应作为附件下载，实际 %q", cd)
 	}
 }
+
+// IKEv2：创建实例 + 对端，对端返回 identity 与 PSK，服务端配置里能查到该 identity。
+func TestCreateIKEv2ServerAndPeer(t *testing.T) {
+	srv, _ := newTestServer(t, "pw-123456")
+	h := srv.Handler()
+	c, csrf := loginOK(t, h, "pw-123456")
+	hdr := authHdr(c.String(), csrf)
+
+	rec := doJSON(t, h, "POST", "/api/v1/profiles", map[string]any{
+		"name": "IKEv2 办公", "protocol": "ikev2", "role": "server",
+		"spec": map[string]any{
+			"local_id": "vpn.example.com", "pool_cidr": "10.20.0.0/24",
+			"local_networks": []string{"192.168.1.0/24"},
+		},
+	}, hdr)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("create ikev2: %d %s", rec.Code, rec.Body.String())
+	}
+	var prof struct {
+		ID     string         `json:"id"`
+		Issues []domain.Issue `json:"issues"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &prof); err != nil || prof.ID == "" {
+		t.Fatalf("body: %s", rec.Body.String())
+	}
+	for _, iss := range prof.Issues {
+		if iss.Code == "PLAN_FAILED" {
+			t.Fatalf("IKEv2 计划应能生成: %s", iss.Message)
+		}
+	}
+
+	rec = doJSON(t, h, "POST", "/api/v1/profiles/"+prof.ID+"/peers",
+		map[string]string{"name": "我的 iPhone"}, hdr)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("create peer: %d %s", rec.Code, rec.Body.String())
+	}
+	var peer struct {
+		ID         string `json:"id"`
+		Identity   string `json:"identity"`
+		ConfigText string `json:"config_text"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &peer); err != nil {
+		t.Fatalf("peer body: %s", rec.Body.String())
+	}
+	if peer.Identity == "" || peer.Identity != peer.ID {
+		t.Fatalf("identity 应等于对端 ID，实际 %q vs %q", peer.Identity, peer.ID)
+	}
+	for _, want := range []string{"服务器地址", "用户名/ID", "预共享密钥", "vpn.example.com"} {
+		if !strings.Contains(peer.ConfigText, want) {
+			t.Fatalf("接入信息缺少 %q:\n%s", want, peer.ConfigText)
+		}
+	}
+
+	// 计划里必须包含该 identity 的 secret（服务端据此认证这台设备）。
+	// 计划响应只回文件路径/大小/哈希（内容不外泄），因此这里断言产物存在与命令正确；
+	// swanctl.conf 里是否真的写入了该 identity 由 driver 的渲染测试负责。
+	plan := doJSON(t, h, "POST", "/api/v1/profiles/"+prof.ID+"/plan", nil, hdr)
+	if plan.Code != http.StatusOK {
+		t.Fatalf("plan: %d %s", plan.Code, plan.Body.String())
+	}
+	if !strings.Contains(plan.Body.String(), "--load-creds") {
+		t.Fatalf("必须包含 swanctl 装载命令: %s", plan.Body.String())
+	}
+	if !strings.Contains(plan.Body.String(), "swanctl.conf") {
+		t.Fatalf("IKEv2 计划必须产出 swanctl.conf: %s", plan.Body.String())
+	}
+}

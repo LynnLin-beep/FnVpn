@@ -468,9 +468,8 @@ func TestDecodeSpecUnsupportedCombination(t *testing.T) {
 		role     Role
 		spec     Spec
 	}{
-		// OpenVPN 自 0.3.0 起已支持，不再属于"未知组合"；保留 ikev2 与非法 role 两类。
-		{"ikev2 server", ProtoIKEv2, RoleServer, validServerSpec()},
-		{"ikev2 client", ProtoIKEv2, RoleClient, validClientSpec()},
+		// 三种协议都已支持：用"不存在的协议名"与非法 role 代表未知组合。
+		{"unknown protocol", Protocol("nope"), RoleServer, validServerSpec()},
 		{"wireguard empty role", ProtoWireGuard, "", validServerSpec()},
 		{"wireguard unknown role", ProtoWireGuard, "gateway", validClientSpec()},
 		{"empty protocol", "", RoleServer, validServerSpec()},
@@ -619,8 +618,8 @@ func TestDecodeSpecValidated(t *testing.T) {
 	})
 
 	t.Run("unsupported combination", func(t *testing.T) {
-		// OpenVPN 自 0.3.0 起已支持；这里用 IKEv2（尚未实现）代表"未知组合"。
-		blob, err := EncodeSpec(ProtoIKEv2, RoleServer, validServerSpec())
+		// 三种协议都已支持：用不存在的协议名代表"未知组合"。
+		blob, err := EncodeSpec(Protocol("nope"), RoleServer, validServerSpec())
 		if err != nil {
 			t.Fatalf("encode: %v", err)
 		}

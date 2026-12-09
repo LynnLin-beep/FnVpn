@@ -195,6 +195,9 @@ func (s *Server) specFromReq(protocol, role string, raw json.RawMessage, keepPri
 	if protocol == string(domain.ProtoOpenVPN) {
 		return s.openVPNSpecFromReq(domain.Role(role), raw, keepPrivateKey)
 	}
+	if protocol == string(domain.ProtoIKEv2) {
+		return s.ikev2SpecFromReq(domain.Role(role), raw)
+	}
 	if protocol != string(domain.ProtoWireGuard) {
 		return nil, fmt.Errorf("暂不支持协议 %q（当前支持 wireguard / openvpn）", protocol)
 	}
@@ -456,6 +459,59 @@ func (s *Server) openVPNSpecFromReq(role domain.Role, raw json.RawMessage, prevC
 		MTU: sp.MTU, DNS: dns, PushRoutes: push, RedirectGateway: sp.RedirectGateway,
 		Cipher: sp.Cipher, Keepalive: sp.Keepalive,
 		CAKeyPEM: caKey, CACertPEM: caCert, ServerCertPEM: srvCert, ServerKeyPEM: srvKey, TLSCryptKey: tlsKey,
+	}, nil
+}
+
+// ikev2SpecFromReq 构造 IKEv2 服务端规格。
+//
+// 与 OpenVPN 的取舍：IKEv2 走 **PSK**，不需要 CA/证书；客户端只需
+// "服务器地址 + 自己的 identity + 预共享密钥"三项，手机端体验最好。
+// 默认密钥（spec.PSK）可选：留空时只认每个对端各自的密钥。
+func (s *Server) ikev2SpecFromReq(role domain.Role, raw json.RawMessage) (domain.Spec, error) {
+	if role != domain.RoleServer {
+		return nil, errors.New("IKEv2 客户端请用系统自带客户端（Windows/iOS/Android 原生支持），本面板只做服务端")
+	}
+	var sp struct {
+		LocalID       string   `json:"local_id"`
+		PoolCIDR      string   `json:"pool_cidr"`
+		LocalNetworks []string `json:"local_networks"`
+		DNS           []string `json:"dns"`
+		Proposal      string   `json:"proposal"`
+		PSK           string   `json:"psk"`
+	}
+	if len(raw) > 0 {
+		if err := json.Unmarshal(raw, &sp); err != nil {
+			return nil, err
+		}
+	}
+	pool := netip.MustParsePrefix("10.20.0.0/24")
+	if strings.TrimSpace(sp.PoolCIDR) != "" {
+		pf, err := netip.ParsePrefix(strings.TrimSpace(sp.PoolCIDR))
+		if err != nil {
+			return nil, fmt.Errorf("pool_cidr: %w", err)
+		}
+		pool = pf
+	}
+	var nets []netip.Prefix
+	for _, n := range sp.LocalNetworks {
+		n = strings.TrimSpace(n)
+		if n == "" {
+			continue
+		}
+		pf, err := netip.ParsePrefix(n)
+		if err != nil {
+			return nil, fmt.Errorf("local_networks: %w", err)
+		}
+		nets = append(nets, pf)
+	}
+	dns, err := parseOptionalAddrs(sp.DNS)
+	if err != nil {
+		return nil, fmt.Errorf("dns: %w", err)
+	}
+	return domain.IKEv2ServerSpec{
+		LocalID: strings.TrimSpace(sp.LocalID), PoolCIDR: pool,
+		LocalNetworks: nets, DNS: dns, Proposal: strings.TrimSpace(sp.Proposal),
+		PSK: strings.TrimSpace(sp.PSK),
 	}, nil
 }
 

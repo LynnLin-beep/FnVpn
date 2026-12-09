@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"errors"
+	"fmt"
 	"net"
 	"net/http"
 	"net/netip"
@@ -136,9 +137,16 @@ func (s *Server) handleCreatePeer(w http.ResponseWriter, r *http.Request) {
 		WriteErr(w, http.StatusUnprocessableEntity, "ROLE_MISMATCH", "只有服务端实例可以新增对端", "")
 		return
 	}
-	// 协议分派：OpenVPN 对端是"签发一张客户端证书"，与 WireGuard 的密钥对模型不同。
+	// 协议分派：三种协议的"对端"含义不同 ——
+	//   WireGuard：密钥对（Curve25519）+ 可选 PSK
+	//   OpenVPN  ：CA 签发的一张客户端证书
+	//   IKEv2    ：identity + 预共享密钥（PSK），地址由服务端池动态分配
 	if ovpn, ok := p.Spec.(domain.OpenVPNServerSpec); ok {
 		s.createOpenVPNPeer(w, r, p, ovpn)
+		return
+	}
+	if ik, ok := p.Spec.(domain.IKEv2ServerSpec); ok {
+		s.createIKEv2Peer(w, r, p, ik)
 		return
 	}
 	spec, ok := p.Spec.(domain.WGServerSpec)
@@ -476,6 +484,88 @@ func (s *Server) createOpenVPNPeer(w http.ResponseWriter, r *http.Request, p *do
 		"config_text": ovpnText,
 		"qr_png":      qrDataURL(qrPNG),
 		"qr_note":     qrNote,
+	})
+}
+
+// createIKEv2Peer 创建 IKEv2 对端：生成 PSK 并给出客户端接入信息。
+//
+// identity 直接用对端 ID（创建后不变）：它既写进服务端 secrets，也是客户端
+// 配置里的"用户名"。地址由服务端 IP 池动态分配，因此这里不预分配 tunnel_ip。
+func (s *Server) createIKEv2Peer(w http.ResponseWriter, r *http.Request, p *domain.Profile, spec domain.IKEv2ServerSpec) {
+	ctx := r.Context()
+	var req struct {
+		Name string `json:"name"`
+		Kind string `json:"kind"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&req); err != nil {
+		WriteErr(w, http.StatusBadRequest, "BAD_JSON", "请求体不是合法 JSON", "")
+		return
+	}
+	req.Name = strings.TrimSpace(req.Name)
+	if req.Name == "" {
+		WriteErr(w, http.StatusBadRequest, "NAME_REQUIRED", "请填写对端名称", "")
+		return
+	}
+	kind := domain.PeerDevice
+	if req.Kind != "" {
+		switch k := domain.PeerKind(req.Kind); k {
+		case domain.PeerDevice, domain.PeerSite, domain.PeerUser:
+			kind = k
+		default:
+			WriteErr(w, http.StatusUnprocessableEntity, "KIND_INVALID", "对端类型非法", "可选 device|site|user")
+			return
+		}
+	}
+	if s.d.Sealer == nil {
+		writeMappedErr(w, errSealerMissing, http.StatusInternalServerError, "INTERNAL", "创建对端失败")
+		return
+	}
+	psk, err := pki.GeneratePresharedKey()
+	if err != nil {
+		WriteErr(w, http.StatusInternalServerError, "INTERNAL", "生成预共享密钥失败", "")
+		return
+	}
+	sealed, err := s.d.Sealer.Seal([]byte(psk))
+	if err != nil {
+		WriteErr(w, http.StatusInternalServerError, "INTERNAL", "封存预共享密钥失败", "")
+		return
+	}
+	peerID, err := newPeerID()
+	if err != nil {
+		WriteErr(w, http.StatusInternalServerError, "INTERNAL", "生成对端 ID 失败", "")
+		return
+	}
+	peer := &domain.Peer{ID: peerID, ProfileID: p.ID, Name: req.Name, Kind: kind,
+		Enabled: true, CreatedAt: s.d.Now().UTC()}
+	if err := s.d.Store.CreatePeer(ctx, peer, sealed); err != nil {
+		s.writePeerCreateErr(w, r, p.ID, peer.Name, err)
+		return
+	}
+	_ = s.d.Store.AppendEvent(ctx, store.Event{Kind: "peer.added", ProfileID: p.ID, PeerID: peer.ID,
+		Message: "新增对端 " + peer.Name, Actor: s.clientIP(r)})
+	_ = s.d.Store.AppendEvent(ctx, store.Event{Kind: "peer.key_exported", Severity: "audit",
+		ProfileID: p.ID, PeerID: peer.ID, Actor: s.clientIP(r),
+		Message: "导出对端 " + peer.Name + " 的 IKEv2 接入信息（一次性）"})
+
+	// 客户端接入信息：不是"可导入的配置文件"（各平台 UI 差异太大），
+	// 而是三行可照抄的参数 + 一段 swanctl 片段（给 Linux 客户端直接用）。
+	var b strings.Builder
+	fmt.Fprintf(&b, "# FnVPN IKEv2 接入信息（服务器：%s）\n", spec.LocalID)
+	fmt.Fprintf(&b, "服务器地址 : %s\n", spec.LocalID)
+	fmt.Fprintf(&b, "用户名/ID  : %s\n", peer.ID)
+	fmt.Fprintf(&b, "预共享密钥 : %s\n", psk)
+	fmt.Fprintf(&b, "\n# Windows / iOS / Android：新建 IKEv2 VPN，类型选「预共享密钥」，按上面三项填写。\n")
+	fmt.Fprintf(&b, "# Linux（strongSwan）客户端可直接用：\n")
+	fmt.Fprintf(&b, "connections {\n  fnv-client {\n    remote_addrs = %s\n    local {{ auth = psk  id = %s }}\n    remote {{ auth = psk  id = %s }}\n    children {{ fnv-client-child {{ remote_ts = 0.0.0.0/0 }} }}\n  }}\n}\nsecrets {{ ike-fnv {{ id = %s  secret = \"%s\" }} }}\n",
+		spec.LocalID, peer.ID, spec.LocalID, peer.ID, psk)
+
+	qrPNG, _ := bundle.QRPNG(peer.ID, peerQRSize)
+	WriteJSON(w, http.StatusCreated, map[string]any{
+		"id": peer.ID, "name": peer.Name, "kind": peer.Kind,
+		"identity": peer.ID, "endpoint": spec.LocalID,
+		"config_text": b.String(),
+		"qr_png":      qrDataURL(qrPNG),
+		"qr_note":     "二维码仅含用户名（密钥请从下方文本复制）",
 	})
 }
 

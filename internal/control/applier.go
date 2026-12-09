@@ -37,6 +37,7 @@ import (
 
 	"github.com/LynnLin-beep/FnVpn/internal/domain"
 	"github.com/LynnLin-beep/FnVpn/internal/driver"
+	_ "github.com/LynnLin-beep/FnVpn/internal/driver/ikev2"   // 驱动 init 自注册
 	_ "github.com/LynnLin-beep/FnVpn/internal/driver/openvpn" // 驱动 init 自注册
 	"github.com/LynnLin-beep/FnVpn/internal/driver/wireguard"
 	"github.com/LynnLin-beep/FnVpn/internal/exec"

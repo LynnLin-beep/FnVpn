@@ -1,3 +1,17 @@
+# 0.4.0
+
+**IKEv2（strongSwan）服务端上线** —— 三种协议齐了：WireGuard / OpenVPN / IKEv2。
+
+- 新建实例可选 **IKEv2**：填「本机 IKE 身份 + 客户端 IP 池 + 允许访问的本机网段」
+- 「新增对端」生成该设备专属的 **预共享密钥（PSK）**，并给出三行接入信息
+  （服务器 / 用户名=对端 ID / 密钥）——Windows、iOS、Android 用系统自带 IKEv2 客户端即可
+- 服务端渲染一份 `swanctl.conf`：connections（IKE/CHILD 提案、dpd）、pools（虚拟 IP）、
+  secrets（服务端默认密钥 + 每台对端的 identity:PSK）
+- 启停：`swanctl --load-conns/--load-creds` 装载，`swanctl --terminate --ike` 停止
+- 体检新增 `ikev2-strongswan`：缺 swanctl 或 charon 未运行都会给出可执行命令
+
+前置条件：`apt install strongswan` 并让 charon 运行（`systemctl enable --now strongswan-starter`）。
+
 # 0.3.0
 
 **OpenVPN 服务端上线（原生，不用 Docker）**：
