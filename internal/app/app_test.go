@@ -268,8 +268,11 @@ func TestSetupPasswordNeverReachesLogger(t *testing.T) {
 	if strings.Contains(logBuf.String(), pw) {
 		t.Fatal("管理员口令泄露进了 logger")
 	}
-	if strings.Contains(logBuf.String(), auth.DefaultAdminPassword) {
-		t.Fatal("默认口令明文不应出现在日志里")
+	// 不要用 "111" 这种短串去搜日志：trace id / 耗时里出现 "111" 纯属巧合，
+	// 断言会变成随机失败。默认口令是否被打印由 stderr 那条测试负责，
+	// 这里只钉"用户设置的口令绝不出现在 logger 里"。
+	if strings.Contains(logBuf.String(), "默认管理员口令") {
+		t.Fatal("引导提示不应写进 logger（它属于 stderr 那一屏）")
 	}
 }
 
