@@ -206,3 +206,28 @@ func TestRenderClientOvpnIsSelfContained(t *testing.T) {
 		t.Fatal("缺 CA 必须报错")
 	}
 }
+
+// 策略路由：客户端配置必须带上实例自己的 fwmark，否则隧道外层包会被 ip rule 吸回（自环）。
+func TestClientConfCarriesMark(t *testing.T) {
+	sp := domain.OpenVPNClientSpec{
+		RemoteHost: "vpn.example.com", RemotePort: 1194, Proto: "udp",
+		CACertPEM:     "-----BEGIN CERTIFICATE-----\nCA\n-----END CERTIFICATE-----\n",
+		ClientCertPEM: "-----BEGIN CERTIFICATE-----\nC\n-----END CERTIFICATE-----\n",
+		ClientKeyPEM:  "-----BEGIN EC PRIVATE KEY-----\nK\n-----END EC PRIVATE KEY-----\n",
+	}
+	p := domain.Profile{ID: "ovpn-cli002", Protocol: domain.ProtoOpenVPN, Role: domain.RoleClient,
+		TableID: 7, Mark: 0x5607, Spec: sp}
+	arts, err := New().Plan(p, nil)
+	if err != nil {
+		t.Fatalf("plan: %v", err)
+	}
+	var conf string
+	for _, f := range arts.Files {
+		if strings.HasSuffix(f.Path, "client.conf") {
+			conf = string(f.Data)
+		}
+	}
+	if !strings.Contains(conf, "mark 22023") { // 0x5607 = 22023
+		t.Fatalf("client.conf 必须带 fwmark:\n%s", conf)
+	}
+}

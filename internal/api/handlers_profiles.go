@@ -15,6 +15,7 @@ import (
 
 	"github.com/LynnLin-beep/FnVpn/internal/control"
 	"github.com/LynnLin-beep/FnVpn/internal/domain"
+	"github.com/LynnLin-beep/FnVpn/internal/driver/openvpn"
 	"github.com/LynnLin-beep/FnVpn/internal/driver/wireguard"
 	"github.com/LynnLin-beep/FnVpn/internal/exec"
 	"github.com/LynnLin-beep/FnVpn/internal/pki"
@@ -318,7 +319,17 @@ func parseOptionalAddrs(in []string) ([]netip.Addr, error) {
 }
 
 // specIssues 把一次解析错误包装成 issue 列表，保证 422 的响应形状统一。
+// specWithIssues 让"解析阶段已经知道具体哪里错"的场景把逐条 issue 透给调用方
+// （典型：导入 .ovpn 时缺 <ca>/<key>）。否则用户只会看到一条笼统的 SPEC_INVALID。
+type specWithIssues struct{ issues []domain.Issue }
+
+func (e *specWithIssues) Error() string { return "spec has issues" }
+
 func specIssues(err error) []domain.Issue {
+	var sw *specWithIssues
+	if errors.As(err, &sw) && len(sw.issues) > 0 {
+		return sw.issues
+	}
 	return []domain.Issue{{
 		Field: "spec", Code: "SPEC_INVALID", Severity: domain.SeverityError,
 		Message: "规格无法解析", Hint: redactSecrets(err.Error()),
@@ -373,8 +384,27 @@ func (s *Server) openVPNSpecFromReq(role domain.Role, raw json.RawMessage, prevC
 			return nil, err
 		}
 	}
-	if role != domain.RoleServer {
-		return nil, errors.New("OpenVPN 客户端角色的图形化创建尚未开放（可用导入 .ovpn）")
+	if role == domain.RoleClient {
+		// 客户端角色：粘贴一份 .ovpn，解析出连接参数与内联凭据。
+		var in struct {
+			OvpnText string `json:"ovpn_text"`
+		}
+		if len(raw) > 0 {
+			if err := json.Unmarshal(raw, &in); err != nil {
+				return nil, err
+			}
+		}
+		if strings.TrimSpace(in.OvpnText) == "" {
+			return nil, errors.New("请粘贴 .ovpn 内容（需含 <ca>/<cert>/<key> 内联段）")
+		}
+		sp, iss, err := openvpn.ParseClientOvpn(in.OvpnText)
+		if err != nil {
+			return nil, err
+		}
+		if len(iss) > 0 {
+			return nil, &specWithIssues{issues: iss}
+		}
+		return sp, nil
 	}
 
 	port := sp.ListenPort

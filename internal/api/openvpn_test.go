@@ -320,3 +320,65 @@ func TestCreateIKEv2ServerAndPeer(t *testing.T) {
 		t.Fatalf("IKEv2 计划必须产出 swanctl.conf: %s", plan.Body.String())
 	}
 }
+
+// OpenVPN 客户端角色：粘贴 .ovpn 即可创建实例（解析 remote 与内联证书）。
+func TestImportOpenVPNClientProfile(t *testing.T) {
+	srv, _ := newTestServer(t, "pw-123456")
+	h := srv.Handler()
+	c, csrf := loginOK(t, h, "pw-123456")
+	hdr := authHdr(c.String(), csrf)
+
+	ovpn := `client
+proto udp
+remote vpn.example.org 1194
+remote-cert-tls server
+<ca>
+-----BEGIN CERTIFICATE-----
+CA
+-----END CERTIFICATE-----
+</ca>
+<cert>
+-----BEGIN CERTIFICATE-----
+CERT
+-----END CERTIFICATE-----
+</cert>
+<key>
+-----BEGIN PRIVATE KEY-----
+KEY
+-----END PRIVATE KEY-----
+</key>
+`
+	rec := doJSON(t, h, "POST", "/api/v1/profiles", map[string]any{
+		"name": "连公司", "protocol": "openvpn", "role": "client",
+		"spec": map[string]any{"ovpn_text": ovpn},
+	}, hdr)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("import client: %d %s", rec.Code, rec.Body.String())
+	}
+	var prof struct {
+		ID     string         `json:"id"`
+		Issues []domain.Issue `json:"issues"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &prof)
+	for _, iss := range prof.Issues {
+		if iss.Code == "PLAN_FAILED" {
+			t.Fatalf("导入后应能生成计划: %s", iss.Message)
+		}
+	}
+	plan := doJSON(t, h, "POST", "/api/v1/profiles/"+prof.ID+"/plan", nil, hdr)
+	if plan.Code != http.StatusOK || !strings.Contains(plan.Body.String(), "client.conf") {
+		t.Fatalf("客户端计划应产出 client.conf: %s", plan.Body.String())
+	}
+
+	// 缺内联证书必须 422 且把具体 issue 透出来（不是笼统 SPEC_INVALID）。
+	rec = doJSON(t, h, "POST", "/api/v1/profiles", map[string]any{
+		"name": "坏的", "protocol": "openvpn", "role": "client",
+		"spec": map[string]any{"ovpn_text": "client\nremote a.example 1194\n"},
+	}, hdr)
+	if rec.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("缺证书必须 422，实际 %d %s", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), "INLINE_MISSING") {
+		t.Fatalf("应给出 INLINE_MISSING 具体原因: %s", rec.Body.String())
+	}
+}

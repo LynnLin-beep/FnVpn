@@ -8,7 +8,7 @@ type Proto = "wireguard" | "openvpn" | "ikev2";
 
 const protocols: { id: Proto; name: string; note: string; phase: string; ready: boolean }[] = [
   { id: "wireguard", name: "WireGuard", phase: "P1 可用", note: "UDP、内核态、配置短；手机/桌面客户端原生支持，扫码即连。", ready: true },
-  { id: "openvpn", name: "OpenVPN", phase: "P3 可用（服务端）", note: "自带 CA 与证书签发，导出 .ovpn 即可导入官方客户端；客户端角色待后续。", ready: true },
+  { id: "openvpn", name: "OpenVPN", phase: "可用（服务端 / 客户端导入）", note: "服务端自带 CA 与证书签发；客户端可粘贴现成 .ovpn 直接接入。", ready: true },
   { id: "ikev2", name: "IKEv2", phase: "P4 可用（服务端）", note: "Windows/iOS/Android 原生支持；用 PSK 认证，客户端只需填服务器、用户名与密钥。", ready: true },
 ];
 
@@ -27,6 +27,9 @@ export function Profiles() {
   // OpenVPN 服务端
   const [ovpnPort, setOvpnPort] = useState("1194");
   const [ovpnNetwork, setOvpnNetwork] = useState("10.8.0.0/24");
+
+  // OpenVPN 客户端：粘贴 .ovpn
+  const [ovpnText, setOvpnText] = useState("");
 
   // IKEv2 服务端
   const [ikeLocalID, setIkeLocalID] = useState("");
@@ -65,6 +68,9 @@ export function Profiles() {
   }, []);
 
   function payload(): api.CreateProfileReq {
+    if (proto === "openvpn" && role === "client") {
+      return { name: name.trim(), protocol: proto, role, spec: { ovpn_text: ovpnText } };
+    }
     if (proto === "ikev2" && role === "server") {
       return {
         name: name.trim(),
@@ -231,7 +237,23 @@ export function Profiles() {
             </select>
           </label>
 
-          {proto === "ikev2" && role === "server" ? (
+          {proto === "openvpn" && role === "client" ? (
+            <>
+              <label class="field" style={{ gridColumn: "1 / -1" }}>
+                <span>.ovpn 内容（需含 &lt;ca&gt;/&lt;cert&gt;/&lt;key&gt; 内联段）</span>
+                <textarea
+                  rows={10}
+                  class="mono"
+                  placeholder={"client\nproto udp\nremote vpn.example.com 1194\n<ca>…</ca>\n<cert>…</cert>\n<key>…</key>"}
+                  value={ovpnText}
+                  onInput={(e) => setOvpnText((e.target as HTMLTextAreaElement).value)}
+                />
+              </label>
+              <p class="muted small" style={{ gridColumn: "1 / -1" }}>
+                导入只读取连接参数与内联证书；配置里的 script-security/up/plugin 等会执行命令的指令会被忽略。
+              </p>
+            </>
+          ) : proto === "ikev2" && role === "server" ? (
             <>
               <label class="field">
                 <span>本机 IKE 身份（客户端会填它）</span>

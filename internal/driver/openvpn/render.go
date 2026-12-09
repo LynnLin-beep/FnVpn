@@ -208,6 +208,11 @@ func clientConf(p domain.Profile, s domain.OpenVPNClientSpec, dir string) string
 	w("nobind")
 	w("persist-key")
 	w("persist-tun")
+	// 策略路由：客户端发出的隧道外层包必须带上自己的 fwmark，否则会被
+	// 我们自己的 ip rule 再吸回隧道（自环）。mark 值与 P2 的 mark 体系同源。
+	if p.Mark != 0 {
+		w("mark %d", p.Mark)
+	}
 	if s.MTU > 0 {
 		w("tun-mtu %d", s.MTU)
 	}

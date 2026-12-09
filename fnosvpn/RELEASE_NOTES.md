@@ -1,3 +1,16 @@
+# 0.5.0
+
+**OpenVPN 客户端上线（粘贴 .ovpn 即接入）**
+
+- 新建实例选 OpenVPN + 角色「客户端」→ 粘贴一份 .ovpn（含 `<ca>/<cert>/<key>` 内联段）
+- 解析 `remote`/`proto`/`remote-cert-tls`，抽取内联证书；`script-security`/`up`/`down`/`plugin`
+  这类会执行命令的指令**一律忽略**（导入的配置来自第三方，不能把它的钩子塞进我们的渲染结果）
+- 缺内联证书会明确报 `INLINE_MISSING`（而不是笼统的「规格无法解析」）
+- 客户端配置写入实例的 **fwmark**（`mark <n>`）：接入 P2 策略路由时隧道外层包不会被自己的
+  ip rule 吸回去（自环）
+
+至此三种协议齐备：WireGuard（服务端/客户端）、OpenVPN（服务端 + 客户端导入）、IKEv2（服务端）。
+
 # 0.4.0
 
 **IKEv2（strongSwan）服务端上线** —— 三种协议齐了：WireGuard / OpenVPN / IKEv2。
