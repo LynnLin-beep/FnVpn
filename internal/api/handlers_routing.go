@@ -23,7 +23,6 @@ import (
 
 	"github.com/LynnLin-beep/FnVpn/internal/control"
 	"github.com/LynnLin-beep/FnVpn/internal/domain"
-	"github.com/LynnLin-beep/FnVpn/internal/driver/wireguard"
 	"github.com/LynnLin-beep/FnVpn/internal/netctl"
 	"github.com/LynnLin-beep/FnVpn/internal/policy"
 	"github.com/LynnLin-beep/FnVpn/internal/routing"
@@ -234,7 +233,10 @@ func (s *Server) handleRouteVerify(w http.ResponseWriter, r *http.Request) {
 	}
 	iface := p.Iface
 	if iface == "" && p.TableID > 0 {
-		iface = wireguard.IfaceName(p.TableID)
+		iface = p.Iface
+		if iface == "" {
+			iface = ifaceNameFor(p.Protocol, p.TableID)
+		}
 	}
 	mark := p.Mark
 	if mark == 0 && p.TableID > 0 {

@@ -319,6 +319,21 @@ func parseOptionalAddrs(in []string) ([]netip.Addr, error) {
 }
 
 // specIssues 把一次解析错误包装成 issue 列表，保证 422 的响应形状统一。
+// ifaceNameFor 返回该协议在某 idx 下的隧道接口名。
+//
+// WireGuard → fnv-wg<idx>；OpenVPN → fnv-ovpn<idx>；IKEv2 → 空（charon 自管 tun，
+// 这类实例不参与我们自己的策略路由编译）。
+func ifaceNameFor(proto domain.Protocol, idx int) string {
+	switch proto {
+	case domain.ProtoOpenVPN:
+		return openvpn.IfaceName(idx)
+	case domain.ProtoIKEv2:
+		return ""
+	default:
+		return wireguard.IfaceName(idx)
+	}
+}
+
 // specWithIssues 让"解析阶段已经知道具体哪里错"的场景把逐条 issue 透给调用方
 // （典型：导入 .ovpn 时缺 <ca>/<key>）。否则用户只会看到一条笼统的 SPEC_INVALID。
 type specWithIssues struct{ issues []domain.Issue }
@@ -600,7 +615,7 @@ func (s *Server) handleCreateProfile(w http.ResponseWriter, r *http.Request) {
 	p := &domain.Profile{
 		ID: id, Name: req.Name, Protocol: domain.Protocol(req.Protocol), Role: domain.Role(req.Role),
 		Spec: spec, State: domain.StateDraft, TableID: idx,
-		Iface:     wireguard.IfaceName(idx),
+		Iface:     ifaceNameFor(domain.Protocol(req.Protocol), idx),
 		Mark:      wireguardMark(idx),
 		CreatedAt: now, UpdatedAt: now,
 	}
@@ -1062,7 +1077,10 @@ func (s *Server) handleProfileStatus(w http.ResponseWriter, r *http.Request) {
 	}
 	iface := p.Iface
 	if iface == "" && p.TableID > 0 {
-		iface = wireguard.IfaceName(p.TableID)
+		iface = p.Iface
+		if iface == "" {
+			iface = ifaceNameFor(p.Protocol, p.TableID)
+		}
 	}
 	st, perr := probe.NewWireGuard(s.d.Exec).Collect(r.Context(), iface)
 	if perr != nil {

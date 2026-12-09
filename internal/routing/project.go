@@ -87,8 +87,19 @@ func ProjectTunnel(p domain.Profile, peers []domain.Peer, up TunnelUpFunc) (poli
 			Hint:    "重新分配实例编号",
 		}}
 	}
+	iface := p.Iface
+	if iface == "" {
+		iface = policy.IfaceForProtocol(p.Protocol, p.TableID)
+	}
+	// 接口名解析不出（IKEv2：charon 自己管 tun）⇒ 不参与我们的策略路由编译。
+	// 这不是错误：那些实例的分流由 strongSwan 自己的 install_routes 负责。
+	if iface == "" {
+		return policy.Tunnel{}, false, nil
+	}
 	addr, ok := specAddress(p.Spec)
-	if !ok {
+	// OpenVPN 客户端的隧道地址由服务端动态分配，本地拿不到静态源地址：
+	// 此时仍可为它建 mark/table 规则（fwmark 写进了 client.conf），只是探测不能绑源。
+	if !ok && p.Spec.Protocol() == domain.ProtoWireGuard {
 		return policy.Tunnel{}, false, []domain.Issue{{
 			Field: "address", Code: "TUNNEL_ADDRESS_INVALID", Severity: domain.SeverityError,
 			Message: "实例 " + p.Name + " 的地址无效，无法确定隧道源地址",
@@ -101,7 +112,7 @@ func ProjectTunnel(p domain.Profile, peers []domain.Peer, up TunnelUpFunc) (poli
 	}
 	return policy.Tunnel{
 		ProfileID:  p.ID,
-		Iface:      policy.IfaceFor(p.TableID),
+		Iface:      iface,
 		Idx:        p.TableID,
 		Mark:       policy.TunnelMark(p.TableID),
 		Table:      policy.TunnelTable(p.TableID),
@@ -127,6 +138,13 @@ func allowedPrefixesOf(p domain.Profile, peers []domain.Peer) []netip.Prefix {
 		return clientAllowedPrefixes(s)
 	case domain.WGServerSpec:
 		return serverAllowedPrefixes(p.ID, peers)
+	case domain.OpenVPNServerSpec:
+		// OpenVPN 服务端的可达集 = 隧道网段 + 推给客户端的内网网段。
+		out := []netip.Prefix{s.Network.Masked()}
+		return append(out, dedupePrefixes(s.PushRoutes)...)
+	case domain.OpenVPNClientSpec:
+		// 客户端默认全流量（服务端 push redirect-gateway 时即为 0/0）。
+		return []netip.Prefix{netip.MustParsePrefix("0.0.0.0/0")}
 	}
 	return nil
 }
@@ -200,6 +218,14 @@ func specAddress(spec domain.Spec) (netip.Addr, bool) {
 		if s.Address.IsValid() {
 			return s.Address.Addr(), true
 		}
+	case domain.OpenVPNServerSpec:
+		// 服务端地址是静态的（spec 里就写明），探测可以绑它。
+		if s.ServerAddr.IsValid() {
+			return s.ServerAddr, true
+		}
+	case domain.OpenVPNClientSpec:
+		// 客户端地址由服务端动态分配：没有静态源地址可绑。
+		return netip.Addr{}, false
 	}
 	return netip.Addr{}, false
 }

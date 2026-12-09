@@ -6,6 +6,7 @@ import (
 	"fmt"
 
 	"github.com/LynnLin-beep/FnVpn/internal/domain"
+	"github.com/LynnLin-beep/FnVpn/internal/driver/openvpn"
 	"github.com/LynnLin-beep/FnVpn/internal/driver/wireguard"
 )
 
@@ -46,6 +47,23 @@ func GuardPrio(i int) int { return GuardPrioBase + i }
 // 不在这里重写 "fnv-wg%d"：接口名与 /etc/fnosvpn/profiles/<id>/ 下的配置文件名是
 // 同一个字符串，格式只由 driver/wireguard 拥有（本包仅只读引用，避免第二处格式漂移）。
 func IfaceFor(idx int) string { return wireguard.IfaceName(idx) }
+
+// IfaceForProtocol 按协议给出隧道接口名。
+//
+// 为什么需要它：策略路由是**协议无关**的（按 mark/table 分流），但接口名要跟驱动
+// 实际创建的设备一致。WireGuard 是 fnv-wg<idx>，OpenVPN 是 fnv-ovpn<idx>；
+// IKEv2（strongSwan）的 tun 由 charon 自己管理、名字不可预测，因此返回空串，
+// 调用方据此把该实例排除在"我们自己铺路"的集合之外。
+func IfaceForProtocol(proto domain.Protocol, idx int) string {
+	switch proto {
+	case domain.ProtoOpenVPN:
+		return openvpn.IfaceName(idx)
+	case domain.ProtoIKEv2:
+		return ""
+	default:
+		return wireguard.IfaceName(idx)
+	}
+}
 
 // MarkString 输出 nft 与 ip 都吃的十六进制形态（固定 4 位，便于黄金文件比对）。
 func MarkString(m uint32) string { return fmt.Sprintf("0x%04x", m) }
