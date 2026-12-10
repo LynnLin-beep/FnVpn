@@ -717,3 +717,57 @@ func TestClientIPTrustsXFFFromLoopback(t *testing.T) {
 		t.Fatalf("非回环不得采信 XFF，得到 %q", got)
 	}
 }
+
+// 过期 Cookie 不能顶掉有效的 Bearer 令牌。
+//
+// 真机现象：登录成功（返回 200 + 新令牌），下一次请求却 401 AUTH_REQUIRED。
+// 原因是浏览器里还留着一个 12 小时 TTL 的旧 Cookie，旧实现"读到 Cookie 就用"，
+// 不合法即拒绝，根本没看那个刚拿到的 Bearer 令牌。
+func TestStaleCookieDoesNotShadowValidBearer(t *testing.T) {
+	srv, _ := newTestServer(t, "pw-123456")
+	h := srv.Handler()
+
+	rec := doJSON(t, h, "POST", "/api/v1/auth/login", map[string]string{"password": "pw-123456"}, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("login: %d %s", rec.Code, rec.Body.String())
+	}
+	var body struct {
+		Token string `json:"token"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil || body.Token == "" {
+		t.Fatalf("登录必须回传令牌: %s", rec.Body.String())
+	}
+
+	// 旧 Cookie（无效）+ 新 Bearer → 必须 200。
+	me := doJSON(t, h, "GET", "/api/v1/auth/me", nil, map[string]string{
+		"Cookie":        "fnv_session=stale-token-from-old-build",
+		"Authorization": "Bearer " + body.Token,
+	})
+	if me.Code != http.StatusOK {
+		t.Fatalf("旧 Cookie 不得顶掉有效 Bearer，实际 %d %s", me.Code, me.Body.String())
+	}
+
+	// 两个都无效 → 仍然 401（不能因为"有多候选"就放行）。
+	bad := doJSON(t, h, "GET", "/api/v1/auth/me", nil, map[string]string{
+		"Cookie":        "fnv_session=nope",
+		"Authorization": "Bearer nope-too",
+	})
+	if bad.Code != http.StatusUnauthorized {
+		t.Fatalf("全无效必须 401，实际 %d", bad.Code)
+	}
+
+	// 只有有效 Cookie（老客户端）仍然要能工作。
+	var ck string
+	for _, c := range rec.Result().Cookies() {
+		if c.Name == "fnv_session" {
+			ck = c.Value
+		}
+	}
+	if ck == "" {
+		t.Fatal("登录必须同时下发 Cookie（同源直连场景）")
+	}
+	onlyCookie := doJSON(t, h, "GET", "/api/v1/auth/me", nil, map[string]string{"Cookie": "fnv_session=" + ck})
+	if onlyCookie.Code != http.StatusOK {
+		t.Fatalf("仅 Cookie 也应通过，实际 %d %s", onlyCookie.Code, onlyCookie.Body.String())
+	}
+}

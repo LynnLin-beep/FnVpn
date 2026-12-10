@@ -228,25 +228,41 @@ func (s *Server) clientIP(r *http.Request) string {
 // 为什么必须两者都有：fnOS 桌面用 iframe 打开控制台，而浏览器对第三方 Cookie、
 // SameSite=Strict 的处理会让 Cookie"静默丢失"——登录成功、下一次请求就 401。
 // Bearer 通道不吃任何 Cookie 策略，也不要求 HTTPS（http 部署同样可用）。
-func sessionToken(r *http.Request) string {
+func sessionTokens(r *http.Request) []string {
+	var out []string
 	if c, err := r.Cookie(sessionCookie); err == nil && c.Value != "" {
-		return c.Value
+		out = append(out, c.Value)
 	}
 	if h := r.Header.Get("Authorization"); strings.HasPrefix(h, "Bearer ") {
-		return strings.TrimSpace(strings.TrimPrefix(h, "Bearer "))
+		if tok := strings.TrimSpace(strings.TrimPrefix(h, "Bearer ")); tok != "" && (len(out) == 0 || out[0] != tok) {
+			out = append(out, tok)
+		}
 	}
-	return ""
+	return out
 }
 
 func (s *Server) requireSession(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		tok := sessionToken(r)
-		if tok == "" {
+		toks := sessionTokens(r)
+		if len(toks) == 0 {
 			WriteErr(w, http.StatusUnauthorized, "AUTH_REQUIRED", "请先登录", "")
 			return
 		}
-		sess, err := s.d.Auth.Lookup(r.Context(), tok)
-		if err != nil {
+		// **逐个候选令牌尝试**，任一有效即通过。
+		//
+		// 为什么不能"Cookie 优先、读到就用"：浏览器里可能同时存在一个**过期的旧 Cookie**
+		// （12 小时 TTL、路径 /）和一个刚拿到的新 Bearer 令牌。旧实现读到 Cookie 就直接
+		// Lookup，失败即 401 —— 于是"登录成功、下一次请求立刻 401"，而用户手里的令牌
+		// 明明有效。这类故障在换了登录方式/升级过版本之后特别容易复现。
+		var sess *store.Session
+		for _, tok := range toks {
+			got, err := s.d.Auth.Lookup(r.Context(), tok)
+			if err == nil && got != nil {
+				sess = got
+				break
+			}
+		}
+		if sess == nil {
 			WriteErr(w, http.StatusUnauthorized, "AUTH_REQUIRED", "会话已失效，请重新登录", "")
 			return
 		}

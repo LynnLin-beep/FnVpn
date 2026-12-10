@@ -34,20 +34,20 @@
       "is_docker": false,
       "service_port": "8099",
       "releases": {
-        "0.8.2": {
-          "changelog": "口令以库为准（CLI 重置后立刻生效，无需重启）；改口令不再顺手创建无用会话；网关回环转发时按 X-Forwarded-For 区分客户端身份（避免所有人共享一个失败计数被连带锁定）。",
-          "updated_at": "2026-12-10T01:45:00+08:00",
+        "0.8.3": {
+          "changelog": "修复「登录成功但立刻 401 AUTH_REQUIRED」：会话解析改为逐个候选令牌尝试（过期旧 Cookie 不再顶掉有效 Bearer）；前端令牌改为内存优先，sessionStorage 不可用时仍能请求。",
+          "updated_at": "2026-12-10T19:40:00+08:00",
           "os_min_version": "0.9.27",
           "packages": {
             "x86": {
-              "download_url": "./fnosvpn/fpk/fnosvpn_v0.8.2_amd64.fpk",
-              "sha256": "4e306c7fb4c05960ad88dbd744b8066b3c356692c8e1ffd83327a7174377c9f6",
-              "size": 5085737
+              "download_url": "./fnosvpn/fpk/fnosvpn_v0.8.3_amd64.fpk",
+              "sha256": "2864164f2e095f56a3c12f7c2c17151aae10f17353c43decb784be0800268a49",
+              "size": 5085853
             },
             "arm": {
-              "download_url": "./fnosvpn/fpk/fnosvpn_v0.8.2_arm64.fpk",
-              "sha256": "fa9775c18b07d93d071bfa965cb7f7f26ae1462b13d43b2f8dcc6c87cfedf08a",
-              "size": 4683281
+              "download_url": "./fnosvpn/fpk/fnosvpn_v0.8.3_arm64.fpk",
+              "sha256": "f92064ce881d6d00c3081663369b8ffbf340fabed0948cd69b8b3557f9681a1d",
+              "size": 4684784
             }
           }
         }

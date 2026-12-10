@@ -1,3 +1,18 @@
+# 0.8.3
+
+**修复「输入口令后立刻 401 · AUTH_REQUIRED」**
+
+这是"登录 200、下一跳 401"，不是口令错（否则会是 `AUTH_BAD_CREDENTIALS`）。两个成因都修了：
+
+1. **过期 Cookie 顶掉有效令牌**：中间件原先"读到 Cookie 就直接用"，浏览器里 12 小时 TTL 的
+   旧 Cookie 不合法时立刻 401 —— 根本没看刚拿到的 Bearer 令牌。
+   现在把 Cookie 与 Bearer 都作为**候选**逐个校验，任一有效即通过；全无效才 401。
+2. **前端令牌只存 sessionStorage**：iframe/隐私模式/分区存储下 `setItem` 会抛异常，
+   令牌没存住 ⇒ 后续请求没有 `Authorization` 头。现在内存里有一份权威副本，
+   sessionStorage 只是"刷新后仍记得"的备份。
+
+回归测试：旧 Cookie + 有效 Bearer → 200；两者都无效 → 401；仅有效 Cookie → 200（老客户端仍可用）。
+
 # 0.8.2
 
 **认证/限流的三处现场隐患**

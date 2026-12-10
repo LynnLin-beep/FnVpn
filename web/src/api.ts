@@ -148,7 +148,13 @@ export function toApiError(e: unknown): ApiError {
 // 为什么不用 localStorage：管理面令牌不该在关掉标签页后还留着。
 const TOKEN_KEY = "fnosvpn.session";
 
+// memToken 是**内存里的权威副本**：sessionStorage 在 iframe/隐私模式/分区存储下
+// 可能抛异常或被清理。若只依赖它，登录成功后第一次请求就可能没有 Authorization 头，
+// 表现为"登录成功、下一跳 401"——这正是真机上出现过的那一类故障。
+let memToken = "";
+
 function getToken(): string {
+  if (memToken) return memToken;
   try {
     return sessionStorage.getItem(TOKEN_KEY) ?? "";
   } catch {
@@ -157,11 +163,12 @@ function getToken(): string {
 }
 
 export function setToken(t: string) {
+  memToken = t;
   try {
     if (t) sessionStorage.setItem(TOKEN_KEY, t);
     else sessionStorage.removeItem(TOKEN_KEY);
   } catch {
-    // 隐私模式下 sessionStorage 可能不可用：此时仅靠 Cookie，功能仍可工作（同源直连场景）。
+    // 存不进去也无妨：内存副本仍然有效，刷新页面前一切正常。
   }
 }
 
