@@ -1,3 +1,5 @@
+#注意！该项目目前不可用！！！
+
 # FnVPN · 飞牛 fnOS 多协议 VPN 中枢
 
 [![CI](https://github.com/LynnLin-beep/FnVpn/actions/workflows/ci.yml/badge.svg)](https://github.com/LynnLin-beep/FnVpn/actions/workflows/ci.yml)
